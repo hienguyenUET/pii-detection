@@ -12,12 +12,14 @@ Lệnh trong chat:
     /quit               thoát
 
 Máy không giữ API key nào của Anthropic hay OpenAI: thứ duy nhất nó có là device token do
-MDM cấp (ở demo này đọc từ mdm/tokens.local.json theo --device). SDK anthropic / openai
+MDM cấp: đọc từ --token-file / DEVICE_TOKEN_FILE (file chỉ chứa token của máy này, như trong
+Docker), nếu không có thì từ mdm/tokens.local.json theo --device. SDK anthropic / openai
 được cài qua `uv sync`.
 """
 import argparse
 import importlib
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -97,10 +99,15 @@ def main() -> None:
     ap.add_argument("--provider", choices=["anthropic", "openai"], default="anthropic")
     ap.add_argument("--model", help="mặc định: " + ", ".join(f"{k}={v}" for k, v in DEFAULT_MODEL.items()))
     ap.add_argument("--proxy", default="http://127.0.0.1:8080")
+    ap.add_argument("--token-file", default=os.environ.get("DEVICE_TOKEN_FILE"),
+                    help="file chỉ chứa device token của máy này (mặc định: env DEVICE_TOKEN_FILE)")
     args = ap.parse_args()
 
     sdk = importlib.import_module(args.provider)
-    token = json.loads((ROOT / "mdm" / "tokens.local.json").read_text())[args.device]
+    if args.token_file:
+        token = Path(args.token_file).read_text(encoding="utf-8").strip()
+    else:
+        token = json.loads((ROOT / "mdm" / "tokens.local.json").read_text())[args.device]
     model = args.model or DEFAULT_MODEL[args.provider]
     if args.provider == "openai":
         client, ask, name = sdk.OpenAI(api_key=token, base_url=args.proxy + "/openai/v1"), ask_openai, "OpenAI"

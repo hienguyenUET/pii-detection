@@ -1,0 +1,15 @@
+# Bí mật: không bao giờ đóng vào image
+.env
+.env.*
+!.env.example
+mdm/tokens.local.json
+mdm/tokens/
+mdm/devices.json
+
+# Sinh ra khi chạy / môi trường local
+.venv/
+logs/
+**/__pycache__/
+**/*.pyc
+Dockerfile
+.dockerignore

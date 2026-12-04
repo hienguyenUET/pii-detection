@@ -1,13 +1,17 @@
-# Device token gốc (plaintext) - không bao giờ commit
-mdm/tokens.local.json
-# Sinh ra khi chạy
-__pycache__/
-*.pyc
-logs/*.jsonl
-.DS_Store
-mdm/devices.json
+# Device token gốc (plaintext) và inventory sinh từ token - không bao giờ commit
+backend/mdm/tokens.local.json
+backend/mdm/tokens/
+backend/mdm/devices.json
+
 # Key / cấu hình local - không bao giờ commit
 .env
 .env.*
 !.env.example
+
+# Sinh ra khi chạy
+backend/logs/*.jsonl
+__pycache__/
+*.pyc
 .venv/
+node_modules/
+.DS_Store

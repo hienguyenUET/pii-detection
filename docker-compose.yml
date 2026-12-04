@@ -1,0 +1,119 @@
+# Môi trường cách ly để thử hệ thống.
+#
+#   docker compose run --rm init          # 1 lần: tạo company.db nếu chưa có + cấp device token
+#   docker compose up -d proxy            # proxy (đọc key từ backend/.env, thiếu key -> DRY-RUN)
+#   docker compose run --rm hr            # laptop phòng HR (LT-HR-01); tương tự: it, sale
+#   docker compose run --rm sale --provider openai
+#   docker compose run --rm --entrypoint python hr client/check_isolation.py
+#
+# Mạng: mỗi phòng một mạng internal (không có internet, subnet riêng), client chỉ thấy proxy.
+# Proxy là service duy nhất nối cả vào mạng egress để ra Anthropic / OpenAI.
+# Mỗi client chỉ được mount token của chính máy đó, không có key Anthropic / OpenAI nào.
+name: pii-detection
+
+x-backend: &backend
+  build: ./backend
+  image: pii-detection-backend:local
+
+x-client: &client
+  <<: *backend
+  profiles: ["clients"]
+  environment:
+    DEVICE_TOKEN_FILE: /run/secrets/device_token
+  stdin_open: true
+  tty: true
+  depends_on:
+    proxy:
+      condition: service_healthy
+
+services:
+  init:
+    <<: *backend
+    profiles: ["setup"]
+    command: ["sh", "-c", "[ -f data/company.db ] || python data/seed.py; python mdm/enroll.py"]
+    network_mode: none
+    volumes:
+      - ./backend/data:/app/data
+      - ./backend/mdm:/app/mdm
+
+  proxy:
+    <<: *backend
+    command: ["python", "proxy/reverse_proxy.py"]
+    env_file:
+      - path: ./backend/.env
+        required: false
+    environment:
+      PROXY_HOST: 0.0.0.0
+      PROXY_PORT: "8080"
+    volumes:
+      - ./backend/data:/app/data:ro
+      - ./backend/logs:/app/logs
+      - ./backend/proxy/policy.json:/app/proxy/policy.json:ro
+      - type: bind  # chỉ inventory (hash), không có token gốc
+        source: ./backend/mdm/devices.json
+        target: /app/mdm/devices.json
+        read_only: true
+        bind:
+          create_host_path: false  # chưa chạy init -> báo lỗi thay vì tạo thư mục rỗng
+    ports:
+      - "127.0.0.1:8080:8080"  # để gọi thử từ máy host
+    networks: [egress, office_hr, office_it, office_sale]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8080/', method='HEAD'), timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  hr:
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-HR-01", "--proxy", "http://proxy:8080"]
+    networks: [office_hr]
+    volumes:
+      - ./backend/data:/app/data:ro
+      - type: bind
+        source: ./backend/mdm/tokens/LT-HR-01.token
+        target: /run/secrets/device_token
+        read_only: true
+        bind:
+          create_host_path: false
+
+  it:
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-IT-01", "--proxy", "http://proxy:8080"]
+    networks: [office_it]
+    volumes:
+      - ./backend/data:/app/data:ro
+      - type: bind
+        source: ./backend/mdm/tokens/LT-IT-01.token
+        target: /run/secrets/device_token
+        read_only: true
+        bind:
+          create_host_path: false
+
+  sale:
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-SALE-01", "--proxy", "http://proxy:8080"]
+    networks: [office_sale]
+    volumes:
+      - ./backend/data:/app/data:ro
+      - type: bind
+        source: ./backend/mdm/tokens/LT-SALE-01.token
+        target: /run/secrets/device_token
+        read_only: true
+        bind:
+          create_host_path: false
+
+networks:
+  egress: {}
+  office_hr:
+    internal: true
+    ipam:
+      config: [{subnet: 172.30.1.0/24}]
+  office_it:
+    internal: true
+    ipam:
+      config: [{subnet: 172.30.2.0/24}]
+  office_sale:
+    internal: true
+    ipam:
+      config: [{subnet: 172.30.3.0/24}]

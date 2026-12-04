@@ -13,6 +13,10 @@
 ```
 
 ```
+docker-compose.yml       môi trường cách ly: proxy + 3 laptop giả (HR, IT, Sale) trên mạng không có internet
+frontend/                web UI (chưa có code)
+backend/                 toàn bộ phần Python, các đường dẫn bên dưới tính từ đây:
+
 data/seed.py             tạo mock data: company.db (SQLite) + customers.csv + contracts.csv + bảng users
 web/auth.py              schema bảng users, băm / kiểm tra mật khẩu (cho web UI sau này)
 data/catalog.json        cột nào nhạy cảm, gắn nhãn gì
@@ -22,8 +26,10 @@ proxy/reverse_proxy.py   reverse proxy (stdlib)
 proxy/detector.py        bộ phát hiện + che
 proxy/policy.json        bộ policy riêng cho từng phòng ban
 client/chat.py           chatbot trên laptop (SDK anthropic hoặc openai, chọn bằng --provider)
+client/check_isolation.py  kiểm tra máy client chỉ ra ngoài được qua proxy
 pyproject.toml, uv.lock  môi trường uv: SDK anthropic + openai cho client (proxy chỉ dùng thư viện chuẩn)
 .env.example             mẫu file .env chứa key tổ chức cho proxy
+Dockerfile               image dùng chung cho init, proxy và client
 logs/audit.jsonl         audit log
 ```
 
@@ -50,12 +56,12 @@ Không nhạy cảm (gửi bình thường): mã KH/HĐ, quốc tịch, thành p
 
 Cột: `username`, `password_hash`, `role` (`user` / `admin`, có ràng buộc CHECK), `department` (trùng tên phòng trong `policy.json`), `full_name`, `device_id` (laptop MDM của người đó). Mật khẩu mặc định của mọi tài khoản là `password`, chỉ lưu hash PBKDF2-SHA256 có salt riêng. Chạy lại `data/seed.py` sẽ đặt lại toàn bộ mật khẩu về mặc định. Bảng này không nằm trong `catalog.json`, và `/sql` trong chatbot không đọc được bảng này, nên hash mật khẩu không bao giờ bị gửi lên AI.
 
-## Chạy
+## Chạy trên máy (uv)
 
-Cần [uv](https://docs.astral.sh/uv/). `uv sync` tạo `.venv` (Python >= 3.10) và cài đúng phiên bản trong `uv.lock`; `uv run` tự sync nếu chưa có.
+Cần [uv](https://docs.astral.sh/uv/). Mọi lệnh chạy trong `backend/`. `uv sync` tạo `backend/.venv` (Python >= 3.10) và cài đúng phiên bản trong `uv.lock`; `uv run` tự sync nếu chưa có.
 
 ```sh
-cd dept-system
+cd backend
 uv sync
 uv run data/seed.py
 uv run mdm/enroll.py
@@ -80,9 +86,32 @@ Tóm tắt các khách này
 Hợp đồng nào giá trị lớn nhất?
 ```
 
+## Chạy trong môi trường cách ly (Docker Compose)
+
+Cần Docker và Compose >= 2.24 (OrbStack, Colima hoặc Docker Desktop). Chạy ở thư mục gốc repo.
+
+```sh
+cp backend/.env.example backend/.env      # điền key tổ chức (bỏ trống -> DRY-RUN)
+docker compose run --rm init              # 1 lần: tạo company.db nếu chưa có + cấp device token
+docker compose up -d proxy                # proxy, cổng 127.0.0.1:8080 trên host để gọi thử
+docker compose run --rm hr                # laptop LT-HR-01; tương tự: it (LT-IT-01), sale (LT-SALE-01)
+docker compose run --rm sale --provider openai
+docker compose run --rm --entrypoint python hr client/check_isolation.py   # phải báo "Cách ly đúng"
+docker compose logs -f proxy              # xem proxy che / chặn gì; audit log ở backend/logs/audit.jsonl
+docker compose down
+```
+
+| Service | Mạng | Có gì |
+|---|---|---|
+| `proxy` | `egress` + 3 mạng phòng ban | key tổ chức (`backend/.env`), `devices.json` (chỉ hash), `policy.json`, data (chỉ đọc) |
+| `hr` / `it` / `sale` | `office_hr` 172.30.1.0/24, `office_it` 172.30.2.0/24, `office_sale` 172.30.3.0/24 | chỉ token của chính máy đó (`backend/mdm/tokens/<máy>.token`), data (chỉ đọc) cho `/sql`, `/csv` |
+| `init` | không có mạng | ghi `company.db` (nếu chưa có), `devices.json`, token |
+
+Ba mạng phòng ban là `internal`: không có internet, phòng này không thấy máy phòng khác, chỉ gọi được `proxy`. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. `client_ip` trong audit log cho biết request đến từ subnet phòng nào. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.
+
 Thử riêng bộ detector: `uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"`
 
-Proxy tự đọc `.env` ở thư mục gốc khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run proxy/reverse_proxy.py`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run).
+Proxy tự đọc `backend/.env` khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run proxy/reverse_proxy.py`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run).
 
 ## Anthropic và OpenAI
 

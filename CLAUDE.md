@@ -6,16 +6,23 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A demo of a company-side reverse proxy that sits between MDM-managed laptops (HR/IT/Sale departments) and both the Anthropic and OpenAI APIs. Laptops hold only an MDM-issued device token; the proxy authenticates the device, masks sensitive customer data (Vietnamese + Japanese) per department policy, swaps in the org API key for the target provider, forwards, and writes an audit log. All data is fake.
 
+## Layout
+
+- `backend/`: all Python code and data (the uv project: `pyproject.toml`, `uv.lock`, `.venv`, `.env`). **Paths in the rest of this file are relative to `backend/`, and `uv` commands run from there.**
+- `frontend/`: future web UI (no code yet). It will log in against the `users` table (see below).
+- `docker-compose.yml` (repo root): isolated test environment, see "Docker" below.
+
 README.md, code comments, user-facing messages and audit `reason` strings are in Vietnamese; keep new ones in Vietnamese to match. `flow.mmd` is the architecture diagram (solid edges = implemented, dashed = recommended/not implemented); update it when the flow changes.
 
 ## Commands
 
-No build, lint or test suite. The environment is managed with uv (`pyproject.toml` + `uv.lock`, Python >= 3.10); do not add a requirements.txt or use pip. Add dependencies with `uv add`. Proxy, detector, seed and enroll use only the stdlib; the `anthropic`/`openai` SDKs are only for `client/chat.py` (it imports just the one for the chosen `--provider`).
+No build, lint or test suite. Run from `backend/`. The environment is managed with uv (`pyproject.toml` + `uv.lock`, Python >= 3.10); do not add a requirements.txt or use pip. Add dependencies with `uv add`. Proxy, detector, seed and enroll use only the stdlib; the `anthropic`/`openai` SDKs are only for `client/chat.py` (it imports just the one for the chosen `--provider`).
 
 ```sh
 uv sync                             # create .venv from uv.lock
 uv run data/seed.py                 # (re)create data/company.db (+ users table) + customers.csv + contracts.csv
-uv run mdm/enroll.py                # create devices.json + tokens.local.json (no-op if they exist)
+uv run mdm/enroll.py                # create devices.json + tokens.local.json + tokens/<device>.token
+                                    # (if devices.json exists: only rewrites tokens/ from tokens.local.json)
 uv run mdm/enroll.py --force        # reissue every device token (invalidates old ones)
 
 uv run proxy/reverse_proxy.py       # a provider without its ORG_*_API_KEY runs DRY-RUN: nothing leaves the
@@ -31,9 +38,17 @@ Fastest way to check a detector change, no proxy needed (with no args it runs bu
 uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"
 ```
 
-The proxy loads `<repo>/.env` at startup (`load_env_file`, stdlib, `os.environ.setdefault` so the shell wins). Never commit `.env` or print its values. Proxy env vars: `PROXY_HOST` (127.0.0.1), `PROXY_PORT` (8080), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic), `PROXY_OPENAI_UPSTREAM`, `PROXY_DRY_RUN=1` (forces dry-run for both).
+The proxy loads `backend/.env` at startup (`load_env_file`, stdlib, `os.environ.setdefault` so the shell wins). Never commit `.env` or print its values. Proxy env vars: `PROXY_HOST` (127.0.0.1), `PROXY_PORT` (8080), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic), `PROXY_OPENAI_UPSTREAM`, `PROXY_DRY_RUN=1` (forces dry-run for both).
 
 To test live forwarding without real keys, point `PROXY_UPSTREAM` / `PROXY_OPENAI_UPSTREAM` at a local HTTP server that records what it receives.
+
+## Docker
+
+`docker-compose.yml` at the repo root builds one image from `backend/Dockerfile` (uv + `uv.lock`) for every service. Flow: `docker compose run --rm init` (profile `setup`, no network: seed if `company.db` is missing, then enroll) → `docker compose up -d proxy` → `docker compose run --rm hr|it|sale [--provider openai]` (profile `clients`).
+- Each department client sits alone on an `internal` network (`office_hr`/`office_it`/`office_sale`, fixed subnets) with no internet; `proxy` is the only service also on `egress`. `client/check_isolation.py` verifies this from inside a client.
+- Clients get only their own token, bind-mounted from `mdm/tokens/<device>.token` and read via `DEVICE_TOKEN_FILE`; they never see `mdm/`, `.env` or any org key. The proxy gets `devices.json` (hashes only), `policy.json`, `data/` read-only, `logs/` and `.env` via `env_file`.
+- Generated-file mounts use `create_host_path: false`, so skipping `init` fails loudly instead of Docker creating empty directories. `.dockerignore` keeps `.env`, tokens and `devices.json` out of the image; keep it that way when adding files.
+- Adding a client for another device = copy a client service, change `--device`, the token path and the network.
 
 ## Architecture
 
@@ -61,6 +76,6 @@ Invariants to preserve:
 
 Login accounts (for a web UI not built yet) live in the `users` table of `data/company.db`, created by `data/seed.py` from `STAFF` / `device_id_for` in `mdm/enroll.py`; schema and PBKDF2 hashing are in `web/auth.py`. Usernames `hr1..`, `it1..`, `sales1..`; `it1` is the only admin; `department` must match the `policy.json` keys (`HR`, `IT`, `Sale`). Passwords are only ever stored hashed; re-seeding resets them all to the demo default. `client/chat.py` uses a SQLite authorizer (`PRIVATE_TABLES`) so `/sql` cannot read `users`; keep any new credential table out of `catalog.json` and add it there.
 
-`mdm/tokens.local.json` holds the plaintext device tokens (demo only; `client/chat.py` reads it by `--device`). Don't print or copy its contents. `devices.json` stores only hashes.
+`mdm/tokens.local.json` and `mdm/tokens/*.token` hold the plaintext device tokens (demo only; `client/chat.py` reads `--token-file`/`DEVICE_TOKEN_FILE` first, else `tokens.local.json` by `--device`). Don't print or copy their contents. `devices.json` stores only hashes. All three are gitignored.
 
 Known gaps (documented in README, not bugs to "fix" silently): partial names/nicknames, hiragana, amounts like "1,25 tỷ", and PDF/image attachments are not detected; responses keep placeholders (no unmasking); placeholders are numbered per request, so they are only consistent across turns when the client resends full history (not with OpenAI `previous_response_id`/`conversation`); real deployment also needs network-level blocking and HTTPS.
