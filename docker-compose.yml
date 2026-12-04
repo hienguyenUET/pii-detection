@@ -6,8 +6,9 @@
 #   docker compose run --rm sale --provider openai
 #   docker compose run --rm --entrypoint python hr client/check_isolation.py
 #
-# Mạng: mỗi phòng một mạng internal (không có internet, subnet riêng), client chỉ thấy proxy.
-# Proxy là service duy nhất nối cả vào mạng egress để ra Anthropic / OpenAI.
+# Mạng: mọi laptop (HR, IT, Sale) chung một mạng internal "office" (không có internet), chỉ thấy proxy.
+# Proxy là service duy nhất nối cả vào mạng egress để ra Anthropic / OpenAI. Proxy biết phòng ban
+# qua device token, không qua mạng; audit log ghi tài khoản (bảng users) của máy gửi prompt.
 # Mỗi client chỉ được mount token của chính máy đó, không có key Anthropic / OpenAI nào.
 name: pii-detection
 
@@ -20,6 +21,7 @@ x-client: &client
   profiles: ["clients"]
   environment:
     DEVICE_TOKEN_FILE: /run/secrets/device_token
+  networks: [office]
   stdin_open: true
   tty: true
   depends_on:
@@ -57,7 +59,7 @@ services:
           create_host_path: false  # chưa chạy init -> báo lỗi thay vì tạo thư mục rỗng
     ports:
       - "127.0.0.1:8080:8080"  # để gọi thử từ máy host
-    networks: [egress, office_hr, office_it, office_sale]
+    networks: [egress, office]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8080/', method='HEAD'), timeout=2)"]
       interval: 2s
@@ -67,7 +69,6 @@ services:
   hr:
     <<: *client
     entrypoint: ["python", "client/chat.py", "--device", "LT-HR-01", "--proxy", "http://proxy:8080"]
-    networks: [office_hr]
     volumes:
       - ./backend/data:/app/data:ro
       - type: bind
@@ -80,7 +81,6 @@ services:
   it:
     <<: *client
     entrypoint: ["python", "client/chat.py", "--device", "LT-IT-01", "--proxy", "http://proxy:8080"]
-    networks: [office_it]
     volumes:
       - ./backend/data:/app/data:ro
       - type: bind
@@ -93,7 +93,6 @@ services:
   sale:
     <<: *client
     entrypoint: ["python", "client/chat.py", "--device", "LT-SALE-01", "--proxy", "http://proxy:8080"]
-    networks: [office_sale]
     volumes:
       - ./backend/data:/app/data:ro
       - type: bind
@@ -105,15 +104,5 @@ services:
 
 networks:
   egress: {}
-  office_hr:
-    internal: true
-    ipam:
-      config: [{subnet: 172.30.1.0/24}]
-  office_it:
-    internal: true
-    ipam:
-      config: [{subnet: 172.30.2.0/24}]
-  office_sale:
-    internal: true
-    ipam:
-      config: [{subnet: 172.30.3.0/24}]
+  office:
+    internal: true  # không có internet

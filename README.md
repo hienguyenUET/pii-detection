@@ -13,7 +13,7 @@
 ```
 
 ```
-docker-compose.yml       môi trường cách ly: proxy + 3 laptop giả (HR, IT, Sale) trên mạng không có internet
+docker-compose.yml       môi trường cách ly: proxy + 3 laptop giả (HR, IT, Sale) chung một mạng không có internet
 frontend/                web UI (chưa có code)
 backend/                 toàn bộ phần Python, các đường dẫn bên dưới tính từ đây:
 
@@ -103,11 +103,11 @@ docker compose down
 
 | Service | Mạng | Có gì |
 |---|---|---|
-| `proxy` | `egress` + 3 mạng phòng ban | key tổ chức (`backend/.env`), `devices.json` (chỉ hash), `policy.json`, data (chỉ đọc) |
-| `hr` / `it` / `sale` | `office_hr` 172.30.1.0/24, `office_it` 172.30.2.0/24, `office_sale` 172.30.3.0/24 | chỉ token của chính máy đó (`backend/mdm/tokens/<máy>.token`), data (chỉ đọc) cho `/sql`, `/csv` |
+| `proxy` | `egress` + `office` | key tổ chức (`backend/.env`), `devices.json` (chỉ hash), `policy.json`, data (chỉ đọc) |
+| `hr` / `it` / `sale` | chỉ `office` | chỉ token của chính máy đó (`backend/mdm/tokens/<máy>.token`), data (chỉ đọc) cho `/sql`, `/csv` |
 | `init` | không có mạng | ghi `company.db` (nếu chưa có), `devices.json`, token |
 
-Ba mạng phòng ban là `internal`: không có internet, phòng này không thấy máy phòng khác, chỉ gọi được `proxy`. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. `client_ip` trong audit log cho biết request đến từ subnet phòng nào. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.
+Mạng `office` là `internal`: không có internet, laptop chỉ gọi được `proxy`. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. Ba phòng chung một mạng: proxy biết phòng ban qua device token chứ không qua IP, và audit log ghi tài khoản (`username`) của máy gửi prompt. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.
 
 Thử riêng bộ detector: `uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"`
 
@@ -164,7 +164,7 @@ Anthropic: messages, count_tokens, models. OpenAI: chat/completions, responses, 
 
 ## Audit log
 
-Mỗi request một dòng JSON trong `logs/audit.jsonl`: thời gian, máy, người, phòng ban, bên (`provider`: `anthropic` / `openai`), model, `masked` (nhãn → số lần che), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected`) và lý do. Log không chứa token, và không chứa giá trị gốc nào ngoài các nhãn mà policy của phòng đó cho gửi nguyên văn (`allow_labels`, ví dụ tên khách với phòng Sale).
+Mỗi request một dòng JSON trong `logs/audit.jsonl`: thời gian, tài khoản (`username` trong bảng `users`, tra theo `device_id` của máy gửi; client chưa đăng nhập bằng tài khoản / mật khẩu nên đây là cách biết prompt do tài khoản nào gửi), máy, người, phòng ban, bên (`provider`: `anthropic` / `openai`), model, `masked` (nhãn → số lần che), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected`) và lý do. Log không chứa token, và không chứa giá trị gốc nào ngoài các nhãn mà policy của phòng đó cho gửi nguyên văn (`allow_labels`, ví dụ tên khách với phòng Sale).
 
 ## Giới hạn
 

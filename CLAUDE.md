@@ -45,10 +45,10 @@ To test live forwarding without real keys, point `PROXY_UPSTREAM` / `PROXY_OPENA
 ## Docker
 
 `docker-compose.yml` at the repo root builds one image from `backend/Dockerfile` (uv + `uv.lock`) for every service. Flow: `docker compose run --rm init` (profile `setup`, no network: seed if `company.db` is missing, then enroll) → `docker compose up -d proxy` → `docker compose run --rm hr|it|sale [--provider openai]` (profile `clients`).
-- Each department client sits alone on an `internal` network (`office_hr`/`office_it`/`office_sale`, fixed subnets) with no internet; `proxy` is the only service also on `egress`. `client/check_isolation.py` verifies this from inside a client.
+- All department clients share one `internal` network `office` with no internet; `proxy` is the only service also on `egress`. Department comes from the device token, not the network. `client/check_isolation.py` verifies the isolation from inside a client.
 - Clients get only their own token, bind-mounted from `mdm/tokens/<device>.token` and read via `DEVICE_TOKEN_FILE`; they never see `mdm/`, `.env` or any org key. The proxy gets `devices.json` (hashes only), `policy.json`, `data/` read-only, `logs/` and `.env` via `env_file`.
 - Generated-file mounts use `create_host_path: false`, so skipping `init` fails loudly instead of Docker creating empty directories. `.dockerignore` keeps `.env`, tokens and `devices.json` out of the image; keep it that way when adding files.
-- Adding a client for another device = copy a client service, change `--device`, the token path and the network.
+- Adding a client for another device = copy a client service, change `--device` and the token path.
 
 ## Architecture
 
@@ -58,7 +58,7 @@ Request flow in `proxy/reverse_proxy.py` `Handler.handle_request`:
 2. Department policy from `proxy/policy.json` (`departments[dept]`, else `default`); path must match `allowed_paths`.
 3. Any request body is masked with `MaskSession.mask_fields(body, MASK_FIELDS[(provider, upstream_path)])` (Anthropic messages: `system`/`messages`; Chat Completions: `messages`; Responses: `instructions`/`input`/`prompt`). A body sent to a path missing from `MASK_FIELDS` is rejected 403, even if `allowed_paths` permits it; add the path there when supporting a new endpoint. Labels in `allow_labels` pass through verbatim (counted in `allowed`), everything else detected is masked. If any detected label (masked **or** allowed) is in `block_labels`, the whole request is rejected 403.
 4. Strip client credentials/hop headers (incl. `OpenAI-Organization`/`OpenAI-Project`), set the org key (`x-api-key` for Anthropic, `Authorization: Bearer` for OpenAI), stream the upstream response back unchanged (`protocol_version = "HTTP/1.0"` so connection close ends the SSE stream). Dry-run fakes a response in each API's own shape (Messages, Chat Completions, Responses; streaming or not), and errors use each API's error shape so the SDKs parse them.
-5. `audit()` appends one JSON line to `logs/audit.jsonl`.
+5. `audit()` appends one JSON line to `logs/audit.jsonl`, including `username`: `account_for()` looks up the `users` row whose `device_id` matches the device (clients authenticate by device token, not by login), `None` if there is no match or no table.
 
 Hot reload, no restart needed: `policy.json` and `devices.json` are re-read on every request; the detector rebuilds its dictionary when the mtime of `data/catalog.json`, `company.db` or any `data/*.csv` changes.
 

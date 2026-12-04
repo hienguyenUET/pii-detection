@@ -20,13 +20,15 @@ Luồng xử lý mỗi request:
      không có trong MASK_FIELDS bị chặn, vì proxy không biết phải che chỗ nào.
   4. Thay credential bằng API key của tổ chức (bên tương ứng) rồi chuyển tiếp
      (stream SSE trả về nguyên vẹn).
-  5. Ghi một dòng JSON vào logs/audit.jsonl: ai, máy nào, phòng nào, bên nào, che gì, bao nhiêu.
+  5. Ghi một dòng JSON vào logs/audit.jsonl: tài khoản nào (bảng users, theo máy), máy nào,
+     phòng nào, bên nào, che gì, bao nhiêu.
      Log không bao giờ chứa giá trị nhạy cảm gốc hay token.
 Chỉ dùng thư viện chuẩn.
 """
 import hashlib
 import json
 import os
+import sqlite3
 import ssl
 import sys
 import time
@@ -43,6 +45,7 @@ from detector import Detector  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 POLICY_FILE = ROOT / "proxy" / "policy.json"
 DEVICES_FILE = ROOT / "mdm" / "devices.json"
+DB_FILE = ROOT / "data" / "company.db"  # bảng users: tài khoản gắn với từng máy
 AUDIT_LOG = ROOT / "logs" / "audit.jsonl"
 ENV_FILE = ROOT / ".env"
 
@@ -112,9 +115,23 @@ def audit(entry: dict) -> None:
     AUDIT_LOG.parent.mkdir(exist_ok=True)
     with AUDIT_LOG.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    who = f"{entry.get('device_id', '-')}/{entry.get('department', '-')}"
-    print(f"[proxy] {entry['action']:<9} {who:<16} {entry.get('path', '')} "
+    who = f"{entry.get('username') or '-'}@{entry.get('device_id', '-')}/{entry.get('department', '-')}"
+    print(f"[proxy] {entry['action']:<9} {who:<24} {entry.get('path', '')} "
           f"masked={entry.get('masked', {})} {entry.get('reason', '')}", flush=True)
+
+
+def account_for(device_id: str) -> str | None:
+    """Tài khoản (bảng users) gắn với máy này. Client xác thực bằng device token chứ chưa đăng nhập,
+    nên đây là cách audit log biết prompt do tài khoản nào gửi."""
+    try:
+        con = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT username FROM users WHERE device_id = ?", (device_id,)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:  # chưa seed / chưa có bảng users: vẫn xử lý request, chỉ thiếu username
+        return None
+    return row[0] if row else None
 
 
 def route(path: str) -> tuple[str, str]:
@@ -220,7 +237,8 @@ class Handler(BaseHTTPRequestHandler):
 
         dev, code, why = self.identify()
         if dev:
-            ctx.update(device_id=dev["device_id"], user=dev["user"], department=dev["department"])
+            ctx.update(username=account_for(dev["device_id"]), device_id=dev["device_id"],
+                       user=dev["user"], department=dev["department"])
         if code:
             return self.reject(code, "authentication_error" if code == 401 else "permission_error", why, ctx)
 
