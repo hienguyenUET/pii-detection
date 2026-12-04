@@ -1,0 +1,27 @@
+{
+  "_comment": "Luật của firewall. Tên miền khớp cả tên miền con (chatgpt.com chặn luôn www.chatgpt.com). Luật khớp dài nhất thắng, bằng nhau thì chặn thắng, nên allow được dùng để mở một tên miền con của tên miền đang bị chặn. Không khớp luật nào thì theo default: allow (chỉ chặn những gì có trong block) hoặc deny (chỉ cho những gì có trong allow). Tên nhóm tuỳ ý, hiện trong log và trang báo chặn. Sửa file có hiệu lực ngay ở kết nối kế tiếp; file lỗi thì chặn tất cả.",
+  "default": "allow",
+  "allowed_ports": [80, 443],
+  "block_ip_literals": true,
+  "block_private_networks": true,
+  "block": {
+    "ai_phai_qua_proxy": [
+      "anthropic.com",
+      "claude.ai",
+      "claude.com",
+      "openai.com",
+      "chatgpt.com"
+    ],
+    "ai_ngoai_cong_ty": [
+      "gemini.google.com",
+      "aistudio.google.com",
+      "copilot.microsoft.com",
+      "perplexity.ai",
+      "deepseek.com",
+      "grok.com",
+      "mistral.ai",
+      "poe.com"
+    ]
+  },
+  "allow": {}
+}

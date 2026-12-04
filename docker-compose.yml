@@ -1,4 +1,4 @@
-# Môi trường cách ly để thử hệ thống. Ba phần khởi tạo riêng: proxy (network/), backend (backend/),
+# Môi trường cách ly để thử hệ thống. Ba phần khởi tạo riêng: proxy + firewall (network/), backend (backend/),
 # frontend (frontend/), cộng init chạy 1 lần và 11 laptop giả lập.
 #
 #   docker compose run --rm init          # 1 lần: tạo company.db nếu chưa có + cấp device token, service token web
@@ -7,10 +7,13 @@
 #   docker compose run --rm hr2           # laptop của hr2 (LT-HR-02); có đủ hr1..hr2, it1..it5, sales1..sales4
 #   docker compose run --rm it3 --provider anthropic    # mặc định là OpenAI
 #   docker compose run --rm --entrypoint python hr1 client/check_isolation.py
+#   docker compose logs -f firewall       # trang nào được mở / bị chặn; log ở network/logs/firewall.jsonl
 #
 # Mạng:
-#   office (internal, không có internet): proxy, backend, các laptop. Laptop và backend chỉ thấy proxy.
-#   egress: chỉ proxy, để ra Anthropic / OpenAI. Chỉ proxy giữ key tổ chức.
+#   office (internal, không có internet): proxy, firewall, backend, các laptop. Laptop chỉ thấy proxy
+#     (gọi AI) và firewall (ra web); backend chỉ dùng proxy.
+#   egress: proxy (ra Anthropic / OpenAI, chỉ proxy giữ key tổ chức) và firewall (ra web cho laptop,
+#     chặn theo network/firewall/rules.json: AI ngoài, gọi thẳng api.anthropic.com / api.openai.com...).
 #   web (internal): frontend <-> backend. Backend không có đường ra internet nào.
 #   public: chỉ frontend, để mở cổng cho trình duyệt trên host. Frontend chỉ phục vụ file tĩnh,
 #   không giữ token / key nào và không thấy proxy.
@@ -29,11 +32,20 @@ x-client: &client
   profiles: ["clients"]
   environment:
     DEVICE_TOKEN_FILE: /run/secrets/device_token
+    # Ra web chỉ qua firewall; gọi AI qua proxy thì đi thẳng (NO_PROXY), không qua firewall.
+    HTTP_PROXY: &firewall_url http://firewall:3128
+    HTTPS_PROXY: *firewall_url
+    http_proxy: *firewall_url
+    https_proxy: *firewall_url
+    NO_PROXY: &no_proxy proxy,backend,localhost,127.0.0.1
+    no_proxy: *no_proxy
   networks: [office]
   stdin_open: true
   tty: true
   depends_on:
     proxy:
+      condition: service_healthy
+    firewall:
       condition: service_healthy
 
 services:
@@ -73,6 +85,25 @@ services:
     networks: [egress, office]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8080/', method='HEAD'), timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  # Lối ra web duy nhất của laptop: egress proxy chặn theo tên miền (network/firewall/forward_proxy.py).
+  # Không giữ key hay token nào. Sửa network/firewall/rules.json là có hiệu lực ở kết nối kế tiếp.
+  firewall:
+    build: ./network
+    image: pii-detection-proxy:local  # cùng image với proxy, chỉ khác command
+    command: ["python", "firewall/forward_proxy.py"]
+    environment:
+      FIREWALL_HOST: 0.0.0.0
+      FIREWALL_PORT: "3128"
+    volumes:
+      - ./network/firewall/rules.json:/app/firewall/rules.json:ro
+      - ./network/logs:/app/logs
+    networks: [egress, office]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:3128/healthz', timeout=2)"]
       interval: 2s
       timeout: 3s
       retries: 15
@@ -195,7 +226,7 @@ services:
       - {type: bind, source: ./backend/mdm/tokens/LT-SALE-04.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
 
 networks:
-  egress: {}
+  egress: {}  # chỉ proxy và firewall
   office:
     internal: true  # không có internet
   web:
