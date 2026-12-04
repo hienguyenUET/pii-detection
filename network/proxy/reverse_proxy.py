@@ -38,6 +38,7 @@ Chỉ dùng thư viện chuẩn.
 import hashlib
 import json
 import os
+import socket
 import sqlite3
 import ssl
 import sys
@@ -46,11 +47,14 @@ import urllib.error
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote
+from select import select
+from threading import Event, Thread
+from urllib.parse import quote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from detector import Detector  # noqa: E402
@@ -115,6 +119,34 @@ MASK_FIELDS = {
 TLS = ssl.create_default_context()
 if not TLS.cert_store_stats()["x509_ca"] and os.path.exists("/etc/ssl/cert.pem"):
     TLS.load_verify_locations("/etc/ssl/cert.pem")  # python.org build trên macOS thiếu CA
+
+
+def peer_closed(connection):
+    try:
+        return bool(select([connection], [], [], 0)[0]) and not connection.recv(1, socket.MSG_PEEK)
+    except OSError:
+        return True
+
+
+@contextmanager
+def stop_provider_on_disconnect(client, provider_socket):
+    done = Event()
+
+    def watch():
+        while not done.wait(0.1):
+            if peer_closed(client):
+                # Đóng socket đang chờ phản hồi, kể cả khi provider chưa gửi header.
+                with suppress(OSError):
+                    provider_socket.shutdown(socket.SHUT_RDWR)
+                return
+
+    watcher = Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        done.set()
+        watcher.join()
 
 HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding",
        "accept-encoding", "te", "upgrade", "proxy-connection"}
@@ -410,9 +442,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if PROVIDERS[provider]["dry_run"]:
             return self.dry_run(provider, upath, body or {}, ctx, started)
-        self.forward(provider, upath, raw, ctx, started)
+        streaming_web = identity["source"] == "web" and (body or {}).get("stream") is True
+        self.forward(provider, upath, raw, ctx, started, streaming_web)
 
-    def forward(self, provider: str, upath: str, raw: bytes, ctx: dict, started: float):
+    def forward(self, provider: str, upath: str, raw: bytes, ctx: dict, started: float, streaming_web: bool):
         conf = PROVIDERS[provider]
         query = self.path[len(ctx["path"]):]
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP | CREDS}
@@ -420,28 +453,46 @@ class Handler(BaseHTTPRequestHandler):
         req = urllib.request.Request(conf["upstream"] + upath + query,
                                      data=raw if self.command == "POST" else None,
                                      headers=headers, method=self.command)
-        try:
-            resp = urllib.request.urlopen(req, context=TLS, timeout=600)
-        except urllib.error.HTTPError as e:
-            resp = e
-        except Exception as e:
-            return self.reject(502, "api_error", f"Không kết nối được upstream: {e}", ctx)
+        with ExitStack() as resources:
+            try:
+                if streaming_web:
+                    if peer_closed(self.connection):
+                        raise ConnectionAbortedError()
+                    target = urlsplit(req.full_url)
+                    transport = (HTTPSConnection(target.hostname, target.port, timeout=600, context=TLS)
+                                 if target.scheme == "https" else HTTPConnection(target.hostname, target.port, timeout=600))
+                    resources.callback(transport.close)
+                    transport.connect()
+                    if peer_closed(self.connection):
+                        raise ConnectionAbortedError()
+                    resources.enter_context(stop_provider_on_disconnect(self.connection, transport.sock))
+                    transport.request(req.method, req.selector, req.data, dict(req.header_items()))
+                    resp = transport.getresponse()
+                else:
+                    resp = urllib.request.urlopen(req, context=TLS, timeout=600)
+            except urllib.error.HTTPError as error:
+                resp = error
+            except Exception as error:
+                if streaming_web and peer_closed(self.connection):
+                    audit({**ctx, "action": "cancelled", "status": 499,
+                           "latency_ms": int((time.monotonic() - started) * 1000)})
+                else:
+                    self.reject(502, "api_error", f"Không kết nối được upstream: {error}", ctx)
+                return
 
-        audit({**ctx, "action": "forwarded", "status": resp.status,
-               "latency_ms": int((time.monotonic() - started) * 1000)})
-        self.send_response(resp.status)
-        for k, v in resp.headers.items():
-            if k.lower() not in HOP:
-                self.send_header(k, v)
-        self.end_headers()
-        try:
-            with resp:
+            resources.enter_context(resp)
+            audit({**ctx, "action": "forwarded", "status": resp.status,
+                   "latency_ms": int((time.monotonic() - started) * 1000)})
+            with suppress(OSError, HTTPException):
+                self.send_response(resp.status)
+                for k, v in resp.headers.items():
+                    if k.lower() not in HOP:
+                        self.send_header(k, v)
+                self.end_headers()
                 read = getattr(resp, "read1", resp.read)
                 while chunk := read(65536):
                     self.wfile.write(chunk)
                     self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
 
     # ---------- dry-run: không có key, trả lời giả cho thấy nội dung sẽ được gửi đi ----------
     def dry_run(self, provider: str, upath: str, body: dict, ctx: dict, started: float):

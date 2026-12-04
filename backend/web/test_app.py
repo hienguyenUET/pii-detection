@@ -13,6 +13,7 @@ import unittest
 from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from select import select
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'network'))
@@ -46,6 +47,8 @@ class Upstream(BaseHTTPRequestHandler):
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if payload.get('stream'):
+            return self.stream(payload)
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Set-Cookie', 'should-not-reach-browser=1')
@@ -55,6 +58,27 @@ class Upstream(BaseHTTPRequestHandler):
             'key': self.headers.get('Authorization') or self.headers.get('X-Api-Key'),
             'auth_user': self.headers.get('X-Auth-User'),
         }).encode())
+
+    def stream(self, payload):
+        probe = getattr(self.server, 'disconnect_probe', None)
+        if not probe or not probe[0]:
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Set-Cookie', 'should-not-reach-browser=1')
+            self.end_headers()
+            self.event({'path': self.path, 'payload': payload})
+        if probe:
+            _, started, disconnected = probe
+            started.set()
+            if select([self.connection], [], [], 4)[0] and not self.connection.recv(1):
+                disconnected.set()
+            return
+        self.server.finish_stream.wait(4)
+        self.event({'type': 'response.completed' if self.path == '/v1/responses' else 'message_stop'})
+
+    def event(self, data):
+        self.wfile.write(f'data: {json.dumps(data)}\n\n'.encode())
+        self.wfile.flush()
 
     def log_message(self, *_):
         pass
@@ -78,7 +102,8 @@ class WebTests(unittest.TestCase):
         resources.enter_context(patch.multiple(web, DB_FILE=cls.db, SERVICE_TOKEN_FILE=token_file,
                                                PROXY_URL=f'http://127.0.0.1:{cls.proxy_server.server_port}'))
         cls.server = cls.start_server(resources, web.Handler)
-        upstream = cls.start_server(resources, Upstream)
+        upstream = cls.upstream = cls.start_server(resources, Upstream)
+        upstream.finish_stream = threading.Event()
         resources.enter_context(patch.dict(proxy.PROVIDERS, {
             name: {**settings, 'dry_run': False, 'key': 'test-org-key',
                    'upstream': f'http://127.0.0.1:{upstream.server_port}'}
@@ -187,6 +212,67 @@ class WebTests(unittest.TestCase):
             'model': 'gpt-5.5', 'effort': 'low',
             'messages': [{'role': 'user', 'content': 'Thẻ 4111 1111 1111 1111'}],
         }, cookie)[0], 403)
+
+    def open_chat_stream(self, conn, cookie, model):
+        conn.request('POST', '/api/chat', json.dumps({
+            'model': model, 'messages': [{'role': 'user', 'content': 'Email test@example.com'}],
+        }), {'Cookie': cookie, 'X-Dept-Web': '1', 'Content-Type': 'application/json',
+             'Accept': 'text/event-stream'})
+
+    def test_chat_relays_stream_before_provider_finishes(self):
+        cookie = self.login('hr1')
+        for model, provider in [('gpt-5.5', 'openai'), ('claude-sonnet-4-6', 'anthropic')]:
+            with self.subTest(provider=provider), closing(http.client.HTTPConnection(
+                    '127.0.0.1', self.server.server_port, timeout=2)) as conn:
+                self.upstream.finish_stream.clear()
+                try:
+                    self.open_chat_stream(conn, cookie, model)
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(response.headers.get_content_type(), 'text/event-stream')
+                        self.assertEqual(response.getheader('X-Accel-Buffering'), 'no')
+                        self.assertIsNone(response.getheader('Set-Cookie'))
+                        event = json.loads(response.readline().removeprefix(b'data: '))
+                        payload = event['payload']
+                        self.assertIs(payload['stream'], True)
+                        if provider == 'openai':
+                            self.assertEqual(payload['reasoning'], {'effort': 'high', 'summary': 'auto'})
+                            self.assertIn('[EMAIL_', payload['input'][0]['content'])
+                        else:
+                            self.assertEqual(payload['thinking'], {'type': 'adaptive', 'display': 'summarized'})
+                            self.assertIn('[EMAIL_', payload['messages'][0]['content'])
+                        self.upstream.finish_stream.set()
+                        self.assertIn(b'completed' if provider == 'openai' else b'message_stop', response.read())
+                finally:
+                    self.upstream.finish_stream.set()
+
+    def test_stream_request_still_honors_blocking_policy(self):
+        cookie = self.login('hr1')
+        with closing(http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=2)) as conn:
+            conn.request('POST', '/api/chat', json.dumps({
+                'model': 'gpt-5.5', 'messages': [{'role': 'user', 'content': 'Thẻ 4111 1111 1111 1111'}],
+            }), {'Cookie': cookie, 'X-Dept-Web': '1', 'Content-Type': 'application/json',
+                 'Accept': 'text/event-stream'})
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, 403)
+                self.assertIn('Phòng HR', json.loads(response.read())['error']['message'])
+
+    def test_closing_browser_stream_cancels_idle_provider(self):
+        cookie = self.login('hr1')
+        for before_headers in (True, False):
+            with self.subTest(before_headers=before_headers):
+                started, disconnected = threading.Event(), threading.Event()
+                self.upstream.disconnect_probe = (before_headers, started, disconnected)
+                try:
+                    with closing(http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=2)) as conn:
+                        self.open_chat_stream(conn, cookie, 'gpt-5.5')
+                        self.assertTrue(started.wait(2), 'Yêu cầu chưa tới nhà cung cấp')
+                        if not before_headers:
+                            with conn.getresponse() as response:
+                                self.assertTrue(response.readline().startswith(b'data: '))
+                    self.assertTrue(disconnected.wait(2), 'Nhà cung cấp vẫn chờ trên kết nối đã huỷ')
+                finally:
+                    self.upstream.disconnect_probe = None
 
     def test_web_models_default_to_high_without_an_off_effort(self):
         cookie = self.login('hr1')

@@ -18,16 +18,19 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import sys
 import time
 import urllib.error
 import urllib.request
-from contextlib import closing
+from contextlib import closing, contextmanager, suppress
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from select import select
+from threading import Event, Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent  # backend/
@@ -85,18 +88,51 @@ def checked_password(data):
     return password
 
 
-def call_proxy(method, path, body=None, username=None, headers=None, timeout=600):
-    """(status, body) từ proxy. Lỗi HTTP của proxy được trả về nguyên văn; không kết nối được -> OSError."""
+def proxy_request(method, path, body=None, username=None, headers=None):
     request = urllib.request.Request(PROXY_URL + path, data=body, method=method, headers=dict(headers or {}))
     request.add_header('Authorization', 'Bearer ' + SERVICE_TOKEN_FILE.read_text(encoding='utf-8').strip())
     if username:
         request.add_header('X-Auth-User', username)
+    return request
+
+
+def call_proxy(method, path, body=None, username=None, headers=None, timeout=600):
+    """(status, body) từ proxy. Lỗi HTTP của proxy được trả về nguyên văn; không kết nối được -> OSError."""
+    request = proxy_request(method, path, body, username, headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as error:
         with error:
             return error.code, error.read()
+
+
+def peer_closed(connection):
+    try:
+        return bool(select([connection], [], [], 0)[0]) and not connection.recv(1, socket.MSG_PEEK)
+    except OSError:
+        return True
+
+
+@contextmanager
+def stop_proxy_on_disconnect(browser, proxy_socket):
+    done = Event()
+
+    def watch():
+        while not done.wait(0.1):
+            if peer_closed(browser):
+                # Đánh thức cả luồng đang chờ header hoặc chunk từ proxy.
+                with suppress(OSError):
+                    proxy_socket.shutdown(socket.SHUT_RDWR)
+                return
+
+    watcher = Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        done.set()
+        watcher.join()
 
 
 def web_models(username):
@@ -137,7 +173,10 @@ class WebApp:
                 self.api(path, self.http.command)
             except APIError as error:
                 self.respond(error.status, {'error': error.code})
-            except (OSError, sqlite3.Error, ValueError):
+            except ConnectionError:
+                if not peer_closed(self.http.connection):
+                    self.respond(503, {'error': 'serviceUnavailable'})
+            except (OSError, HTTPException, sqlite3.Error, ValueError):
                 self.respond(503, {'error': 'serviceUnavailable'})
             return True
         return False  # giao diện do frontend phục vụ
@@ -307,6 +346,7 @@ class WebApp:
             role = 'assistant' if i % 2 else 'user'
             require(isinstance(message, dict) and set(message) == {'role', 'content'} and message['role'] == role
                     and isinstance(message['content'], str) and message['content'].strip(), 400, 'invalidRequest')
+        streaming = self.http.headers.get('Accept') == 'text/event-stream'
         headers = {'Content-Type': 'application/json'}
         if provider == 'openai':
             path = '/openai/v1/responses'
@@ -317,8 +357,15 @@ class WebApp:
                            thinking={'type': 'adaptive'}, output_config={'effort': effort})
             headers['Anthropic-Version'] = '2023-06-01'
         # Proxy áp policy theo phòng ban của tài khoản, che dữ liệu, ghi audit rồi mới gửi lên provider.
-        # Trả nguyên status + JSON của proxy (lỗi chặn của proxy bắt đầu bằng "Phòng ..."), không kèm
-        # header nào của upstream (cookie...).
+        if streaming:
+            payload['stream'] = True
+            headers['Accept'] = 'text/event-stream'
+            if provider == 'openai':
+                payload['reasoning']['summary'] = 'auto'
+            else:
+                payload['thinking']['display'] = 'summarized'
+            request = proxy_request('POST', path, json.dumps(payload).encode(), user['username'], headers)
+            return self.http.stream_proxy(request)
         status, body = call_proxy('POST', path, json.dumps(payload).encode(), user['username'], headers)
         self.http.reply_raw(status, body)
 
@@ -343,6 +390,39 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
+
+    def stream_proxy(self, request):
+        if peer_closed(self.connection):
+            return
+        target = urlsplit(request.full_url)
+        connection = HTTPSConnection if target.scheme == 'https' else HTTPConnection
+        try:
+            with closing(connection(target.hostname, target.port, timeout=600)) as transport:
+                transport.connect()
+                if peer_closed(self.connection):
+                    return
+                with stop_proxy_on_disconnect(self.connection, transport.sock):
+                    transport.request(request.method, request.selector, request.data, dict(request.header_items()))
+                    with transport.getresponse() as response:
+                        content_type = response.getheader('Content-Type', '').partition(';')[0]
+                        if response.status != 200 or content_type != 'text/event-stream':
+                            return self.reply_raw(response.status, response.read())
+                        self.reply_stream(response)
+        except (OSError, HTTPException):
+            if not peer_closed(self.connection):
+                raise
+
+    def reply_stream(self, response):
+        # Sau header SSE, khi kết nối lỗi thì đóng luồng để frontend nhận biết phản hồi bị gián đoạn.
+        with suppress(OSError, HTTPException):
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.end_headers()
+            while chunk := response.read1(65536):
+                self.wfile.write(chunk)
 
     def route(self):
         if urlsplit(self.path).path == '/healthz':
