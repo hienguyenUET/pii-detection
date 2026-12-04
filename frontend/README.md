@@ -31,7 +31,7 @@ Khi chờ model, chat hiện **Đang suy nghĩ…** kèm đoạn tóm tắt suy 
 
 Dưới mỗi tin nhắn là giờ gửi (24h) và nút sao chép. Giờ và nút sao chép của câu hỏi chỉ hiện khi rê chuột hoặc dùng bàn phím; nút sao chép của câu trả lời luôn hiện. Trong ô chat, `↑` ở dòng đầu lấy lại câu hỏi trước của hội thoại (mới nhất trước), `↓` ở dòng cuối đi tới câu sau rồi trả lại bản nháp.
 
-Thanh trên cùng hiện tên cuộc trò chuyện đang mở. Thanh điều hướng bên trái mặc định thu gọn. Trên màn hình rộng, khung **Hội thoại gần đây** kéo mép phải để đổi độ rộng (180–420px, hoặc ←/→ khi focus vào mép), kéo hẹp quá mức thì tự đóng; nút bên trái tiêu đề đóng / mở khung này. Độ rộng và trạng thái đóng / mở được lưu trong trình duyệt.
+Thanh trên cùng hiện tên cuộc trò chuyện đang mở. Thanh điều hướng bên trái mặc định thu gọn. Trên màn hình rộng, khung **Hội thoại gần đây** kéo mép phải để đổi độ rộng (tối đa 420px, hoặc ←/→ khi focus vào mép); kéo hẹp tới mức chữ trong khung sắp xuống dòng thì khung tự đóng; nút bên trái tiêu đề đóng / mở khung này. Độ rộng và trạng thái đóng / mở được lưu trong trình duyệt.
 
 Khi hội thoại có từ hai câu hỏi và khung chat đủ rộng, cạnh trái có thanh vạch: mỗi vạch là một câu hỏi, vạch của các câu đang hiện trên màn hình sáng hơn. Rê chuột hoặc Tab tới vạch để xem trước câu hỏi và đầu câu trả lời, bấm để cuộn tới, và đánh dấu câu hỏi bằng nút bookmark (chỉ giữ trong phiên). Nút lên đầu (giữa mép trên) và xuống cuối (giữa mép dưới) hiện khi khung chat đã cuộn khỏi đầu hoặc cuối.
 

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Navigate, useLocation } from 'react-router-dom';
 import { Alert, Avatar, Box, Button, CircularProgress, CssBaseline, Drawer, IconButton,
@@ -103,13 +103,29 @@ function blankConversation(id) {
   return { id, title: '', lastSentAt: 0, messages: [], draft: '', pending: null, error: '' };
 }
 
-// Độ rộng khung "Hội thoại gần đây": kéo hẹp quá mức collapse thì tự đóng, kéo ra lại thì mở.
-const HISTORY = { min: 180, max: 420, collapse: 140, initial: 220 };
-const historyWidthOf = value => Math.min(HISTORY.max, Math.max(HISTORY.min, Math.round(value)));
+// Độ rộng khung "Hội thoại gần đây". Hẹp nhất là vừa đủ cho nút "Cuộc trò chuyện mới", tiêu đề và dòng "Chưa có hội thoại" trên một dòng
+// (đo theo ngôn ngữ đang dùng); kéo hẹp hơn mức đó thì khung đóng luôn thay vì để chữ xuống dòng.
+const HISTORY = { max: 420, initial: 220 };
+const historyWidthOf = value => Math.min(HISTORY.max, Math.round(value));
+
+function historyMinWidth(pane) {
+  const content = pane.firstElementChild;
+  const style = getComputedStyle(content);
+  let widest = 0;
+  for (const element of content.querySelectorAll('.new-chat, h2, .history-empty')) {
+    const probe = element.cloneNode(true);
+    probe.style.cssText = 'position: absolute; visibility: hidden; width: max-content; white-space: nowrap';
+    content.append(probe);
+    widest = Math.max(widest, probe.getBoundingClientRect().width);
+    probe.remove();
+  }
+  return Math.ceil(widest + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight));
+}
 
 function Workspace({ t, preferences, user, onUser, onExpired }) {
   const { pathname } = useLocation();
   const showUsers = pathname === '/users' && user.role === 'admin';
+  const desktop = useMediaQuery('(min-width: 840px)');
   const [collapsed, setCollapsed] = useState(true);
   const [drawer, setDrawer] = useState(false);
   const [conversations, setConversations] = useState(() => [blankConversation(0)]);
@@ -121,6 +137,13 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
     historyWidthOf(Number(localStorage.getItem('dept-history-width')) || HISTORY.initial));
   const [historyOpen, setHistoryOpen] = useState(() => localStorage.getItem('dept-history-open') !== 'false');
   const [resizing, setResizing] = useState(false);
+  const historyPane = useRef(null);
+  // Mở khung (hoặc đổi ngôn ngữ) mà độ rộng đã lưu hẹp hơn mức tối thiểu thì nới ra cho chữ không xuống dòng.
+  useLayoutEffect(() => {
+    if (!historyOpen || !historyPane.current) return;
+    const min = historyMinWidth(historyPane.current);
+    setHistoryWidth(width => Math.max(width, min));
+  }, [historyOpen, t, desktop, showUsers]);
   useEffect(() => { localStorage.setItem('dept-history-width', historyWidth); }, [historyWidth]);
   useEffect(() => { localStorage.setItem('dept-history-open', historyOpen); }, [historyOpen]);
   useEffect(() => {
@@ -133,12 +156,13 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
     const handle = event.currentTarget;
     const startX = event.clientX;
     const startWidth = historyOpen ? historyWidth : 0;
+    const min = historyMinWidth(historyPane.current);
     let open = historyOpen;
     handle.setPointerCapture(event.pointerId);
     setResizing(true);
     const move = moveEvent => {
       const width = startWidth + moveEvent.clientX - startX;
-      open = width >= HISTORY.collapse;
+      open = width >= min;
       setHistoryOpen(open);
       if (open) setHistoryWidth(historyWidthOf(width));
     };
@@ -159,12 +183,11 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
     if (!step) return;
     event.preventDefault();
     if (!historyOpen) setHistoryOpen(step > 0);
-    else if (historyWidth + step < HISTORY.min) setHistoryOpen(false);
+    else if (historyWidth + step < historyMinWidth(historyPane.current)) setHistoryOpen(false);
     else setHistoryWidth(historyWidthOf(historyWidth + step));
   }
   const conversation = conversations.find(item => item.id === conversationId);
   const recent = conversations.filter(item => item.title).sort((a, b) => b.lastSentAt - a.lastSentAt || b.id - a.id);
-  const desktop = useMediaQuery('(min-width: 840px)');
   const initials = user.full_name.trim().split(/\s+/).slice(0, 2).map(part => Array.from(part)[0]).join('');
   async function signOut() {
     setSigningOut(true);
@@ -256,7 +279,7 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
     {renderSidebar(!desktop || collapsed)}
     {!desktop && <Drawer open={drawer} onClose={() => setDrawer(false)}>{renderSidebar(false)}</Drawer>}
     {desktop && !showUsers && <>
-      <Box id="history-pane" style={{ width: historyOpen ? historyWidth : 0, '--history-width': `${historyWidth}px` }}
+      <Box id="history-pane" ref={historyPane} style={{ width: historyOpen ? historyWidth : 0, '--history-width': `${historyWidth}px` }}
         className={['history-pane', !historyOpen && 'history-pane--closed', resizing && 'history-pane--resizing'].filter(Boolean).join(' ')}
         inert={!historyOpen}>{history}</Box>
       <div className="history-resizer" role="separator" aria-orientation="vertical" aria-controls="history-pane"
