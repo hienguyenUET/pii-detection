@@ -1,0 +1,8 @@
+# Device token gốc (plaintext) - không bao giờ commit
+mdm/tokens.local.json
+# Sinh ra khi chạy
+__pycache__/
+*.pyc
+logs/*.jsonl
+.DS_Store
+mdm/devices.json

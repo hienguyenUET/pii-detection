@@ -1,0 +1,63 @@
+%% Luồng hiện tại của hệ thống (abstract level)
+%% Nét liền = đã implement, nét đứt = khuyến nghị / chưa implement
+flowchart LR
+    subgraph Users["Người dùng (11 laptop MDM)"]
+        HR["HR x2"]
+        IT["IT x5"]
+        SALE["Sale x4"]
+    end
+
+    subgraph Laptop["Laptop MDM"]
+        APP["Chatbot / Claude Code<br/>chỉ giữ device token,<br/>không có key Anthropic"]
+    end
+
+    subgraph Data["Dữ liệu công ty (VN + JP)"]
+        DB[("company.db<br/>khách hàng, hợp đồng")]
+        CSV[("CSV<br/>khách hàng, hợp đồng")]
+        CAT["catalog<br/>cột nào nhạy cảm"]
+    end
+
+    subgraph Proxy["Reverse proxy"]
+        AUTH{"Xác thực thiết bị"}
+        PATH{"Path được phép?"}
+        DET["Detect + mask<br/>dictionary + pattern"]
+        POL["Policy riêng từng phòng<br/>gửi nguyên văn / che / chặn,<br/>path được phép"]
+        SWAP["Đổi sang API key<br/>của tổ chức"]
+    end
+
+    MDM["MDM<br/>danh sách thiết bị,<br/>device token, managed settings"]
+    LOG[("Audit log<br/>chỉ ghi bản đã che")]
+    REJ["Từ chối 401 / 403"]
+    ANT["Anthropic API"]
+    FW["Firewall / VPN<br/>chặn ra thẳng claude.ai,<br/>api.anthropic.com"]
+
+    HR --> APP
+    IT --> APP
+    SALE --> APP
+    DB -.->|"/sql, /csv"| APP
+    CSV -.->|"/sql, /csv"| APP
+
+    MDM -->|"cấp token, cấu hình"| APP
+    APP -->|"câu hỏi + device token"| AUTH
+    MDM -->|"thiết bị hợp lệ"| AUTH
+
+    AUTH -->|"gói cá nhân / key riêng /<br/>token lạ / máy bị thu hồi"| REJ
+    AUTH -->|"hợp lệ"| PATH
+    PATH -->|"không"| REJ
+    PATH -->|"có"| DET
+
+    DB --> DET
+    CSV --> DET
+    CAT --> DET
+    POL --> DET
+
+    DET -->|"lỗi detection"| REJ
+    DET -->|"request đã che"| SWAP
+    SWAP --> ANT
+    ANT -->|"câu trả lời có placeholder<br/>(stream)"| APP
+
+    REJ --> LOG
+    DET --> LOG
+
+    APP -.->|"truy cập trực tiếp: bị chặn"| FW
+    FW -.- ANT

@@ -1,0 +1,6 @@
+contract_id,customer_id,product,value_vnd,bank_account,tax_code,signed_date,status,sales_owner
+HD2025-101,KH007,Phần mềm ERP - gói Enterprise,2400000000,0061001234567,3301234567,2025-09-01,Đang hiệu lực,Hoàng Anh Khoa
+HD2025-102,KH008,Bảo hiểm nhân thọ,96000000,1023456789012,,2025-10-15,Đang hiệu lực,Đỗ Phương Linh
+HD2025-103,KH009,Thuê máy chủ cloud 24 tháng,640000000,0201000765432,2901234567,2025-11-20,Đã kết thúc,Ngô Văn Tài
+HD2025-104,KH010,Gói tư vấn tài chính,30000000,19035550001111,,2025-12-05,Đang hiệu lực,Vũ Hải Yến
+HD2025-105,KH015,Thuê máy chủ cloud 12 tháng,410000000,2049183,6430001055512,2025-12-20,Đang hiệu lực,Ngô Văn Tài

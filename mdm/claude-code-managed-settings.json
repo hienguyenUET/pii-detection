@@ -1,0 +1,7 @@
+{
+  "_comment": "MDM đẩy file này vào /Library/Application Support/ClaudeCode/managed-settings.json trên mỗi Mac (user không sửa được). Claude Code lấy device token qua apiKeyHelper (ưu tiên cao hơn đăng nhập /login của gói cá nhân) và mọi request đi qua reverse proxy. KHÔNG đặt forceLoginMethod / forceLoginOrgUUID ở đây: theo docs Claude Code, khi có các key đó thì phiên dùng apiKeyHelper bị chặn lúc khởi động. Hai key đó chỉ dùng cho hướng Team/Enterprise (đăng nhập OAuth).",
+  "apiKeyHelper": "/usr/local/bin/company-device-token",
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://ai-proxy.company.internal"
+  }
+}
