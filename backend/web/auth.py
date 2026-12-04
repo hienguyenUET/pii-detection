@@ -1,4 +1,4 @@
-"""Tài khoản đăng nhập (cho web UI sau này): bảng `users` trong data/company.db, tạo bởi data/seed.py.
+"""Tài khoản đăng nhập web: bảng `users` trong data/company.db, tạo bởi data/seed.py.
 
 Mật khẩu chỉ lưu dạng PBKDF2-SHA256 với salt riêng từng người, không bao giờ lưu nguyên văn.
 Bảng này không nằm trong data/catalog.json nên detector không đọc, và client/chat.py chặn

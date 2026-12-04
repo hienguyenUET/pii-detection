@@ -28,6 +28,9 @@ flowchart LR
     MDM["MDM<br/>danh sách thiết bị,<br/>device token, managed settings"]
     LOG[("Audit log<br/>chỉ ghi bản đã che")]
     REJ["Từ chối 401 / 403"]
+    WEB["Web React<br/>đăng nhập, chat, quản lý người dùng"]
+    WEB_AUTH["Phiên web<br/>tài khoản và phòng ban"]
+    ACCOUNTS[("company.db · users")]
     ANT["Anthropic API"]
     OAI["OpenAI API"]
     FW["Firewall / VPN<br/>chặn ra thẳng claude.ai, chatgpt.com,<br/>api.anthropic.com, api.openai.com"]
@@ -44,6 +47,9 @@ flowchart LR
 
     AUTH -->|"gói cá nhân / key riêng /<br/>token lạ / máy bị thu hồi"| REJ
     AUTH -->|"hợp lệ"| PATH
+    WEB -->|"đăng nhập / quản lý tài khoản"| WEB_AUTH
+    WEB_AUTH <-->|"xác thực và kiểm tra quyền admin"| ACCOUNTS
+    WEB_AUTH -->|"prompt + phòng ban của tài khoản"| PATH
     PATH -->|"không"| REJ
     PATH -->|"có"| DET
 
@@ -58,6 +64,8 @@ flowchart LR
     SWAP -->|"/openai/v1/..."| OAI
     ANT -->|"câu trả lời có placeholder<br/>(stream)"| APP
     OAI -->|"câu trả lời có placeholder<br/>(stream)"| APP
+    ANT -->|"câu trả lời có placeholder"| WEB
+    OAI -->|"câu trả lời có placeholder"| WEB
 
     REJ --> LOG
     DET --> LOG

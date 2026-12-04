@@ -9,7 +9,7 @@ A demo of a company-side reverse proxy that sits between MDM-managed laptops (HR
 ## Layout
 
 - `backend/`: all Python code and data (the uv project: `pyproject.toml`, `uv.lock`, `.venv`, `.env`). **Paths in the rest of this file are relative to `backend/`, and `uv` commands run from there.**
-- `frontend/`: future web UI (no code yet). It will log in against the `users` table (see below).
+- `frontend/`: React + Material UI Core web UI. See `frontend/README.md` for run commands and supported models.
 - `docker-compose.yml` (repo root): isolated test environment, see "Docker" below.
 
 README.md, code comments, user-facing messages and audit `reason` strings are in Vietnamese; keep new ones in Vietnamese to match. `flow.mmd` is the architecture diagram (solid edges = implemented, dashed = recommended/not implemented); update it when the flow changes.
@@ -25,7 +25,7 @@ uv run mdm/enroll.py                # create devices.json + tokens.local.json + 
                                     # (if devices.json exists: only rewrites tokens/ from tokens.local.json)
 uv run mdm/enroll.py --force        # reissue every device token (invalidates old ones)
 
-uv run proxy/reverse_proxy.py       # a provider without its ORG_*_API_KEY runs DRY-RUN: nothing leaves the
+uv run backend                      # a provider without its ORG_*_API_KEY runs DRY-RUN: nothing leaves the
                                     # machine, responds with the masked prompt that would have been sent
 cp .env.example .env                # org keys go in .env (gitignored); shell env vars override it
 
@@ -53,7 +53,7 @@ To test live forwarding without real keys, point `PROXY_UPSTREAM` / `PROXY_OPENA
 ## Architecture
 
 Request flow in `proxy/reverse_proxy.py` `Handler.handle_request`:
-0. `route()`: `/openai/...` goes to OpenAI with the prefix stripped; everything else goes to Anthropic. The prefix exists because both APIs have `/v1/models`. `policy.json` `allowed_paths` use the proxy-side path (with `/openai`).
+0. `route()`: `/openai/...` goes to OpenAI with the prefix stripped; other provider paths go to Anthropic. The prefix exists because both APIs have `/v1/models`. `policy.json` `allowed_paths` use the proxy-side path (with `/openai`).
 1. `identify()`: token from `x-api-key` or `Authorization: Bearer`. `sk-ant-oat*` (personal Pro/Max OAuth), other `sk-ant-*` and any `sk-*` (personal Anthropic/OpenAI keys) → 403; device tokens start with `mdm-`; unknown → 401. Token is matched by sha256 against `mdm/devices.json`; `status != "active"` or `managed: false` → 403.
 2. Department policy from `proxy/policy.json` (`departments[dept]`, else `default`); path must match `allowed_paths`.
 3. Any request body is masked with `MaskSession.mask_fields(body, MASK_FIELDS[(provider, upstream_path)])` (Anthropic messages: `system`/`messages`; Chat Completions: `messages`; Responses: `instructions`/`input`/`prompt`). A body sent to a path missing from `MASK_FIELDS` is rejected 403, even if `allowed_paths` permits it; add the path there when supporting a new endpoint. Labels in `allow_labels` pass through verbatim (counted in `allowed`), everything else detected is masked. If any detected label (masked **or** allowed) is in `block_labels`, the whole request is rejected 403.
@@ -74,7 +74,9 @@ Invariants to preserve:
 - **Audit log never holds tokens or masked values**: `prompt_preview` is taken from the masked body (so values a department's `allow_labels` lets through do appear); block-label rejections log only label counts.
 - `mdm/claude-code-managed-settings.json` routes Claude Code through the proxy via `ANTHROPIC_BASE_URL` + `apiKeyHelper`. Do not add `forceLoginMethod` / `forceLoginOrgUUID`; they block `apiKeyHelper` sessions at startup.
 
-Login accounts (for a web UI not built yet) live in the `users` table of `data/company.db`, created by `data/seed.py` from `STAFF` / `device_id_for` in `mdm/enroll.py`; schema and PBKDF2 hashing are in `web/auth.py`. Usernames `hr1..`, `it1..`, `sales1..`; `it1` is the only admin; `department` must match the `policy.json` keys (`HR`, `IT`, `Sale`). Passwords are only ever stored hashed; re-seeding resets them all to the demo default. `client/chat.py` uses a SQLite authorizer (`PRIVATE_TABLES`) so `/sql` cannot read `users`; keep any new credential table out of `catalog.json` and add it there.
+Login accounts live in the `users` table of `data/company.db`, created by `data/seed.py` from `STAFF` / `device_id_for` in `mdm/enroll.py`. The seed gives `it1` the admin role. Schema and PBKDF2 hashing are in `web/auth.py`. Passwords are only ever stored hashed; re-seeding resets accounts to the demo data. `client/chat.py` uses a SQLite authorizer (`PRIVATE_TABLES`) so `/sql` cannot read `users`; keep any new credential table out of `catalog.json` and add it there.
+
+`uv run backend` enables `web/app.py` on loopback and serves `frontend/dist` if built. `WEB_ENABLED=0` disables web, and `WEB_ENABLED=1` explicitly enables it. The browser authenticates via a server-side session, and chat goes through `Handler.handle_provider` using the current user's department. `department` must match the `policy.json` keys (`HR`, `IT`, `Sale`). Existing device clients keep their MDM authentication. Web user management requires a writable database.
 
 `mdm/tokens.local.json` and `mdm/tokens/*.token` hold the plaintext device tokens (demo only; `client/chat.py` reads `--token-file`/`DEVICE_TOKEN_FILE` first, else `tokens.local.json` by `--device`). Don't print or copy their contents. `devices.json` stores only hashes. All three are gitignored.
 

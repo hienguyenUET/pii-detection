@@ -14,11 +14,12 @@
 
 ```
 docker-compose.yml       môi trường cách ly: proxy + 3 laptop giả (HR, IT, Sale) chung một mạng không có internet
-frontend/                web UI (chưa có code)
+frontend/                web UI React + Material UI Core
 backend/                 toàn bộ phần Python, các đường dẫn bên dưới tính từ đây:
 
 data/seed.py             tạo mock data: company.db (SQLite) + customers.csv + contracts.csv + bảng users
-web/auth.py              schema bảng users, băm / kiểm tra mật khẩu (cho web UI sau này)
+web/auth.py              schema bảng users, băm / kiểm tra mật khẩu
+web/app.py               đăng nhập, quản lý người dùng và chatbot web dùng chung proxy
 data/catalog.json        cột nào nhạy cảm, gắn nhãn gì
 mdm/enroll.py            đăng ký 11 laptop, cấp device token -> devices.json (chỉ lưu hash)
 mdm/claude-code-managed-settings.json   mẫu cấu hình MDM đẩy xuống máy cho Claude Code
@@ -56,6 +57,20 @@ Không nhạy cảm (gửi bình thường): mã KH/HĐ, quốc tịch, thành p
 
 Cột: `username`, `password_hash`, `role` (`user` / `admin`, có ràng buộc CHECK), `department` (trùng tên phòng trong `policy.json`), `full_name`, `device_id` (laptop MDM của người đó). Mật khẩu mặc định của mọi tài khoản là `password`, chỉ lưu hash PBKDF2-SHA256 có salt riêng. Chạy lại `data/seed.py` sẽ đặt lại toàn bộ mật khẩu về mặc định. Bảng này không nằm trong `catalog.json`, và `/sql` trong chatbot không đọc được bảng này, nên hash mật khẩu không bao giờ bị gửi lên AI.
 
+## Chạy giao diện web
+
+Từ thư mục gốc, build giao diện rồi khởi động backend. Lệnh `uv run backend` tự bật web khi lắng nghe trên loopback. Dữ liệu mẫu có sẵn trong `backend/data/company.db`.
+
+```sh
+cd frontend
+npm ci
+npm run build
+cd ../backend
+PROXY_DRY_RUN=1 ORG_OPENAI_API_KEY=demo-only uv run backend
+```
+
+Mở [http://127.0.0.1:8080/login](http://127.0.0.1:8080/login). Bản demo dùng `it1` / `password` cho quản trị viên và `hr1` / `password` cho người dùng thường, nếu mật khẩu chưa được thay đổi. `demo-only` bật lựa chọn OpenAI khi thử với `PROXY_DRY_RUN=1`. Để chạy thật, cấu hình API key của tổ chức trong `backend/.env` rồi chạy `uv run backend`. Xem [hướng dẫn frontend](frontend/README.md) để chạy Vite và xem bảng effort theo model.
+
 ## Chạy trên máy (uv)
 
 Cần [uv](https://docs.astral.sh/uv/). Mọi lệnh chạy trong `backend/`. `uv sync` tạo `backend/.venv` (Python >= 3.10) và cài đúng phiên bản trong `uv.lock`; `uv run` tự sync nếu chưa có.
@@ -70,7 +85,7 @@ uv run mdm/enroll.py
 cp .env.example .env             # rồi điền ORG_OPENAI_API_KEY / ORG_ANTHROPIC_API_KEY
 
 # Terminal 1: proxy. Thiếu key của bên nào -> bên đó chạy DRY-RUN (không gửi gì ra ngoài, trả về nội dung đã che)
-uv run proxy/reverse_proxy.py
+uv run backend
 
 # Terminal 2..n: mỗi terminal giả làm một laptop
 uv run client/chat.py --device LT-HR-01                          # OpenAI (mặc định), model gpt-5.5
@@ -111,7 +126,7 @@ Mạng `office` là `internal`: không có internet, laptop chỉ gọi được
 
 Thử riêng bộ detector: `uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"`
 
-Proxy tự đọc `backend/.env` khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run proxy/reverse_proxy.py`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run).
+Proxy tự đọc `backend/.env` khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run backend`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run).
 
 ## Anthropic và OpenAI
 

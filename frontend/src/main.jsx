@@ -1,0 +1,253 @@
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { BrowserRouter, Link, Navigate, useLocation } from 'react-router-dom';
+import { Alert, Avatar, Box, Button, CircularProgress, CssBaseline, Drawer, IconButton,
+  InputAdornment, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack,
+  TextField, Tooltip, Typography, useMediaQuery } from '@mui/material';
+import { AddRounded, AutoAwesomeRounded, CheckRounded, ChevronRightRounded, CloseRounded, DarkModeOutlined,
+  GroupsOutlined, LightModeOutlined, LockOutlined, LogoutRounded, MenuOpenRounded, MenuRounded, PersonOutlineRounded,
+  TranslateRounded, VisibilityOffOutlined, VisibilityOutlined, ChatBubbleOutlineRounded } from '@mui/icons-material';
+import { ThemeProvider } from '@mui/material/styles';
+import { api } from './api.js';
+import { languages, translator } from './i18n.js';
+import { workspaceTheme } from './theme.js';
+import './styles.css';
+
+const Chat = lazy(() => import('./Chat.jsx'));
+const Users = lazy(() => import('./Users.jsx'));
+
+function Brand({ t }) {
+  return <Box className="brand"><Box className="brand-mark"><AutoAwesomeRounded /></Box>
+    <Box><Typography className="brand-title">Deptspace</Typography>
+      <Typography className="brand-caption">{t('internalAssistant')}</Typography></Box>
+  </Box>;
+}
+
+function Preferences({ t, language, setLanguage, mode, setMode }) {
+  const [anchor, setAnchor] = useState(null);
+  const modeLabel = t(mode === 'dark' ? 'themeLight' : 'themeDark');
+  return <Stack direction="row" spacing={0.75} alignItems="center">
+    <Button color="inherit" aria-label={t('language')} aria-haspopup="menu" aria-expanded={Boolean(anchor)}
+      startIcon={<TranslateRounded fontSize="small" />} onClick={event => setAnchor(event.currentTarget)}>
+      {language === 'vi' ? 'VI' : language === 'ja' ? '日本語' : 'EN'}
+    </Button>
+    <Menu anchorEl={anchor} open={Boolean(anchor)} onClose={() => setAnchor(null)}
+      anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }} transformOrigin={{ vertical: 'top', horizontal: 'right' }}
+      slotProps={{ list: { 'aria-label': t('language'), sx: { minWidth: 146 } } }}>
+      {Object.entries(languages).map(([id, label]) => <MenuItem key={id} selected={id === language}
+        onClick={() => { setLanguage(id); setAnchor(null); }}>
+        <ListItemText>{label}</ListItemText>{id === language && <CheckRounded fontSize="small" sx={{ ml: 1 }} />}
+      </MenuItem>)}
+    </Menu>
+    <Tooltip title={modeLabel}><IconButton aria-label={modeLabel}
+      onClick={() => setMode(mode === 'dark' ? 'light' : 'dark')}>
+      {mode === 'dark' ? <LightModeOutlined fontSize="small" /> : <DarkModeOutlined fontSize="small" />}
+    </IconButton></Tooltip>
+  </Stack>;
+}
+
+function Login({ t, preferences, onLogin }) {
+  const [visible, setVisible] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function signIn(event) {
+    event.preventDefault();
+    setError('');
+    setBusy(true);
+    const fields = new FormData(event.currentTarget);
+    try {
+      const { user } = await api('/login', { method: 'POST', body: Object.fromEntries(fields) });
+      onLogin(user);
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <Box className="login-page">
+    <Box className="login-intro"><Brand t={t} />
+      <Box className="login-orbit" aria-hidden="true"><AutoAwesomeRounded /></Box>
+      <Box className="login-editorial">
+        <Typography component="h2" className="display-title">{t('loginHeadline')}</Typography>
+        <Typography color="text.secondary">{t('loginIntro')}</Typography>
+      </Box>
+    </Box>
+    <Box className="login-side">
+      <Box className="login-toolbar"><Box className="mobile-brand"><Brand t={t} /></Box>{preferences}</Box>
+      <Box component="form" onSubmit={signIn} className="login-form animate-page">
+        <Box className="section-icon"><LockOutlined /></Box>
+        <Typography component="h1" className="section-title">{t('signIn')}</Typography>
+        <Typography color="text.secondary" sx={{ mb: 3 }}>{t('loginHelp')}</Typography>
+        <Stack spacing={2}>
+          {error && <Alert severity="error">{t(error)}</Alert>}
+          <TextField required name="username" label={t('username')} autoComplete="username" disabled={busy}
+            slotProps={{ input: { startAdornment: <InputAdornment position="start"><PersonOutlineRounded fontSize="small" /></InputAdornment> },
+              htmlInput: { maxLength: 64, autoCapitalize: 'none' } }} />
+          <TextField required name="password" label={t('password')} autoComplete="current-password"
+            type={visible ? 'text' : 'password'} disabled={busy}
+            slotProps={{ input: { startAdornment: <InputAdornment position="start"><LockOutlined fontSize="small" /></InputAdornment>,
+              endAdornment: <InputAdornment position="end"><IconButton edge="end" size="small"
+                aria-label={t(visible ? 'hidePassword' : 'showPassword')} onClick={() => setVisible(!visible)}>
+                {visible ? <VisibilityOffOutlined fontSize="small" /> : <VisibilityOutlined fontSize="small" />}
+              </IconButton></InputAdornment> }, htmlInput: { maxLength: 128 } }} />
+          <Button type="submit" variant="contained" size="large" disabled={busy} sx={{ minHeight: 48 }}>
+            {busy ? t('load') : t('signIn')}
+          </Button>
+        </Stack>
+      </Box>
+    </Box>
+  </Box>;
+}
+
+function blankConversation(id) {
+  return { id, title: '', lastSentAt: 0, messages: [], draft: '', pending: '', error: '' };
+}
+
+function Workspace({ t, preferences, user, onUser, onExpired }) {
+  const { pathname } = useLocation();
+  const showUsers = pathname === '/users' && user.role === 'admin';
+  const [collapsed, setCollapsed] = useState(false);
+  const [drawer, setDrawer] = useState(false);
+  const [conversations, setConversations] = useState(() => [blankConversation(0)]);
+  const [conversationId, setConversationId] = useState(0);
+  const [error, setError] = useState('');
+  const [signingOut, setSigningOut] = useState(false);
+  const nextChatId = useRef(1);
+  const conversation = conversations.find(item => item.id === conversationId);
+  const recent = conversations.filter(item => item.title).sort((a, b) => b.lastSentAt - a.lastSentAt || b.id - a.id);
+  const desktop = useMediaQuery('(min-width: 840px)');
+  const initials = user.full_name.trim().split(/\s+/).slice(0, 2).map(part => Array.from(part)[0]).join('');
+  async function signOut() {
+    setSigningOut(true);
+    setError('');
+    try {
+      await api('/logout', { method: 'POST' });
+      onExpired();
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      setSigningOut(false);
+    }
+  }
+  function startChat() {
+    const id = nextChatId.current++;
+    setConversations(items => [blankConversation(id), ...items.filter(item => item.title)]);
+    openConversation(id);
+  }
+  function openConversation(id) {
+    setConversationId(id);
+    setDrawer(false);
+  }
+  function updateConversation(id, changes) {
+    setConversations(items => items.map(item => item.id === id ? { ...item, ...changes } : item));
+  }
+  const history = <Box component="aside" className="conversation-history">
+    <ListItemButton component={Link} to="/chat" className="new-chat" onClick={startChat}>
+      <ListItemIcon><AddRounded fontSize="small" /></ListItemIcon><ListItemText>{t('newChat')}</ListItemText>
+    </ListItemButton>
+    <Typography component="h2" id="conversation-history-title" variant="body2" color="text.secondary">
+      {t('conversationHistory')}
+    </Typography>
+    {recent.length ? <List component="nav" aria-labelledby="conversation-history-title" disablePadding>
+      {recent.map(({ id, title }) => <ListItemButton key={id} component={Link} to="/chat"
+        selected={id === conversationId} aria-current={id === conversationId ? 'true' : undefined}
+        title={title} onClick={() => openConversation(id)}>
+        <ListItemText primary={title} slotProps={{ primary: { noWrap: true } }} />
+      </ListItemButton>)}
+    </List> : <Typography className="history-empty" variant="body2" color="text.secondary">
+      {t('noConversations')}
+    </Typography>}
+  </Box>;
+  const navigation = [{ path: '/chat', label: t('chat'), icon: ChatBubbleOutlineRounded, selected: !showUsers }];
+  if (user.role === 'admin') {
+    navigation.push({ path: '/users', label: t('users'), icon: GroupsOutlined, selected: showUsers });
+  }
+  function renderSidebar(compact) {
+    const toggleLabel = t(desktop ? (compact ? 'expandNav' : 'collapseNav') : (compact ? 'openNav' : 'closeNav'));
+    const ToggleIcon = compact ? MenuRounded : desktop ? MenuOpenRounded : CloseRounded;
+    return <Box className={compact ? 'sidebar sidebar--compact' : 'sidebar'}>
+      <Box className="sidebar-heading">
+        {!compact && <Brand t={t} />}
+        <Tooltip title={toggleLabel} placement="right"><IconButton size="small" aria-label={toggleLabel}
+          aria-expanded={desktop ? !compact : drawer} onClick={() => {
+            if (desktop) setCollapsed(value => !value);
+            else setDrawer(compact);
+          }}><ToggleIcon /></IconButton></Tooltip>
+      </Box>
+      <List component="nav" aria-label={t('workspace')} disablePadding>
+        {navigation.map(({ path, label, icon: Icon, selected }) =>
+          <Tooltip key={path} title={compact ? label : ''} placement="right">
+            <ListItemButton component={Link} to={path} selected={selected} aria-label={label}
+              aria-current={selected ? 'page' : undefined} onClick={() => setDrawer(false)}>
+              <ListItemIcon><Icon fontSize="small" /></ListItemIcon>
+              {!compact && <ListItemText>{label}</ListItemText>}
+            </ListItemButton>
+          </Tooltip>)}
+      </List>
+      {!compact && !desktop && !showUsers && history}
+      <Stack component="footer" className="sidebar-user" spacing={1.25}>
+        {compact ? <Tooltip title={signingOut ? '' : t('signOut')} placement="right">
+          <IconButton aria-label={t('signOut')} onClick={signOut} loading={signingOut}>
+            <LogoutRounded fontSize="small" />
+          </IconButton>
+        </Tooltip> : <>
+          <Stack direction="row" alignItems="center" spacing={1}>
+            <Avatar className="account-avatar">{initials}</Avatar>
+            <Box className="account-details"><Typography noWrap>{user.full_name}</Typography>
+              <Typography noWrap variant="body2" color="text.secondary">{user.department} · {t(user.role)}</Typography></Box>
+          </Stack>
+          <Button variant="outlined" color="inherit" className="sidebar-logout" onClick={signOut}
+            startIcon={<LogoutRounded fontSize="small" />} loading={signingOut} loadingPosition="start">{t('signOut')}</Button>
+        </>}
+      </Stack>
+    </Box>;
+  }
+  return <Box className="workspace">
+    {!showUsers && pathname !== '/chat' && <Navigate to="/chat" replace />}
+    {renderSidebar(!desktop || collapsed)}
+    {!desktop && <Drawer open={drawer} onClose={() => setDrawer(false)}>{renderSidebar(false)}</Drawer>}
+    {desktop && !showUsers && history}
+    <Box className="workarea">
+      <Box component="header" className="topbar">
+        <Stack direction="row" alignItems="center" spacing={1} minWidth={0}>
+          {desktop && <><Typography variant="body2" color="text.secondary" noWrap>{t('workspace')}</Typography>
+            <ChevronRightRounded fontSize="small" color="disabled" /></>}
+          <Typography variant="body2" fontWeight={650} noWrap>{t(showUsers ? 'users' : 'chat')}</Typography>
+        </Stack>
+        {preferences}
+      </Box>
+      {error && <Alert severity="error" onClose={() => setError('')}>{t(error)}</Alert>}
+      <Suspense fallback={<Box className="page-loading"><CircularProgress aria-label={t('load')} /></Box>}>
+        <Chat t={t} hidden={showUsers} onExpired={onExpired}
+          conversation={conversation} updateConversation={updateConversation} />
+        {showUsers && <Users t={t} user={user} onUser={onUser} onExpired={onExpired} />}
+      </Suspense>
+    </Box>
+  </Box>;
+}
+
+function App() {
+  const location = useLocation();
+  const [language, setLanguage] = useState(() => {
+    const saved = localStorage.getItem('dept-language');
+    return Object.hasOwn(languages, saved) ? saved : 'vi';
+  });
+  const [mode, setMode] = useState(() => localStorage.getItem('dept-theme') === 'light' ? 'light' : 'dark');
+  const [user, setUser] = useState(undefined);
+  const reduced = useMediaQuery('(prefers-reduced-motion: reduce)');
+  const t = useMemo(() => translator(language), [language]);
+  const theme = useMemo(() => workspaceTheme(mode, reduced), [mode, reduced]);
+  useEffect(() => { localStorage.setItem('dept-language', language); document.documentElement.lang = language; }, [language]);
+  useEffect(() => { localStorage.setItem('dept-theme', mode); document.documentElement.dataset.mode = mode; }, [mode]);
+  useEffect(() => { api('/session').then(({ user }) => setUser(user)).catch(() => setUser(null)); }, []);
+  const preferences = <Preferences {...{ t, language, setLanguage, mode, setMode }} />;
+  return <ThemeProvider theme={theme}><CssBaseline />
+    {user === undefined ? <Box className="loading-screen"><CircularProgress aria-label={t('load')} /></Box>
+      : !user ? (location.pathname === '/login' ? <Login {...{ t, preferences }} onLogin={setUser} />
+        : <Navigate to="/login" replace state={{ from: location.pathname }} />)
+        : location.pathname === '/login' ? <Navigate to={location.state?.from === '/users' && user.role === 'admin' ? '/users' : '/chat'} replace />
+          : <Workspace {...{ t, preferences, user }} onUser={setUser} onExpired={() => setUser(null)} />}
+  </ThemeProvider>;
+}
+
+createRoot(document.getElementById('root')).render(<BrowserRouter><App /></BrowserRouter>);

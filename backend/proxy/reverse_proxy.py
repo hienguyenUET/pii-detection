@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Reverse proxy duy nhất được phép gọi Anthropic API và OpenAI API.
 
-    ORG_ANTHROPIC_API_KEY=sk-ant-api... ORG_OPENAI_API_KEY=sk-... uv run proxy/reverse_proxy.py
-    uv run proxy/reverse_proxy.py        # thiếu key của bên nào -> bên đó chạy DRY-RUN, không gửi gì ra ngoài
+    ORG_ANTHROPIC_API_KEY=sk-ant-api... ORG_OPENAI_API_KEY=sk-... uv run backend
+    uv run backend        # thiếu key của bên nào -> bên đó chạy DRY-RUN, không gửi gì ra ngoài
 
 Đích được chọn theo path:
     /v1/...          -> Anthropic  (ANTHROPIC_BASE_URL / base_url của SDK anthropic = gốc proxy)
@@ -36,13 +36,18 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timezone
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from detector import Detector  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from web.app import WebApp  # noqa: E402
+
 POLICY_FILE = ROOT / "proxy" / "policy.json"
 DEVICES_FILE = ROOT / "mdm" / "devices.json"
 DB_FILE = ROOT / "data" / "company.db"  # bảng users: tài khoản gắn với từng máy
@@ -70,6 +75,8 @@ load_env_file(ENV_FILE)
 HOST =os.environ.get("PROXY_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PROXY_PORT", "8080"))
 FORCE_DRY_RUN = os.environ.get("PROXY_DRY_RUN") == "1"
+WEB_ENABLED = os.environ.get("WEB_ENABLED") == "1"
+WEB_DIST = ROOT.parent / "frontend" / "dist"
 
 PROVIDERS = {
     "anthropic": {
@@ -108,6 +115,12 @@ DETECTOR = Detector()
 
 def load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def provider_auth_headers(provider: str, key: str) -> dict[str, str]:
+    if provider == "openai":
+        return {"authorization": "Bearer " + key}
+    return {"x-api-key": key}
 
 
 def audit(entry: dict) -> None:
@@ -172,10 +185,47 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        self.handle_request()
+        if not self.handle_web():
+            self.handle_request()
 
     def do_POST(self):
-        self.handle_request()
+        if not self.handle_web():
+            self.handle_request()
+
+    def do_PUT(self):
+        if not self.handle_web():
+            self.send_error(501)
+
+    def do_DELETE(self):
+        if not self.handle_web():
+            self.send_error(501)
+
+    def handle_web(self):
+        if not WEB_ENABLED:
+            return False
+        available_providers = {name for name, config in PROVIDERS.items() if config["key"].strip()}
+        return WebApp(self, DB_FILE, POLICY_FILE, WEB_DIST, available_providers).serve()
+
+    def model_available(self, provider: str, model: str) -> bool:
+        conf = PROVIDERS[provider]
+        if conf["dry_run"]:
+            return True
+        req = urllib.request.Request(f"{conf['upstream']}/v1/models/{quote(model, safe='')}")
+        if provider == "anthropic":
+            req.add_header("anthropic-version", "2023-06-01")
+        for name, value in provider_auth_headers(provider, conf["key"]).items():
+            req.add_unredirected_header(name, value)
+        try:
+            with urllib.request.urlopen(req, context=TLS, timeout=4) as response:
+                info = json.loads(response.read(1024 * 1024))
+        except urllib.error.HTTPError as error:
+            error.close()
+            return False
+        except (OSError, HTTPException, ValueError):
+            return False
+        kind = "object" if provider == "openai" else "type"
+        return (isinstance(info, dict) and info.get(kind) == "model"
+                and isinstance(info.get("id"), str) and bool(info["id"]) and info.get("lifecycle") != "retired")
 
     # ---------- helpers ----------
     def reply_json(self, status: int, obj: dict, headers: dict | None = None):
@@ -183,6 +233,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(data)))
+        if self.path.startswith("/api/"):
+            self.send_header("cache-control", "no-store")
+            self.send_header("x-content-type-options", "nosniff")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -231,24 +284,33 @@ class Handler(BaseHTTPRequestHandler):
     def handle_request(self):
         started = time.monotonic()
         path = self.path.split("?", 1)[0]
-        provider, upath = route(path)
-        ctx = {"request_id": uuid.uuid4().hex[:12], "method": self.command, "path": path,
-               "provider": provider, "client_ip": self.client_address[0]}
-
         dev, code, why = self.identify()
+        identity = {}
         if dev:
-            ctx.update(username=account_for(dev["device_id"]), device_id=dev["device_id"],
-                       user=dev["user"], department=dev["department"])
+            identity.update(username=account_for(dev["device_id"]), device_id=dev["device_id"],
+                            user=dev["user"], department=dev["department"])
         if code:
+            ctx = self.request_context(path, route(path)[0], identity)
             return self.reject(code, "authentication_error" if code == 401 else "permission_error", why, ctx)
+        self.handle_provider(path, identity, started)
+
+    def request_context(self, path, provider, identity):
+        return {"request_id": uuid.uuid4().hex[:12], "method": self.command, "path": path,
+                "provider": provider, "client_ip": self.client_address[0], **identity}
+
+    def handle_provider(self, path, identity, started, raw=None, upstream_headers=None):
+        provider, upath = route(path)
+        ctx = self.request_context(path, provider, identity)
+        department = identity["department"]
 
         policies = load_json(POLICY_FILE)
-        policy = policies["departments"].get(dev["department"], policies["default"])
+        policy = policies["departments"].get(department, policies["default"])
         if not any(path == p or path.startswith(p + "/") for p in policy.get("allowed_paths", [])):
             return self.reject(403, "permission_error",
-                               f"Phòng {dev['department']} không được gọi path {path}", ctx)
+                               f"Phòng {department} không được gọi path {path}", ctx)
 
-        raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+        if raw is None:
+            raw = self.rfile.read(int(self.headers.get("content-length") or 0))
         body, masked, allowed = None, {}, {}
         if raw:
             fields = MASK_FIELDS.get((provider, upath))
@@ -271,23 +333,22 @@ class Handler(BaseHTTPRequestHandler):
             if blocked:
                 ctx.update(masked=masked)
                 return self.reject(403, "permission_error",
-                                   f"Phòng {dev['department']} không được gửi dữ liệu loại {', '.join(blocked)}", ctx)
+                                   f"Phòng {department} không được gửi dữ liệu loại {', '.join(blocked)}", ctx)
             raw = json.dumps(body, ensure_ascii=False).encode()
         ctx.update(model=(body or {}).get("model"), masked=masked, allowed_unmasked=allowed,
                    prompt_preview=last_user_text(body or {}))
 
         if PROVIDERS[provider]["dry_run"]:
             return self.dry_run(provider, upath, body or {}, ctx, started)
-        self.forward(provider, upath, raw, ctx, started)
+        self.forward(provider, upath, raw, ctx, started, upstream_headers)
 
-    def forward(self, provider: str, upath: str, raw: bytes, ctx: dict, started: float):
+    def forward(self, provider: str, upath: str, raw: bytes, ctx: dict, started: float, upstream_headers=None):
         conf = PROVIDERS[provider]
-        query = self.path[len(ctx["path"]):]
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP | CREDS}
-        if provider == "openai":
-            headers["authorization"] = "Bearer " + conf["key"]
-        else:
-            headers["x-api-key"] = conf["key"]
+        web = upstream_headers is not None
+        query = "" if web else self.path[len(ctx["path"]):]
+        headers = dict(upstream_headers) if web else {
+            k: v for k, v in self.headers.items() if k.lower() not in HOP | CREDS}
+        headers.update(provider_auth_headers(provider, conf["key"]))
         req = urllib.request.Request(conf["upstream"] + upath + query,
                                      data=raw if self.command == "POST" else None,
                                      headers=headers, method=self.command)
@@ -301,15 +362,21 @@ class Handler(BaseHTTPRequestHandler):
         audit({**ctx, "action": "forwarded", "status": resp.status,
                "latency_ms": int((time.monotonic() - started) * 1000)})
         self.send_response(resp.status)
-        for k, v in resp.headers.items():
-            if k.lower() not in HOP:
-                self.send_header(k, v)
+        if web:
+            self.send_header("content-type", "application/json")
+            self.send_header("cache-control", "no-store")
+            self.send_header("x-content-type-options", "nosniff")
+        else:
+            for k, v in resp.headers.items():
+                if k.lower() not in HOP:
+                    self.send_header(k, v)
         self.end_headers()
         try:
-            read = getattr(resp, "read1", resp.read)
-            while chunk := read(65536):
-                self.wfile.write(chunk)
-                self.wfile.flush()
+            with resp:
+                read = getattr(resp, "read1", resp.read)
+                while chunk := read(65536):
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -394,9 +461,16 @@ class Handler(BaseHTTPRequestHandler):
                        for i, (name, data) in enumerate(events)])
 
 
-if __name__ == "__main__":
+def main(*, web_default=True):
+    global WEB_ENABLED
+    if web_default and HOST in ("127.0.0.1", "localhost"):
+        WEB_ENABLED = os.environ.get("WEB_ENABLED", "1") == "1"
     for name, p in PROVIDERS.items():
         mode = "DRY-RUN (không gửi gì ra ngoài)" if p["dry_run"] else "LIVE -> " + p["upstream"]
         print(f"[proxy] {name:<9} {p['prefix']}/v1/...  {mode}", flush=True)
     print(f"[proxy] listening on http://{HOST}:{PORT}  audit log: {AUDIT_LOG}", flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main(web_default=False)

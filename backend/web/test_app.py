@@ -1,0 +1,229 @@
+"""Kiểm tra API web qua HTTP trên database tạm; không gọi nhà cung cấp thật."""
+import hashlib
+import http.client
+import json
+import sqlite3
+import tempfile
+import threading
+import unittest
+from contextlib import ExitStack, closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from proxy import reverse_proxy as proxy
+from web.auth import USERS_SCHEMA, hash_password
+
+
+class Upstream(BaseHTTPRequestHandler):
+    def do_GET(self):
+        model = self.path.removeprefix('/v1/models/')
+        if model in ('gpt-5.5', 'gpt-5.4-mini'):
+            valid = self.headers.get('Authorization') == 'Bearer test-org-key'
+            fields = {'object': 'model'}
+        elif model in ('claude-opus-5-5', 'claude-sonnet-4-6'):
+            valid = (self.headers.get('X-Api-Key') == 'test-org-key'
+                     and self.headers.get('Anthropic-Version') == '2023-06-01')
+            fields = {'type': 'model', 'lifecycle': 'retired' if model == 'claude-opus-5-5' else 'active'}
+        else:
+            self.send_error(404)
+            return
+        if not valid:
+            self.send_error(401)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps({'id': model, **fields}).encode())
+
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Set-Cookie', 'should-not-reach-browser=1')
+        self.end_headers()
+        self.wfile.write(json.dumps({
+            'path': self.path, 'payload': payload, 'cookie': self.headers.get('Cookie'),
+            'key': self.headers.get('Authorization') or self.headers.get('X-Api-Key'),
+        }).encode())
+
+    def log_message(self, *_):
+        pass
+
+
+class WebTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        resources = ExitStack()
+        cls.addClassCleanup(resources.close)
+        cls.tmp = Path(resources.enter_context(tempfile.TemporaryDirectory()))
+        cls.db = cls.tmp / 'company.db'
+        resources.enter_context(patch.object(proxy, 'WEB_ENABLED', True, create=True))
+        resources.enter_context(patch.multiple(proxy, DB_FILE=cls.db, AUDIT_LOG=cls.tmp / 'audit.jsonl'))
+        cls.server = cls.start_server(resources, proxy.Handler)
+        upstream = cls.start_server(resources, Upstream)
+        resources.enter_context(patch.dict(proxy.PROVIDERS, {
+            name: {**settings, 'dry_run': False, 'key': 'test-org-key',
+                   'upstream': f'http://127.0.0.1:{upstream.server_port}'}
+            for name, settings in proxy.PROVIDERS.items()
+        }))
+        cls.password = 'company-demo-password'
+        cls.password_hash = hash_password(cls.password)
+
+    @classmethod
+    def start_server(cls, resources, handler):
+        server = resources.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), handler))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        resources.callback(server.shutdown)
+        return server
+
+    def setUp(self):
+        with closing(sqlite3.connect(self.db)) as con, con:
+            con.execute('DROP TABLE IF EXISTS users')
+            con.execute(USERS_SCHEMA)
+            con.executemany('INSERT INTO users VALUES (?, ?, ?, ?, ?, ?)', [
+                ('it1', self.password_hash, 'admin', 'IT', 'Quản trị', None),
+                ('hr1', self.password_hash, 'user', 'HR', 'Nhân viên', None),
+            ])
+
+    def request(self, method, path, body=None, cookie='', *, csrf=True):
+        headers = {'Cookie': cookie}
+        if csrf:
+            headers['X-Dept-Web'] = '1'
+        if body is not None:
+            body = json.dumps(body)
+            headers['Content-Type'] = 'application/json'
+        with closing(http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=5)) as conn:
+            conn.request(method, path, body, headers)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read()), response.getheader('Set-Cookie', '')
+
+    def login(self, username, password=None):
+        status, data, cookie = self.request('POST', '/api/login', {
+            'username': username, 'password': password or self.password,
+        })
+        self.assertEqual(status, 200, data)
+        self.assertNotIn('password_hash', data['user'])
+        self.assertIn('HttpOnly', cookie)
+        return cookie.split(';')[0]
+
+    def test_admin_guard_and_csrf(self):
+        self.assertEqual(self.request('GET', '/api/users')[0], 401)
+        cookie = self.login('hr1')
+        self.assertEqual(self.request('GET', '/api/users', cookie=cookie)[0], 403)
+        self.assertEqual(self.request('POST', '/api/users', {}, cookie)[0], 403)
+        admin = self.login('it1')
+        self.assertEqual(self.request('POST', '/api/logout', cookie=admin, csrf=False)[0], 403)
+        self.assertEqual(self.request('DELETE', '/api/users/it1', cookie=admin)[0], 409)
+        self.assertEqual(self.request('POST', '/api/logout', cookie=admin)[0], 200)
+        self.assertEqual(self.request('GET', '/api/session', cookie=admin)[0], 401)
+
+    def test_user_lifecycle_and_role_changes(self):
+        admin = self.login('it1')
+        profile = {'username': 'sales8', 'full_name': '山田 彩', 'department': 'Sale', 'role': 'user'}
+        status, _, _ = self.request('POST', '/api/users', {**profile, 'password': self.password}, admin)
+        self.assertEqual(status, 201)
+        self.assertEqual(self.request('GET', '/api/users?department=Sale', cookie=admin)[1]['users'], [profile])
+        user = self.login('sales8')
+        self.assertEqual(self.request('PUT', '/api/users/sales8', {
+            **profile, 'full_name': 'Yamada Aya', 'role': 'admin',
+        }, admin)[0], 200)
+        self.assertEqual(self.request('GET', '/api/users', cookie=user)[0], 200)
+        self.assertEqual(self.request('PUT', '/api/users/sales8/password', {
+            'password': 'new-strong-password',
+        }, admin)[0], 200)
+        self.assertEqual(self.request('GET', '/api/session', cookie=user)[0], 401)
+        new_session = self.login('sales8', 'new-strong-password')
+        self.assertEqual(self.request('PUT', '/api/users/sales8', {
+            **profile, 'username': 'sales9', 'full_name': 'Yamada Aya', 'role': 'admin',
+        }, admin)[0], 200)
+        self.assertEqual(self.request('GET', '/api/session', cookie=new_session)[0], 401)
+        renamed = self.login('sales9', 'new-strong-password')
+        self.assertEqual(self.request('DELETE', '/api/users/sales9', cookie=admin)[0], 200)
+        self.assertEqual(self.request('GET', '/api/session', cookie=renamed)[0], 401)
+
+    def test_model_effort_and_masking_before_forwarding(self):
+        cookie = self.login('hr1')
+        payload = {'messages': [{'role': 'user', 'content': 'Email test@example.com'}]}
+        status, result, response_cookie = self.request('POST', '/api/chat', {
+            **payload, 'model': 'gpt-5.5', 'effort': 'xhigh',
+        }, cookie)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result['path'], '/v1/responses')
+        self.assertEqual(result['payload']['reasoning'], {'effort': 'xhigh'})
+        self.assertIn('[EMAIL_', result['payload']['input'][0]['content'])
+        self.assertIsNone(result['cookie'])
+        self.assertEqual(result['key'], 'Bearer test-org-key')
+        self.assertEqual(response_cookie, '')
+        self.assertEqual(self.request('POST', '/api/chat', {
+            **payload, 'model': 'claude-sonnet-4-6', 'effort': 'xhigh',
+        }, cookie)[0], 400)
+        status, result, _ = self.request('POST', '/api/chat', {
+            **payload, 'model': 'claude-sonnet-4-6', 'effort': 'max',
+        }, cookie)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result['path'], '/v1/messages')
+        self.assertEqual(result['payload']['output_config'], {'effort': 'max'})
+        self.assertEqual(result['payload']['thinking'], {'type': 'adaptive'})
+        self.assertEqual(self.request('POST', '/api/chat', {
+            'model': 'gpt-5.5', 'effort': 'low',
+            'messages': [{'role': 'user', 'content': 'Thẻ 4111 1111 1111 1111'}],
+        }, cookie)[0], 403)
+
+    def test_model_availability_depends_on_configured_provider_key(self):
+        cookie = self.login('hr1')
+        with patch.dict(proxy.PROVIDERS, {'anthropic': {**proxy.PROVIDERS['anthropic'], 'key': '  ', 'dry_run': True}}):
+            status, result, _ = self.request('GET', '/api/models', cookie=cookie)
+            self.assertEqual(status, 200)
+            self.assertEqual({model['id']: model.get('available') for model in result['models']}, {
+                'gpt-5.5': True, 'gpt-5.4-mini': True, 'claude-opus-5-5': False, 'claude-sonnet-4-6': False,
+            })
+            self.assertNotIn('test-org-key', json.dumps(result))
+            status, result, _ = self.request('POST', '/api/chat', {
+                'model': 'claude-opus-5-5', 'messages': [{'role': 'user', 'content': 'Câu hỏi'}],
+            }, cookie)
+            self.assertEqual((status, result), (503, {'error': 'providerUnavailable'}))
+
+    def test_model_catalog_checks_access_with_bff_credentials(self):
+        cookie = self.login('hr1')
+        self.assertEqual(self.request('GET', '/api/models')[0], 401)
+        status, result, _ = self.request('GET', '/api/models', cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual({model['id']: model['available'] for model in result['models']}, {
+            'gpt-5.5': True, 'gpt-5.4-mini': True, 'claude-opus-5-5': False, 'claude-sonnet-4-6': True,
+        })
+        self.assertNotIn('test-org-key', json.dumps(result))
+        with patch.dict(proxy.PROVIDERS, {'openai': {**proxy.PROVIDERS['openai'], 'key': 'rejected-key'}}):
+            models = self.request('GET', '/api/models', cookie=cookie)[1]['models']
+            self.assertEqual([model['id'] for model in models if model['available']], ['claude-sonnet-4-6'])
+
+    def test_model_catalog_dry_run_uses_local_catalog(self):
+        cookie = self.login('hr1')
+        with patch.dict(proxy.PROVIDERS, {'anthropic': {**proxy.PROVIDERS['anthropic'], 'dry_run': True}}):
+            models = self.request('GET', '/api/models', cookie=cookie)[1]['models']
+            self.assertTrue(all(model['available'] for model in models))
+
+    def test_legacy_mdm_request_still_requires_device_token(self):
+        inventory = self.tmp / 'devices.json'
+        token = 'mdm-fixture'
+        inventory.write_text(json.dumps({'devices': [{
+            'device_id': 'LT-FIXTURE', 'department': 'HR', 'user': 'hr1', 'status': 'active', 'managed': True,
+            'token_sha256': hashlib.sha256(token.encode()).hexdigest(),
+        }]}))
+        path = '/openai/v1/chat/completions'
+        body = json.dumps({'model': 'gpt-5.5', 'messages': [{'role': 'user', 'content': 'Email test@example.com'}]})
+        with patch.object(proxy, 'DEVICES_FILE', inventory):
+            self.assertEqual(self.request('POST', path, json.loads(body))[0], 401)
+            with closing(http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=5)) as conn:
+                conn.request('POST', path, body, {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'})
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                result = json.loads(response.read())
+        self.assertEqual(result['path'], '/v1/chat/completions')
+        self.assertEqual(result['key'], 'Bearer test-org-key')
+        self.assertIn('[EMAIL_', result['payload']['messages'][0]['content'])
+
+
+if __name__ == '__main__':
+    unittest.main()
