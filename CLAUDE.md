@@ -8,45 +8,47 @@ A demo of a company-side reverse proxy that sits between MDM-managed laptops (HR
 
 ## Layout
 
-- `backend/`: all Python code and data (the uv project: `pyproject.toml`, `uv.lock`, `.venv`, `.env`). **Paths in the rest of this file are relative to `backend/`, and `uv` commands run from there.**
-- `frontend/`: React + Material UI Core web UI. See `frontend/README.md` for run commands and supported models.
+Three parts, started separately:
+- `network/`: the reverse proxy (`proxy/reverse_proxy.py`, `proxy/detector.py`, `proxy/policy.json`), stdlib only, own uv project and Dockerfile. Holds the org keys (`network/.env`) and the audit log (`network/logs/`). It only reads backend's `data/` and `mdm/devices.json` (`PROXY_DATA_DIR` / `PROXY_DEVICES_FILE`, defaults `../backend/...`).
+- `backend/`: web API (`web/app.py`, port 8000), mock data (`data/`), MDM simulation (`mdm/`), simulated laptops (`client/`); uv project with the SDKs for `client/chat.py`. Holds no provider key.
+- `frontend/`: React + Material UI Core UI (another party builds it). `npm run dev` proxies `/api` to the backend; its Dockerfile builds `dist/` and serves it with nginx (`nginx.conf` proxies `/api` to `backend:8000`). See `frontend/README.md`.
+
+Paths below are relative to the folder that owns them (`proxy/...` is in `network/`; `data/`, `mdm/`, `web/`, `client/` are in `backend/`). Run `uv` commands from that folder.
 - `docker-compose.yml` (repo root): isolated test environment, see "Docker" below.
 
 README.md, code comments, user-facing messages and audit `reason` strings are in Vietnamese; keep new ones in Vietnamese to match. `flow.mmd` is the architecture diagram (solid edges = implemented, dashed = recommended/not implemented); update it when the flow changes.
 
 ## Commands
 
-No build, lint or test suite. Run from `backend/`. The environment is managed with uv (`pyproject.toml` + `uv.lock`, Python >= 3.10); do not add a requirements.txt or use pip. Add dependencies with `uv add`. Proxy, detector, seed and enroll use only the stdlib; the `anthropic`/`openai` SDKs are only for `client/chat.py` (it imports just the one for the chosen `--provider`).
+No build or lint. The environment is managed with uv (`pyproject.toml` + `uv.lock` in `network/` and in `backend/`, Python >= 3.10); do not add a requirements.txt or use pip. Add dependencies with `uv add`. Proxy, detector, web API, seed and enroll use only the stdlib; the `anthropic`/`openai` SDKs are only for `client/chat.py` (it imports just the one for the chosen `--provider`).
 
 ```sh
-uv sync                             # create .venv from uv.lock
+# backend/
 uv run data/seed.py                 # (re)create data/company.db (+ users table) + customers.csv + contracts.csv
-uv run mdm/enroll.py                # create devices.json + tokens.local.json + tokens/<device>.token
-                                    # (if devices.json exists: only rewrites tokens/ from tokens.local.json)
-uv run mdm/enroll.py --force        # reissue every device token (invalidates old ones)
-
-uv run backend                      # a provider without its ORG_*_API_KEY runs DRY-RUN: nothing leaves the
-                                    # machine, responds with the masked prompt that would have been sent
-cp .env.example .env                # org keys go in .env (gitignored); shell env vars override it
-
+uv run mdm/enroll.py                # create devices.json + tokens.local.json + tokens/<device>.token + tokens/web.token
+                                    # (if devices.json exists: rewrites tokens/ from tokens.local.json, issues web.token if missing)
+uv run mdm/enroll.py --force        # reissue every device and service token (invalidates old ones)
+uv run backend                      # web API on 127.0.0.1:8000, calls the proxy at PROXY_URL (http://127.0.0.1:8080)
+uv run python -m unittest web.test_app   # runs a real proxy + web API on loopback against a fake upstream
 uv run client/chat.py --device LT-SALE-02                      # one terminal per simulated laptop (OpenAI)
 uv run client/chat.py --device LT-SALE-02 --provider anthropic # default provider is openai (Chat Completions); --model to override
+
+# network/
+cp .env.example .env                # org keys go in .env (gitignored); shell env vars override it
+uv run proxy                        # a provider without its ORG_*_API_KEY runs DRY-RUN: nothing leaves the
+                                    # machine, responds with the masked prompt that would have been sent
+uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"   # check a detector change, no proxy needed
 ```
 
-Fastest way to check a detector change, no proxy needed (with no args it runs built-in VN/JP samples):
-```sh
-uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"
-```
-
-The proxy loads `backend/.env` at startup (`load_env_file`, stdlib, `os.environ.setdefault` so the shell wins). Never commit `.env` or print its values. Proxy env vars: `PROXY_HOST` (127.0.0.1), `PROXY_PORT` (8080), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic), `PROXY_OPENAI_UPSTREAM`, `PROXY_DRY_RUN=1` (forces dry-run for both).
+The proxy loads `network/.env` at startup (`load_env_file`, stdlib, `os.environ.setdefault` so the shell wins). Never commit `.env` or print its values. Proxy env vars: `PROXY_HOST` (127.0.0.1), `PROXY_PORT` (8080), `PROXY_DATA_DIR`, `PROXY_DEVICES_FILE`, `PROXY_AUDIT_LOG`, `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic), `PROXY_OPENAI_UPSTREAM`, `PROXY_DRY_RUN=1` (forces dry-run for both).
 
 To test live forwarding without real keys, point `PROXY_UPSTREAM` / `PROXY_OPENAI_UPSTREAM` at a local HTTP server that records what it receives.
 
 ## Docker
 
-`docker-compose.yml` at the repo root builds one image from `backend/Dockerfile` (uv + `uv.lock`) for every service. Flow: `docker compose run --rm init` (profile `setup`, no network: seed if `company.db` is missing, then enroll) → `docker compose up -d proxy` → `docker compose run --rm <username> [--provider anthropic]` (profile `clients`; default provider is OpenAI).
-- All department clients share one `internal` network `office` with no internet; `proxy` is the only service also on `egress`. Department comes from the device token, not the network. `client/check_isolation.py` verifies the isolation from inside a client.
-- Clients get only their own token, bind-mounted from `mdm/tokens/<device>.token` and read via `DEVICE_TOKEN_FILE`; they never see `mdm/`, `.env` or any org key. The proxy gets `devices.json` (hashes only), `policy.json`, `data/` read-only, `logs/` and `.env` via `env_file`.
+`docker-compose.yml` at the repo root builds three images: `network/Dockerfile` (proxy, stdlib only), `backend/Dockerfile` (uv + `uv.lock`; used by `init`, `backend` and the laptop clients) and `frontend/Dockerfile` (Node build, nginx runtime). Flow: `docker compose run --rm init` (profile `setup`, no network: seed if `company.db` is missing, then enroll) → `docker compose up -d` (proxy → backend → frontend, each waits for the previous to be healthy; UI on 127.0.0.1:3000) → `docker compose run --rm <username> [--provider anthropic]` (profile `clients`; default provider is OpenAI).
+- Networks: `office` (internal: proxy, backend, laptops), `web` (internal: backend, frontend), `egress` (proxy only), `public` (frontend only, to publish port 3000). Only the proxy can reach the internet; the frontend cannot see the proxy. Department comes from the device token or the `users` row, not the network. `client/check_isolation.py` verifies the isolation from inside a laptop or the backend. (Docker Desktop ignores `enable_ip_masquerade: false`; use `internal: true` to cut egress.)
+- Laptops get only their own token, bind-mounted from `mdm/tokens/<device>.token` and read via `DEVICE_TOKEN_FILE`; they never see `mdm/`, `.env` or any org key. The backend gets only `mdm/tokens/web.token`, `data/` read-write (user management) and `policy.json` read-only (department list). The proxy gets `devices.json` (hashes only), `policy.json`, `data/` read-only (at `/srv/data`), `network/logs/` and `network/.env` via `env_file`.
 - Generated-file mounts use `create_host_path: false`, so skipping `init` fails loudly instead of Docker creating empty directories. `.dockerignore` keeps `.env`, tokens and `devices.json` out of the image; keep it that way when adding files.
 - One client service per person/laptop, named after the `users` account (`hr1`..`hr2`, `it1`..`it5`, `sales1`..`sales4`), each with a fixed `--device` and only that device's token. A new employee needs a `STAFF` entry in `mdm/enroll.py`, a re-run of init (`enroll.py` + re-seed for the `users` row) and a matching service in `docker-compose.yml`.
 
@@ -54,11 +56,14 @@ To test live forwarding without real keys, point `PROXY_UPSTREAM` / `PROXY_OPENA
 
 Request flow in `proxy/reverse_proxy.py` `Handler.handle_request`:
 0. `route()`: `/openai/...` goes to OpenAI with the prefix stripped; other provider paths go to Anthropic. The prefix exists because both APIs have `/v1/models`. `policy.json` `allowed_paths` use the proxy-side path (with `/openai`).
-1. `identify()`: token from `x-api-key` or `Authorization: Bearer`. `sk-ant-oat*` (personal Pro/Max OAuth), other `sk-ant-*` and any `sk-*` (personal Anthropic/OpenAI keys) → 403; device tokens start with `mdm-`; unknown → 401. Token is matched by sha256 against `mdm/devices.json`; `status != "active"` or `managed: false` → 403.
+1. `identify()`: token from `x-api-key` or `Authorization: Bearer`. `sk-ant-oat*` (personal Pro/Max OAuth), other `sk-ant-*` and any `sk-*` (personal Anthropic/OpenAI keys) → 403; unknown → 401. Tokens are matched by sha256 against `mdm/devices.json`:
+   - `services` (the web backend's `svc-web-*` token): the logged-in account comes in `X-Auth-User`, and `web_identity()` takes department and name from the `users` row (missing header → 401, unknown user → 403). `source` is `web`, `device_id` is `None`. `x-auth-user` is in `CREDS`, so it is never forwarded upstream.
+   - `devices` (`mdm-*` laptop tokens): department from the device; `status != "active"` or `managed: false` → 403. `source` is `device`.
+   `/internal/providers` and `/internal/models/<provider>/<model>` (service token only, GET) tell the backend which providers have a key and which models are reachable, without exposing keys.
 2. Department policy from `proxy/policy.json` (`departments[dept]`, else `default`); path must match `allowed_paths`.
 3. Any request body is masked with `MaskSession.mask_fields(body, MASK_FIELDS[(provider, upstream_path)])` (Anthropic messages: `system`/`messages`; Chat Completions: `messages`; Responses: `instructions`/`input`/`prompt`). A body sent to a path missing from `MASK_FIELDS` is rejected 403, even if `allowed_paths` permits it; add the path there when supporting a new endpoint. Labels in `allow_labels` pass through verbatim (counted in `allowed`), everything else detected is masked. If any detected label (masked **or** allowed) is in `block_labels`, the whole request is rejected 403.
 4. Strip client credentials/hop headers (incl. `OpenAI-Organization`/`OpenAI-Project`), set the org key (`x-api-key` for Anthropic, `Authorization: Bearer` for OpenAI), stream the upstream response back unchanged (`protocol_version = "HTTP/1.0"` so connection close ends the SSE stream). Dry-run fakes a response in each API's own shape (Messages, Chat Completions, Responses; streaming or not), and errors use each API's error shape so the SDKs parse them.
-5. `audit()` appends one JSON line to `logs/audit.jsonl`, including `username`: `account_for()` looks up the `users` row whose `device_id` matches the device (clients authenticate by device token, not by login), `None` if there is no match or no table.
+5. `audit()` appends one JSON line to `network/logs/audit.jsonl`, including `source` and `username`: for laptops `account_for()` looks up the `users` row whose `device_id` matches the device (laptops authenticate by device token, not by login), `None` if there is no match or no table; for web it is the `X-Auth-User` account.
 
 Hot reload, no restart needed: `policy.json` and `devices.json` are re-read on every request; the detector rebuilds its dictionary when the mtime of `data/catalog.json`, `company.db` or any `data/*.csv` changes.
 
@@ -76,7 +81,7 @@ Invariants to preserve:
 
 Login accounts live in the `users` table of `data/company.db`, created by `data/seed.py` from `STAFF` / `device_id_for` in `mdm/enroll.py`. The seed gives `it1` the admin role. Schema and PBKDF2 hashing are in `web/auth.py`. Passwords are only ever stored hashed; re-seeding resets accounts to the demo data. `client/chat.py` uses a SQLite authorizer (`PRIVATE_TABLES`) so `/sql` cannot read `users`; keep any new credential table out of `catalog.json` and add it there.
 
-`uv run backend` enables `web/app.py` on loopback and serves `frontend/dist` if built. `WEB_ENABLED=0` disables web, and `WEB_ENABLED=1` explicitly enables it. The browser authenticates via a server-side session, and chat goes through `Handler.handle_provider` using the current user's department. `department` must match the `policy.json` keys (`HR`, `IT`, `Sale`). Existing device clients keep their MDM authentication. Web user management requires a writable database.
+`web/app.py` is a standalone stdlib server (`uv run backend` or `python -m web.app`; `WEB_HOST`, `WEB_PORT` 8000, `PROXY_URL`, `WEB_SERVICE_TOKEN_FILE`, `POLICY_FILE`, `WEB_SECURE_COOKIE`, `WEB_TRUST_FORWARDED`). It serves only `/api/*` and `/healthz`; the frontend serves the UI. The browser authenticates via an in-memory server-side session (lost on backend restart), and `chat` POSTs the built payload to the proxy with the service token + `X-Auth-User`, returning the proxy's status and JSON as is. `department` must match the `policy.json` keys (`HR`, `IT`, `Sale`). Web user management requires a writable database; the proxy reads the same `users` table on every request, so new accounts and department changes take effect immediately.
 
 `mdm/tokens.local.json` and `mdm/tokens/*.token` hold the plaintext device tokens (demo only; `client/chat.py` reads `--token-file`/`DEVICE_TOKEN_FILE` first, else `tokens.local.json` by `--device`). Don't print or copy their contents. `devices.json` stores only hashes. All three are gitignored.
 

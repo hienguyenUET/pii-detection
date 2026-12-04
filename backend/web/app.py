@@ -1,18 +1,47 @@
-"""Giao diện web nội bộ, dùng chung bảng users và đường xử lý của proxy."""
+"""Web backend (BFF) cho frontend: đăng nhập, quản lý người dùng, chat qua proxy.
+
+    cd backend && uv run backend        # http://127.0.0.1:8000, proxy mặc định http://127.0.0.1:8080
+
+Service riêng, khởi tạo độc lập với proxy (network/) và frontend. Backend không giữ key
+Anthropic / OpenAI nào: mọi lượt chat gửi sang proxy qua HTTP bằng service token
+(mdm/tokens/web.token, cấp bởi mdm/enroll.py) kèm X-Auth-User = tài khoản đang đăng nhập.
+Proxy tra bảng users để biết phòng ban, áp policy, che dữ liệu và ghi audit log.
+Bên nào có key và model nào dùng được: hỏi proxy qua /internal/providers và /internal/models/...
+
+Biến môi trường: WEB_HOST (127.0.0.1), WEB_PORT (8000), PROXY_URL (http://127.0.0.1:8080),
+WEB_SERVICE_TOKEN_FILE (mdm/tokens/web.token), POLICY_FILE (../network/proxy/policy.json, để lấy
+danh sách phòng ban), WEB_SECURE_COOKIE=1 (chạy sau HTTPS), WEB_TRUST_FORWARDED=1 (đứng sau
+nginx của frontend: lấy IP người dùng từ X-Real-IP để giới hạn đăng nhập theo từng người).
+"""
 import json
-import mimetypes
 import os
 import re
 import secrets
 import sqlite3
+import sys
 import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Lock
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
-from web.auth import ITERATIONS, ROLES, hash_password, verify_password
+ROOT = Path(__file__).resolve().parent.parent  # backend/
+if __package__ in (None, ""):  # chạy thẳng file: python web/app.py
+    sys.path.insert(0, str(ROOT))
+from web.auth import ITERATIONS, ROLES, hash_password, verify_password  # noqa: E402
+
+HOST = os.environ.get('WEB_HOST', '127.0.0.1')
+PORT = int(os.environ.get('WEB_PORT', '8000'))
+PROXY_URL = os.environ.get('PROXY_URL', 'http://127.0.0.1:8080').rstrip('/')
+SERVICE_TOKEN_FILE = Path(os.environ.get('WEB_SERVICE_TOKEN_FILE', ROOT / 'mdm' / 'tokens' / 'web.token'))
+POLICY_FILE = Path(os.environ.get('POLICY_FILE', ROOT.parent / 'network' / 'proxy' / 'policy.json'))
+DB_FILE = ROOT / 'data' / 'company.db'
+TRUST_FORWARDED = os.environ.get('WEB_TRUST_FORWARDED') == '1'
 
 OPENAI_EFFORT = ['none', 'low', 'medium', 'high', 'xhigh']
 MODELS = {
@@ -30,7 +59,6 @@ PUBLIC_FIELDS = ('username', 'full_name', 'department', 'role')
 PUBLIC_SQL = ', '.join(PUBLIC_FIELDS)
 USER_ROUTE = re.compile(r'/api/users/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})(/password)?')
 USERNAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
-ASSET = re.compile(r'/assets/[\w.-]+')
 DUMMY_HASH = f'pbkdf2_sha256${ITERATIONS}${"0" * 32}${"0" * 64}'
 
 # shortcut: phiên và giới hạn đăng nhập nằm trong một tiến trình, dùng kho dùng chung khi chạy nhiều tiến trình.
@@ -64,6 +92,40 @@ def checked_password(data):
     return password
 
 
+def call_proxy(method, path, body=None, username=None, headers=None, timeout=600):
+    """(status, body) từ proxy. Lỗi HTTP của proxy được trả về nguyên văn; không kết nối được -> OSError."""
+    request = urllib.request.Request(PROXY_URL + path, data=body, method=method, headers=dict(headers or {}))
+    request.add_header('Authorization', 'Bearer ' + SERVICE_TOKEN_FILE.read_text(encoding='utf-8').strip())
+    if username:
+        request.add_header('X-Auth-User', username)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code, error.read()
+
+
+def proxy_json(path, timeout=10):
+    status, body = call_proxy('GET', path, timeout=timeout)
+    if status != 200:
+        raise OSError(f'proxy {path} -> {status}')
+    return json.loads(body)
+
+
+def configured_providers():
+    """Bên đã có key tổ chức trên proxy (dry-run với key giả vẫn tính là có)."""
+    providers = proxy_json('/internal/providers')['providers']
+    return {name for name, state in providers.items() if state.get('configured')}
+
+
+def model_available(provider, model):
+    try:
+        return proxy_json(f'/internal/models/{provider}/{quote(model, safe="")}')['available'] is True
+    except (OSError, ValueError, KeyError):
+        return False
+
+
 def checked_username(data):
     username = data.get('username')
     require(isinstance(username, str) and USERNAME.fullmatch(username), 400, 'badUsername')
@@ -71,12 +133,10 @@ def checked_username(data):
 
 
 class WebApp:
-    def __init__(self, handler, db_file, policy_file, dist, available_providers):
+    def __init__(self, handler, db_file=None, policy_file=None):
         self.http = handler
-        self.db_file = db_file
-        self.policy_file = policy_file
-        self.dist = dist
-        self.available_providers = available_providers
+        self.db_file = db_file or DB_FILE
+        self.policy_file = policy_file or POLICY_FILE
         self.url = urlsplit(handler.path)
 
     @property
@@ -96,28 +156,7 @@ class WebApp:
             except (OSError, sqlite3.Error, ValueError):
                 self.respond(503, {'error': 'serviceUnavailable'})
             return True
-        if self.http.command == 'GET' and (path in ('/', '/login', '/chat', '/users') or ASSET.fullmatch(path)):
-            self.static(path)
-            return True
-        return False
-
-    def static(self, path):
-        asset = path.startswith('/assets/')
-        file = self.dist / (path.lstrip('/') if asset else 'index.html')
-        if not file.is_file():
-            self.http.send_error(404)
-            return
-        body = file.read_bytes()
-        self.http.send_response(200)
-        self.http.send_header('Content-Type', mimetypes.guess_type(file.name)[0] or 'application/octet-stream')
-        self.http.send_header('Content-Length', str(len(body)))
-        self.http.send_header('Cache-Control', 'public, max-age=31536000, immutable' if asset else 'no-cache')
-        self.http.send_header('Referrer-Policy', 'no-referrer')
-        self.http.send_header('X-Content-Type-Options', 'nosniff')
-        self.http.send_header('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-                              "img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
-        self.http.end_headers()
-        self.http.wfile.write(body)
+        return False  # giao diện do frontend phục vụ
 
     def read_json(self):
         require(self.http.headers.get_content_type() == 'application/json', 415, 'invalidRequest')
@@ -150,6 +189,8 @@ class WebApp:
                 and len(username) <= 64 and len(password) <= 128, 401, 'invalidCredentials')
         now = time.monotonic()
         address = self.http.client_address[0]
+        if TRUST_FORWARDED:  # sau nginx của frontend: mọi request đều từ IP của nginx
+            address = self.http.headers.get('X-Real-IP', address)
         with _lock:
             expired = [ip for ip, (until, _) in _attempts.items() if until <= now]
             for ip in expired:
@@ -211,10 +252,11 @@ class WebApp:
         raise APIError(404, 'notFound')
 
     def models(self):
+        configured = configured_providers()
         with ThreadPoolExecutor(max_workers=4) as executor:
             checks = {
-                model: executor.submit(self.http.model_available, provider, model)
-                for model, (_, provider, _, _) in MODELS.items() if provider in self.available_providers
+                model: executor.submit(model_available, provider, model)
+                for model, (_, provider, _, _) in MODELS.items() if provider in configured
             }
             models = [
                 dict(id=model, label=label, provider=provider, efforts=efforts, defaultEffort=default,
@@ -285,7 +327,7 @@ class WebApp:
         model, effort, messages = (data.get(key) for key in ('model', 'effort', 'messages'))
         require(isinstance(model, str) and model in MODELS, 400, 'invalidModel')
         _, provider, efforts, default = MODELS[model]
-        require(provider in self.available_providers, 503, 'providerUnavailable')
+        require(provider in configured_providers(), 503, 'providerUnavailable')
         effort = default if effort is None else effort
         require(effort in efforts, 400, 'invalidEffort')
         require(isinstance(messages, list) and messages and len(messages) % 2 == 1, 400, 'invalidRequest')
@@ -302,6 +344,49 @@ class WebApp:
             payload = dict(model=model, messages=messages, system=SYSTEM, max_tokens=16000,
                            thinking={'type': 'adaptive'}, output_config={'effort': effort})
             headers['Anthropic-Version'] = '2023-06-01'
-        self.http.handle_provider(path, dict(username=user['username'], user=user['full_name'],
-                                             department=user['department'], source='web'),
-                                  time.monotonic(), raw=json.dumps(payload).encode(), upstream_headers=headers)
+        # Proxy áp policy theo phòng ban của tài khoản, che dữ liệu, ghi audit rồi mới gửi lên provider.
+        # Trả nguyên status + JSON của proxy (lỗi chặn của proxy bắt đầu bằng "Phòng ..."), không kèm
+        # header nào của upstream (cookie...).
+        status, body = call_proxy('POST', path, json.dumps(payload).encode(), user['username'], headers)
+        self.http.reply_raw(status, body)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'dept-web'
+    sys_version = ''
+
+    def log_message(self, fmt, *args):
+        print(f'[web] {self.address_string()} {fmt % args}', flush=True)
+
+    def reply_json(self, status, obj, headers=None):
+        self.reply_raw(status, json.dumps(obj, ensure_ascii=False).encode(), headers)
+
+    def reply_raw(self, status, data, headers=None):
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def route(self):
+        if urlsplit(self.path).path == '/healthz':
+            return self.reply_json(200, {'ok': True})
+        if not WebApp(self).serve():
+            self.reply_json(404, {'error': 'notFound'})
+
+    do_GET = do_POST = do_PUT = do_DELETE = route
+
+
+def main():
+    if not SERVICE_TOKEN_FILE.is_file():
+        sys.exit(f'Thiếu service token {SERVICE_TOKEN_FILE}: chạy mdm/enroll.py (hoặc docker compose run --rm init).')
+    print(f'[web] listening on http://{HOST}:{PORT}  proxy: {PROXY_URL}  db: {DB_FILE}', flush=True)
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+
+
+if __name__ == '__main__':
+    main()

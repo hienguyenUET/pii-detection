@@ -1,8 +1,12 @@
-"""Kiểm tra API web qua HTTP trên database tạm; không gọi nhà cung cấp thật."""
+"""Kiểm tra API web qua HTTP trên database tạm; không gọi nhà cung cấp thật.
+
+Chạy proxy (network/) và web backend thành hai server riêng nói chuyện qua HTTP, đúng như khi triển khai.
+"""
 import hashlib
 import http.client
 import json
 import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
@@ -11,8 +15,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from proxy import reverse_proxy as proxy
-from web.auth import USERS_SCHEMA, hash_password
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'network'))
+from proxy import reverse_proxy as proxy  # noqa: E402
+from web import app as web  # noqa: E402
+from web.auth import USERS_SCHEMA, hash_password  # noqa: E402
+
+SERVICE_TOKEN = 'svc-web-test'
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -45,6 +53,7 @@ class Upstream(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps({
             'path': self.path, 'payload': payload, 'cookie': self.headers.get('Cookie'),
             'key': self.headers.get('Authorization') or self.headers.get('X-Api-Key'),
+            'auth_user': self.headers.get('X-Auth-User'),
         }).encode())
 
     def log_message(self, *_):
@@ -58,9 +67,17 @@ class WebTests(unittest.TestCase):
         cls.addClassCleanup(resources.close)
         cls.tmp = Path(resources.enter_context(tempfile.TemporaryDirectory()))
         cls.db = cls.tmp / 'company.db'
-        resources.enter_context(patch.object(proxy, 'WEB_ENABLED', True, create=True))
-        resources.enter_context(patch.multiple(proxy, DB_FILE=cls.db, AUDIT_LOG=cls.tmp / 'audit.jsonl'))
-        cls.server = cls.start_server(resources, proxy.Handler)
+        cls.inventory = cls.tmp / 'inventory.json'  # khác file devices.json của test laptop
+        cls.inventory.write_text(json.dumps({'devices': [], 'services': [
+            {'service_id': 'web', 'token_sha256': hashlib.sha256(SERVICE_TOKEN.encode()).hexdigest()}]}))
+        token_file = cls.tmp / 'web.token'
+        token_file.write_text(SERVICE_TOKEN + '\n')
+        resources.enter_context(patch.multiple(proxy, DB_FILE=cls.db, AUDIT_LOG=cls.tmp / 'audit.jsonl',
+                                               DEVICES_FILE=cls.inventory))
+        cls.proxy_server = cls.start_server(resources, proxy.Handler)
+        resources.enter_context(patch.multiple(web, DB_FILE=cls.db, SERVICE_TOKEN_FILE=token_file,
+                                               PROXY_URL=f'http://127.0.0.1:{cls.proxy_server.server_port}'))
+        cls.server = cls.start_server(resources, web.Handler)
         upstream = cls.start_server(resources, Upstream)
         resources.enter_context(patch.dict(proxy.PROVIDERS, {
             name: {**settings, 'dry_run': False, 'key': 'test-org-key',
@@ -214,8 +231,10 @@ class WebTests(unittest.TestCase):
         path = '/openai/v1/chat/completions'
         body = json.dumps({'model': 'gpt-5.5', 'messages': [{'role': 'user', 'content': 'Email test@example.com'}]})
         with patch.object(proxy, 'DEVICES_FILE', inventory):
-            self.assertEqual(self.request('POST', path, json.loads(body))[0], 401)
-            with closing(http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=5)) as conn:
+            with closing(http.client.HTTPConnection('127.0.0.1', self.proxy_server.server_port, timeout=5)) as conn:
+                conn.request('POST', path, body, {'Content-Type': 'application/json'})
+                self.assertEqual(conn.getresponse().status, 401)
+            with closing(http.client.HTTPConnection('127.0.0.1', self.proxy_server.server_port, timeout=5)) as conn:
                 conn.request('POST', path, body, {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'})
                 response = conn.getresponse()
                 self.assertEqual(response.status, 200)
@@ -223,6 +242,32 @@ class WebTests(unittest.TestCase):
         self.assertEqual(result['path'], '/v1/chat/completions')
         self.assertEqual(result['key'], 'Bearer test-org-key')
         self.assertIn('[EMAIL_', result['payload']['messages'][0]['content'])
+
+    def proxy_call(self, method, path, headers, body=None):
+        with closing(http.client.HTTPConnection('127.0.0.1', self.proxy_server.server_port, timeout=5)) as conn:
+            conn.request(method, path, body, headers)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+
+    def test_proxy_service_token_rules(self):
+        service = {'Authorization': f'Bearer {SERVICE_TOKEN}', 'Content-Type': 'application/json'}
+        body = json.dumps({'model': 'gpt-5.5', 'input': 'Email test@example.com'})
+        # /internal chỉ dành cho service token.
+        self.assertEqual(self.proxy_call('GET', '/internal/providers', {})[0], 401)
+        self.assertEqual(self.proxy_call('GET', '/internal/providers', {'Authorization': 'Bearer mdm-unknown'})[0], 401)
+        status, data = self.proxy_call('GET', '/internal/providers', service)
+        self.assertEqual(status, 200)
+        self.assertNotIn('test-org-key', json.dumps(data))
+        # Gọi provider bằng service token phải kèm tài khoản có thật.
+        self.assertEqual(self.proxy_call('POST', '/openai/v1/responses', service, body)[0], 401)
+        self.assertEqual(self.proxy_call('POST', '/openai/v1/responses', {**service, 'X-Auth-User': 'ghost'}, body)[0], 403)
+        status, result = self.proxy_call('POST', '/openai/v1/responses', {**service, 'X-Auth-User': 'hr1'}, body)
+        self.assertEqual(status, 200, result)
+        self.assertIsNone(result['auth_user'])  # không lộ tài khoản lên provider
+        self.assertEqual(result['key'], 'Bearer test-org-key')
+        self.assertIn('[EMAIL_', result['payload']['input'])
+        entry = json.loads((self.tmp / 'audit.jsonl').read_text(encoding='utf-8').splitlines()[-1])
+        self.assertEqual((entry['source'], entry['username'], entry['department']), ('web', 'hr1', 'HR'))
 
 
 if __name__ == '__main__':

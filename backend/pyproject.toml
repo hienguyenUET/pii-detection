@@ -1,16 +1,16 @@
 [project]
 name = "pii-detection"
 version = "0.1.0"
-description = "Reverse proxy che dữ liệu nhạy cảm (Việt + Nhật) trước khi gửi lên Anthropic / OpenAI"
+description = "Backend: web API (đăng nhập, quản lý người dùng, chat qua proxy), dữ liệu mẫu, MDM giả lập, laptop giả lập"
 requires-python = ">=3.10"
-# Proxy, detector, seed, enroll chỉ dùng thư viện chuẩn; hai SDK dưới đây chỉ client/chat.py cần.
+# web/app.py, seed, enroll chỉ dùng thư viện chuẩn; hai SDK dưới đây chỉ client/chat.py (laptop giả lập) cần.
 dependencies = [
     "anthropic>=2.17",
     "openai>=3.63",
 ]
 
 [project.scripts]
-backend = "proxy.reverse_proxy:main"
+backend = "web.app:main"
 
 [build-system]
 requires = ["uv_build>=0.11.2,<0.12"]
@@ -18,5 +18,5 @@ build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-root = ""
-module-name = ["proxy", "web"]
+module-name = ["web"]
 namespace = true

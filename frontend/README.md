@@ -6,20 +6,20 @@ Giao diện React dùng Material UI Core (MIT). Các trang là `/login`, `/chat`
 
 Frontend cần Node.js 22.12 trở lên.
 
-Trong `backend/` chạy `PROXY_DRY_RUN=1 ORG_OPENAI_API_KEY=demo-only uv run backend` để thử chatbot local. Trong `frontend/` chạy:
+Để thử chatbot local, chạy proxy trong `network/` bằng `PROXY_DRY_RUN=1 ORG_OPENAI_API_KEY=demo-only uv run proxy` và web backend trong `backend/` bằng `uv run backend` (cần chạy `uv run mdm/enroll.py` một lần để có service token). Trong `frontend/` chạy:
 
 ```sh
 npm ci
 npm run dev
 ```
 
-Mở URL Vite in ra. Vite chuyển `/api` tới `http://127.0.0.1:8080` mặc định. Nếu đổi cổng, đặt `DEPT_PROXY_URL` khi chạy Vite. Để dùng bản build, chạy `npm run build` rồi mở thẳng địa chỉ backend. Lệnh `uv run backend` tự bật web trên loopback. Có thể đặt `WEB_ENABLED=0` để tắt web hoặc `WEB_ENABLED=1` để bật rõ ràng.
+Mở URL Vite in ra. Vite chuyển `/api` tới web backend `http://127.0.0.1:8000` mặc định. Nếu đổi cổng, đặt `DEPT_PROXY_URL` khi chạy Vite. Bản build (`npm run build`) được phục vụ bằng nginx trong `Dockerfile`; `nginx.conf` chuyển `/api` tới service `backend`. Chạy cả hệ thống bằng `docker compose up -d` ở thư mục gốc rồi mở http://127.0.0.1:3000.
 
 Web xác thực bằng bảng `users` trong `backend/data/company.db`. Chat dùng phòng ban của tài khoản để áp dụng policy, che dữ liệu và ghi audit. Tài khoản tạo trên web có thể chat ngay và không tự cấp thiết bị MDM. Quản trị viên có thể đổi tên đăng nhập, tên hiển thị, phòng ban và quyền, đặt lại mật khẩu hoặc xoá tài khoản. Đổi tên đăng nhập, đặt lại mật khẩu và xoá tài khoản kết thúc các phiên của người đó. Cơ sở dữ liệu phải có quyền ghi để quản lý người dùng.
 
-Sau khi đăng nhập, frontend gọi `GET /api/models`. BFF dùng key tổ chức trong `backend/.env` để kiểm tra quyền truy cập từng model mà giao diện hỗ trợ. Frontend chỉ nhận thông tin model và cờ `available`. `PROXY_DRY_RUN=1` dùng danh sách local của provider đã cấu hình, nên có thể dùng giá trị `demo-only` để thử luồng OpenAI. Để gọi API thật, cấu hình key tổ chức trong `backend/.env` và chạy `uv run backend`.
+Sau khi đăng nhập, frontend gọi `GET /api/models`. BFF hỏi proxy (proxy giữ key tổ chức trong `network/.env`) để kiểm tra quyền truy cập từng model mà giao diện hỗ trợ. Frontend chỉ nhận thông tin model và cờ `available`. `PROXY_DRY_RUN=1` dùng danh sách local của provider đã cấu hình, nên có thể dùng giá trị `demo-only` để thử luồng OpenAI. Để gọi API thật, cấu hình key tổ chức trong `network/.env` rồi chạy lại proxy.
 
-Môi trường ngoài máy local cần HTTPS, `WEB_SECURE_COOKIE=1` và mật khẩu riêng cho tài khoản mẫu. Phiên đăng nhập hết hạn sau 8 giờ hoặc khi proxy khởi động lại. Luồng Docker hiện có vẫn phục vụ client MDM.
+Môi trường ngoài máy local cần HTTPS, `WEB_SECURE_COOKIE=1` và mật khẩu riêng cho tài khoản mẫu. Phiên đăng nhập hết hạn sau 8 giờ hoặc khi web backend khởi động lại. Luồng Docker vẫn phục vụ cả client MDM.
 
 ## Model và effort
 

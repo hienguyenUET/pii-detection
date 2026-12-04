@@ -1,15 +1,21 @@
-# Môi trường cách ly để thử hệ thống.
+# Môi trường cách ly để thử hệ thống. Ba phần khởi tạo riêng: proxy (network/), backend (backend/),
+# frontend (frontend/), cộng init chạy 1 lần và 11 laptop giả lập.
 #
-#   docker compose run --rm init          # 1 lần: tạo company.db nếu chưa có + cấp device token
-#   docker compose up -d proxy            # proxy (đọc key từ backend/.env, thiếu key -> DRY-RUN)
+#   docker compose run --rm init          # 1 lần: tạo company.db nếu chưa có + cấp device token, service token web
+#   docker compose up -d                  # proxy + backend + frontend; mở http://127.0.0.1:3000
+#   docker compose up -d proxy            # chỉ proxy (key tổ chức trong network/.env, thiếu key -> DRY-RUN)
 #   docker compose run --rm hr2           # laptop của hr2 (LT-HR-02); có đủ hr1..hr2, it1..it5, sales1..sales4
 #   docker compose run --rm it3 --provider anthropic    # mặc định là OpenAI
 #   docker compose run --rm --entrypoint python hr1 client/check_isolation.py
 #
-# Mạng: mọi laptop (HR, IT, Sale) chung một mạng internal "office" (không có internet), chỉ thấy proxy.
-# Proxy là service duy nhất nối cả vào mạng egress để ra Anthropic / OpenAI. Proxy biết phòng ban
-# qua device token, không qua mạng; audit log ghi tài khoản (bảng users) của máy gửi prompt.
-# Mỗi client chỉ được mount token của chính máy đó, không có key Anthropic / OpenAI nào.
+# Mạng:
+#   office (internal, không có internet): proxy, backend, các laptop. Laptop và backend chỉ thấy proxy.
+#   egress: chỉ proxy, để ra Anthropic / OpenAI. Chỉ proxy giữ key tổ chức.
+#   web (internal): frontend <-> backend. Backend không có đường ra internet nào.
+#   public: chỉ frontend, để mở cổng cho trình duyệt trên host. Frontend chỉ phục vụ file tĩnh,
+#   không giữ token / key nào và không thấy proxy.
+# Laptop xác thực với proxy bằng device token (mỗi máy chỉ mount token của chính nó); backend bằng
+# service token kèm tài khoản đã đăng nhập. Proxy lấy phòng ban từ device / bảng users, ghi audit log.
 name: pii-detection
 
 x-backend: &backend
@@ -41,21 +47,23 @@ services:
       - ./backend/mdm:/app/mdm
 
   proxy:
-    <<: *backend
-    command: ["python", "proxy/reverse_proxy.py"]
+    build: ./network
+    image: pii-detection-proxy:local
     env_file:
-      - path: ./backend/.env
+      - path: ./network/.env
         required: false
     environment:
       PROXY_HOST: 0.0.0.0
       PROXY_PORT: "8080"
+      PROXY_DATA_DIR: /srv/data
+      PROXY_DEVICES_FILE: /srv/mdm/devices.json
     volumes:
-      - ./backend/data:/app/data:ro
-      - ./backend/logs:/app/logs
-      - ./backend/proxy/policy.json:/app/proxy/policy.json:ro
+      - ./backend/data:/srv/data:ro  # từ điển che + bảng users của backend, proxy chỉ đọc
+      - ./network/logs:/app/logs
+      - ./network/proxy/policy.json:/app/proxy/policy.json:ro
       - type: bind  # chỉ inventory (hash), không có token gốc
         source: ./backend/mdm/devices.json
-        target: /app/mdm/devices.json
+        target: /srv/mdm/devices.json
         read_only: true
         bind:
           create_host_path: false  # chưa chạy init -> báo lỗi thay vì tạo thư mục rỗng
@@ -67,6 +75,45 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+
+  backend:
+    <<: *backend
+    command: ["python", "-m", "web.app"]
+    environment:
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: "8000"
+      PROXY_URL: http://proxy:8080
+      WEB_SERVICE_TOKEN_FILE: /run/secrets/web_token
+      POLICY_FILE: /srv/policy.json
+      WEB_TRUST_FORWARDED: "1"
+    volumes:
+      - ./backend/data:/app/data  # ghi được: quản lý tài khoản trong bảng users
+      - ./network/proxy/policy.json:/srv/policy.json:ro  # danh sách phòng ban
+      - type: bind
+        source: ./backend/mdm/tokens/web.token
+        target: /run/secrets/web_token
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [office, web]
+    depends_on:
+      proxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  frontend:
+    build: ./frontend
+    image: pii-detection-frontend:local
+    ports:
+      - "127.0.0.1:3000:80"
+    networks: [public, web]
+    depends_on:
+      backend:
+        condition: service_healthy
 
   # Mỗi người một laptop, tên service = tài khoản trong bảng users. Token cài sẵn đúng máy đó.
   hr1:  # Nguyễn Thu Hà, phòng HR
@@ -150,3 +197,6 @@ networks:
   egress: {}
   office:
     internal: true  # không có internet
+  web:
+    internal: true  # frontend <-> backend
+  public: {}  # chỉ frontend, để publish cổng 3000

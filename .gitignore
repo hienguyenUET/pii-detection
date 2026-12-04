@@ -9,7 +9,7 @@ backend/mdm/devices.json
 !.env.example
 
 # Sinh ra khi chạy
-backend/logs/*.jsonl
+network/logs/*.jsonl
 __pycache__/
 *.pyc
 .venv/

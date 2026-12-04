@@ -1,0 +1,19 @@
+[project]
+name = "pii-proxy"
+version = "0.1.0"
+description = "Reverse proxy che dữ liệu nhạy cảm (Việt + Nhật) trước khi gửi lên Anthropic / OpenAI"
+requires-python = ">=3.10"
+# Chỉ dùng thư viện chuẩn.
+dependencies = []
+
+[project.scripts]
+proxy = "proxy.reverse_proxy:main"
+
+[build-system]
+requires = ["uv_build>=0.11.2,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = ""
+module-name = ["proxy"]
+namespace = true

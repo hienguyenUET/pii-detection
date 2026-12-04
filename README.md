@@ -12,26 +12,36 @@
  └──────────────────┘
 ```
 
-```
-docker-compose.yml       môi trường cách ly: proxy + 3 laptop giả (HR, IT, Sale) chung một mạng không có internet
-frontend/                web UI React + Material UI Core
-backend/                 toàn bộ phần Python, các đường dẫn bên dưới tính từ đây:
+Ba phần khởi tạo riêng: proxy (`network/`), web backend (`backend/`), giao diện (`frontend/`).
 
-data/seed.py             tạo mock data: company.db (SQLite) + customers.csv + contracts.csv + bảng users
-web/auth.py              schema bảng users, băm / kiểm tra mật khẩu
-web/app.py               đăng nhập, quản lý người dùng và chatbot web dùng chung proxy
-data/catalog.json        cột nào nhạy cảm, gắn nhãn gì
-mdm/enroll.py            đăng ký 11 laptop, cấp device token -> devices.json (chỉ lưu hash)
-mdm/claude-code-managed-settings.json   mẫu cấu hình MDM đẩy xuống máy cho Claude Code
-proxy/reverse_proxy.py   reverse proxy (stdlib)
-proxy/detector.py        bộ phát hiện + che
-proxy/policy.json        bộ policy riêng cho từng phòng ban
-client/chat.py           chatbot trên laptop (mặc định OpenAI; --provider anthropic để dùng Claude)
-client/check_isolation.py  kiểm tra máy client chỉ ra ngoài được qua proxy
-pyproject.toml, uv.lock  môi trường uv: SDK anthropic + openai cho client (proxy chỉ dùng thư viện chuẩn)
-.env.example             mẫu file .env chứa key tổ chức cho proxy
-Dockerfile               image dùng chung cho init, proxy và client
-logs/audit.jsonl         audit log
+```
+ trình duyệt ──> frontend (nginx) ──/api──> backend (web API) ──service token + X-Auth-User──┐
+ laptop MDM ─────────────────────────────────────────────────device token──────────────────>  proxy ──> Anthropic / OpenAI
+```
+
+```
+docker-compose.yml       môi trường cách ly: proxy, backend, frontend + 11 laptop giả lập
+
+network/                 proxy, chỉ dùng thư viện chuẩn; là phần duy nhất giữ key tổ chức và ra được internet
+  proxy/reverse_proxy.py   reverse proxy: xác thực, policy, che, đổi key, audit log
+  proxy/detector.py        bộ phát hiện + che
+  proxy/policy.json        bộ policy riêng cho từng phòng ban
+  .env.example             mẫu file .env chứa key tổ chức
+  logs/audit.jsonl         audit log
+  Dockerfile, pyproject.toml
+
+backend/                 web API, dữ liệu, MDM giả lập, laptop giả lập (proxy chỉ đọc data/ và mdm/devices.json)
+  web/app.py               web API: đăng nhập, quản lý người dùng, chat (gọi proxy qua HTTP, không giữ key)
+  web/auth.py              schema bảng users, băm / kiểm tra mật khẩu
+  data/seed.py             tạo mock data: company.db (SQLite) + customers.csv + contracts.csv + bảng users
+  data/catalog.json        cột nào nhạy cảm, gắn nhãn gì
+  mdm/enroll.py            đăng ký 11 laptop, cấp device token + service token của web -> devices.json (chỉ lưu hash)
+  mdm/claude-code-managed-settings.json   mẫu cấu hình MDM đẩy xuống máy cho Claude Code
+  client/chat.py           chatbot trên laptop (mặc định OpenAI; --provider anthropic để dùng Claude)
+  client/check_isolation.py  kiểm tra máy chỉ ra ngoài được qua proxy
+  Dockerfile               image dùng chung cho init, backend và laptop
+
+frontend/                giao diện React + Material UI Core; Dockerfile build rồi phục vụ bằng nginx
 ```
 
 ## Dữ liệu
@@ -57,43 +67,41 @@ Không nhạy cảm (gửi bình thường): mã KH/HĐ, quốc tịch, thành p
 
 Cột: `username`, `password_hash`, `role` (`user` / `admin`, có ràng buộc CHECK), `department` (trùng tên phòng trong `policy.json`), `full_name`, `device_id` (laptop MDM của người đó). Mật khẩu mặc định của mọi tài khoản là `password`, chỉ lưu hash PBKDF2-SHA256 có salt riêng. Chạy lại `data/seed.py` sẽ đặt lại toàn bộ mật khẩu về mặc định. Bảng này không nằm trong `catalog.json`, và `/sql` trong chatbot không đọc được bảng này, nên hash mật khẩu không bao giờ bị gửi lên AI.
 
-## Chạy giao diện web
-
-Từ thư mục gốc, build giao diện rồi khởi động backend. Lệnh `uv run backend` tự bật web khi lắng nghe trên loopback. Dữ liệu mẫu có sẵn trong `backend/data/company.db`.
-
-```sh
-cd frontend
-npm ci
-npm run build
-cd ../backend
-PROXY_DRY_RUN=1 ORG_OPENAI_API_KEY=demo-only uv run backend
-```
-
-Mở [http://127.0.0.1:8080/login](http://127.0.0.1:8080/login). Bản demo dùng `it1` / `password` cho quản trị viên và `hr1` / `password` cho người dùng thường, nếu mật khẩu chưa được thay đổi. `demo-only` bật lựa chọn OpenAI khi thử với `PROXY_DRY_RUN=1`. Để chạy thật, cấu hình API key của tổ chức trong `backend/.env` rồi chạy `uv run backend`. Xem [hướng dẫn frontend](frontend/README.md) để chạy Vite và xem bảng effort theo model.
-
 ## Chạy trên máy (uv)
 
-Cần [uv](https://docs.astral.sh/uv/). Mọi lệnh chạy trong `backend/`. `uv sync` tạo `backend/.venv` (Python >= 3.10) và cài đúng phiên bản trong `uv.lock`; `uv run` tự sync nếu chưa có.
+Cần [uv](https://docs.astral.sh/uv/) và Node.js >= 22.12 (cho giao diện). Mỗi phần một terminal.
 
 ```sh
+# Lần đầu: dữ liệu mẫu, device token cho laptop, service token cho web backend
 cd backend
-uv sync
 uv run data/seed.py
 uv run mdm/enroll.py
 
-# Key tổ chức: điền vào .env (đã nằm trong .gitignore, không commit)
+# Terminal 1: proxy (cổng 8080). Key tổ chức trong network/.env (đã nằm trong .gitignore, không commit).
+# Thiếu key của bên nào -> bên đó chạy DRY-RUN (không gửi gì ra ngoài, trả về nội dung đã che)
+cd network
 cp .env.example .env             # rồi điền ORG_OPENAI_API_KEY / ORG_ANTHROPIC_API_KEY
+uv run proxy                     # hoặc thử không key: PROXY_DRY_RUN=1 ORG_OPENAI_API_KEY=demo-only uv run proxy
 
-# Terminal 1: proxy. Thiếu key của bên nào -> bên đó chạy DRY-RUN (không gửi gì ra ngoài, trả về nội dung đã che)
+# Terminal 2: web backend (cổng 8000), gọi proxy ở http://127.0.0.1:8080 (đổi bằng PROXY_URL)
+cd backend
 uv run backend
 
-# Terminal 2..n: mỗi terminal giả làm một laptop
+# Terminal 3: giao diện (Vite chuyển /api sang backend)
+cd frontend
+npm ci
+npm run dev
+
+# Terminal 4..n: mỗi terminal giả làm một laptop, gọi thẳng proxy bằng device token
+cd backend
 uv run client/chat.py --device LT-HR-01                          # OpenAI (mặc định), model gpt-5.5
 uv run client/chat.py --device LT-SALE-02 --provider anthropic    # Claude
 uv run client/chat.py --device LT-IT-03 --model gpt-5.4-mini
 ```
 
-Trong chat thử:
+Mở URL Vite in ra. Bản demo dùng `it1` / `password` cho quản trị viên và `hr1` / `password` cho người dùng thường. `demo-only` là key giả để bật lựa chọn OpenAI khi thử với `PROXY_DRY_RUN=1`. Xem [hướng dẫn frontend](frontend/README.md) để xem bảng effort theo model.
+
+Trong chat của laptop thử:
 ```
 /sql SELECT * FROM customers WHERE city = 'Hà Nội'
 Tóm tắt các khách này
@@ -106,27 +114,34 @@ Hợp đồng nào giá trị lớn nhất?
 Cần Docker và Compose >= 2.24 (OrbStack, Colima hoặc Docker Desktop). Chạy ở thư mục gốc repo.
 
 ```sh
-cp backend/.env.example backend/.env      # điền key tổ chức (bỏ trống -> DRY-RUN)
-docker compose run --rm init              # 1 lần: tạo company.db nếu chưa có + cấp device token
-docker compose up -d proxy                # proxy, cổng 127.0.0.1:8080 trên host để gọi thử
+cp network/.env.example network/.env      # điền key tổ chức (bỏ trống -> DRY-RUN)
+docker compose run --rm init              # 1 lần: tạo company.db nếu chưa có + cấp device token, service token web
+docker compose up -d                      # proxy + backend + frontend; giao diện ở http://127.0.0.1:3000
+docker compose up -d proxy                # hoặc chỉ proxy (cổng 127.0.0.1:8080 trên host để gọi thử)
 docker compose run --rm hr2               # laptop của hr2 (LT-HR-02); có đủ hr1..hr2, it1..it5, sales1..sales4
 docker compose run --rm sales3 --provider anthropic   # mặc định OpenAI, thêm cờ này để dùng Claude
 docker compose run --rm --entrypoint python hr1 client/check_isolation.py   # phải báo "Cách ly đúng"
-docker compose logs -f proxy              # xem proxy che / chặn gì; audit log ở backend/logs/audit.jsonl
+docker compose logs -f proxy              # xem proxy che / chặn gì; audit log ở network/logs/audit.jsonl
 docker compose down
 ```
 
 | Service | Mạng | Có gì |
 |---|---|---|
-| `proxy` | `egress` + `office` | key tổ chức (`backend/.env`), `devices.json` (chỉ hash), `policy.json`, data (chỉ đọc) |
+| `proxy` | `egress` + `office` | key tổ chức (`network/.env`), `devices.json` (chỉ hash), `policy.json`, data (chỉ đọc) |
+| `backend` | `office` + `web` | service token (`backend/mdm/tokens/web.token`), data (ghi được, để quản lý tài khoản); không có key tổ chức |
+| `frontend` | `web` + `public` | chỉ file tĩnh đã build; cổng 127.0.0.1:3000 trên host |
 | `hr1`..`hr2`, `it1`..`it5`, `sales1`..`sales4` (mỗi người một laptop, tên = tài khoản) | chỉ `office` | chỉ token của chính máy đó (`backend/mdm/tokens/<máy>.token`), data (chỉ đọc) cho `/sql`, `/csv` |
 | `init` | không có mạng | ghi `company.db` (nếu chưa có), `devices.json`, token |
 
-Mạng `office` là `internal`: không có internet, laptop chỉ gọi được `proxy`. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. Ba phòng chung một mạng: proxy biết phòng ban qua device token chứ không qua IP, và audit log ghi tài khoản (`username`) của máy gửi prompt. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.
+Mạng `office` và `web` là `internal`: không có internet, laptop và backend chỉ gọi được `proxy` (frontend không thấy proxy). `public` chỉ để mở cổng 3000 cho trình duyệt trên host. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. Ba phòng chung một mạng: proxy biết phòng ban qua device token chứ không qua IP, và audit log ghi tài khoản (`username`) của máy gửi prompt. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.
 
-Thử riêng bộ detector: `uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"`
+Thử riêng bộ detector (trong `network/`): `uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"`
 
-Proxy tự đọc `backend/.env` khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run backend`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run).
+Proxy tự đọc `network/.env` khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run proxy`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `PROXY_DATA_DIR` (mặc định `../backend/data`), `PROXY_DEVICES_FILE` (mặc định `../backend/mdm/devices.json`), `PROXY_AUDIT_LOG` (mặc định `network/logs/audit.jsonl`), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run).
+
+## Web backend và proxy
+
+Backend không giữ key Anthropic / OpenAI nào. Mỗi lượt chat trên web, backend kiểm tra phiên đăng nhập rồi gọi proxy qua HTTP bằng service token (`backend/mdm/tokens/web.token`, `devices.json` chỉ lưu hash trong `services`) kèm header `X-Auth-User` là tài khoản đang đăng nhập. Proxy tra bảng `users` để lấy phòng ban, áp policy, che, ghi audit, bỏ `X-Auth-User` rồi mới gửi lên provider. Tài khoản không tồn tại → 403, thiếu `X-Auth-User` → 401. Danh sách model khả dụng lấy qua `GET /internal/providers` và `GET /internal/models/<bên>/<model>` của proxy (chỉ service token gọi được), nên key không rời proxy. Phiên đăng nhập lưu trong bộ nhớ backend, hết khi backend khởi động lại.
 
 ## Anthropic và OpenAI
 
@@ -154,7 +169,7 @@ Mọi cách viết của cùng một bản ghi đều về cùng một placehold
 
 ## Policy phòng ban
 
-`proxy/policy.json`, mỗi phòng một bộ riêng. Sửa file có hiệu lực ngay.
+`network/proxy/policy.json`, mỗi phòng một bộ riêng. Sửa file có hiệu lực ngay.
 
 - `allow_labels`: nhãn được gửi nguyên văn.
 - `block_labels`: gặp nhãn này là chặn cả request (403), không gửi gì đi.
@@ -179,7 +194,7 @@ Anthropic: messages, count_tokens, models. OpenAI: chat/completions, responses, 
 
 ## Audit log
 
-Mỗi request một dòng JSON trong `logs/audit.jsonl`: thời gian, tài khoản (`username` trong bảng `users`, tra theo `device_id` của máy gửi; client chưa đăng nhập bằng tài khoản / mật khẩu nên đây là cách biết prompt do tài khoản nào gửi), máy, người, phòng ban, bên (`provider`: `anthropic` / `openai`), model, `masked` (nhãn → số lần che), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected`) và lý do. Log không chứa token, và không chứa giá trị gốc nào ngoài các nhãn mà policy của phòng đó cho gửi nguyên văn (`allow_labels`, ví dụ tên khách với phòng Sale).
+Mỗi request một dòng JSON trong `network/logs/audit.jsonl`: thời gian, nguồn (`source`: `device` cho laptop, `web` cho giao diện), tài khoản (`username`: với laptop tra bảng `users` theo `device_id` của máy gửi, vì laptop không đăng nhập; với web là tài khoản đang đăng nhập do backend gửi kèm), máy (`device_id`, `null` với web), người, phòng ban, bên (`provider`: `anthropic` / `openai`), model, `masked` (nhãn → số lần che), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected`) và lý do. Log không chứa token, và không chứa giá trị gốc nào ngoài các nhãn mà policy của phòng đó cho gửi nguyên văn (`allow_labels`, ví dụ tên khách với phòng Sale).
 
 ## Giới hạn
 

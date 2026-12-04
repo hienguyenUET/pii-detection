@@ -16,7 +16,7 @@ USERS_SCHEMA = """CREATE TABLE users (
     username      TEXT PRIMARY KEY,
     password_hash TEXT NOT NULL,
     role          TEXT NOT NULL CHECK (role IN ('user', 'admin')),
-    department    TEXT NOT NULL,   -- trùng khoá phòng ban trong proxy/policy.json
+    department    TEXT NOT NULL,   -- trùng khoá phòng ban trong network/proxy/policy.json
     full_name     TEXT NOT NULL,
     device_id     TEXT             -- laptop MDM của người đó (mdm/devices.json)
 )"""

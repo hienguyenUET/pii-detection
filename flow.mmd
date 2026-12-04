@@ -17,8 +17,8 @@ flowchart LR
         CAT["catalog<br/>cột nào nhạy cảm"]
     end
 
-    subgraph Proxy["Reverse proxy"]
-        AUTH{"Xác thực thiết bị"}
+    subgraph Proxy["Reverse proxy (network/)"]
+        AUTH{"Xác thực<br/>device token / service token"}
         PATH{"Path được phép?"}
         DET["Detect + mask<br/>dictionary + pattern"]
         POL["Policy riêng từng phòng<br/>gửi nguyên văn / che / chặn,<br/>path được phép"]
@@ -28,8 +28,8 @@ flowchart LR
     MDM["MDM<br/>danh sách thiết bị,<br/>device token, managed settings"]
     LOG[("Audit log<br/>chỉ ghi bản đã che")]
     REJ["Từ chối 401 / 403"]
-    WEB["Web React<br/>đăng nhập, chat, quản lý người dùng"]
-    WEB_AUTH["Phiên web<br/>tài khoản và phòng ban"]
+    WEB["Frontend (frontend/, nginx)<br/>đăng nhập, chat, quản lý người dùng"]
+    WEB_AUTH["Web backend (backend/web/app.py)<br/>phiên đăng nhập, không giữ key"]
     ACCOUNTS[("company.db · users")]
     ANT["Anthropic API"]
     OAI["OpenAI API"]
@@ -45,11 +45,12 @@ flowchart LR
     APP -->|"câu hỏi + device token"| AUTH
     MDM -->|"thiết bị hợp lệ"| AUTH
 
-    AUTH -->|"gói cá nhân / key riêng /<br/>token lạ / máy bị thu hồi"| REJ
+    AUTH -->|"gói cá nhân / key riêng /<br/>token lạ / máy bị thu hồi /<br/>tài khoản web không tồn tại"| REJ
     AUTH -->|"hợp lệ"| PATH
-    WEB -->|"đăng nhập / quản lý tài khoản"| WEB_AUTH
+    WEB -->|"/api: đăng nhập, chat,<br/>quản lý tài khoản"| WEB_AUTH
     WEB_AUTH <-->|"xác thực và kiểm tra quyền admin"| ACCOUNTS
-    WEB_AUTH -->|"prompt + phòng ban của tài khoản"| PATH
+    WEB_AUTH -->|"prompt + service token<br/>+ X-Auth-User"| AUTH
+    ACCOUNTS -->|"phòng ban của tài khoản web,<br/>tài khoản của laptop"| AUTH
     PATH -->|"không"| REJ
     PATH -->|"có"| DET
 
@@ -64,8 +65,9 @@ flowchart LR
     SWAP -->|"/openai/v1/..."| OAI
     ANT -->|"câu trả lời có placeholder<br/>(stream)"| APP
     OAI -->|"câu trả lời có placeholder<br/>(stream)"| APP
-    ANT -->|"câu trả lời có placeholder"| WEB
-    OAI -->|"câu trả lời có placeholder"| WEB
+    ANT -->|"câu trả lời có placeholder"| WEB_AUTH
+    OAI -->|"câu trả lời có placeholder"| WEB_AUTH
+    WEB_AUTH --> WEB
 
     REJ --> LOG
     DET --> LOG

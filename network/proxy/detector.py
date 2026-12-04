@@ -19,6 +19,7 @@ Chạy thử không cần proxy:
 """
 import csv
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -26,7 +27,8 @@ import unicodedata
 from collections import Counter
 from pathlib import Path
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+# Dữ liệu là của backend; proxy chỉ đọc. Docker đặt PROXY_DATA_DIR, chạy local mặc định ../backend/data.
+DATA_DIR = Path(os.environ.get("PROXY_DATA_DIR", Path(__file__).resolve().parents[2] / "backend" / "data"))
 
 CJK = re.compile(r"[぀-ヿ㐀-鿿ｦ-ﾟ]")  # hiragana, katakana, kanji
 # Ranh giới "từ" chỉ xét chữ Latin (kể cả tiếng Việt) và số. Tiếng Nhật viết liền nên

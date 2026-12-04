@@ -1,5 +1,5 @@
-# Một image dùng chung cho init (seed + enroll), proxy và các client giả lập laptop.
-# Dữ liệu, device inventory, policy và log được mount từ host (xem docker-compose.yml ở gốc repo),
+# Một image dùng chung cho init (seed + enroll), web backend và các laptop giả lập. Proxy có image riêng (network/).
+# Dữ liệu, token và policy được mount từ host (xem docker-compose.yml ở gốc repo),
 # token và .env không bao giờ nằm trong image (.dockerignore).
 FROM python:3.12-slim
 
@@ -15,4 +15,4 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project
 COPY . .
 
-CMD ["python", "proxy/reverse_proxy.py"]
+CMD ["python", "-m", "web.app"]
