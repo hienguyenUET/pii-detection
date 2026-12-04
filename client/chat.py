@@ -22,6 +22,7 @@ import sqlite3
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+PRIVATE_TABLES = {"users"}  # tài khoản web UI: không bao giờ đính vào câu hỏi
 DEFAULT_MODEL = {"anthropic": "claude-opus-5-5", "openai": "gpt-5.5"}
 SYSTEM = ("Bạn là trợ lý nội bộ của công ty. Các chuỗi dạng [EMAIL_1], [CUSTOMER_NAME_2]... "
           "là dữ liệu đã được che; giữ nguyên chúng trong câu trả lời, không đoán giá trị thật.")
@@ -29,6 +30,8 @@ SYSTEM = ("Bạn là trợ lý nội bộ của công ty. Các chuỗi dạng [E
 
 def run_sql(query: str) -> str:
     con = sqlite3.connect(f"file:{ROOT / 'data' / 'company.db'}?mode=ro", uri=True)
+    con.set_authorizer(lambda action, table, *_: sqlite3.SQLITE_DENY
+                       if action == sqlite3.SQLITE_READ and table in PRIVATE_TABLES else sqlite3.SQLITE_OK)
     try:
         cur = con.execute(query)
         cols = [c[0] for c in cur.description or []]

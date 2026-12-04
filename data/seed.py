@@ -1,16 +1,29 @@
 #!/usr/bin/env python3
-"""Tạo mock data: company.db (SQLite) + customers.csv + contracts.csv.
+"""Tạo mock data: company.db (SQLite) + customers.csv + contracts.csv, và bảng users
+(tài khoản đăng nhập web UI) trong company.db.
 
     uv run data/seed.py
 
 Toàn bộ là dữ liệu giả. DB và CSV chứa các bản ghi khác nhau để proxy phải học
 dữ liệu nhạy cảm từ cả hai nơi. Cột nào nhạy cảm được khai báo trong catalog.json.
+
+Tài khoản web UI: hr1..hr2, it1..it5, sales1..sales4 (theo nhân viên trong mdm/enroll.py),
+mật khẩu mặc định "password" (chỉ lưu hash). it1 là admin, còn lại là user.
+Chạy lại seed sẽ đặt lại toàn bộ mật khẩu về mặc định.
 """
 import csv
 import sqlite3
+import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE.parent / "web"), str(HERE.parent / "mdm")]
+from auth import USERS_SCHEMA, hash_password  # noqa: E402
+from enroll import STAFF, device_id_for  # noqa: E402
+
+USERNAME_PREFIX = {"HR": "hr", "IT": "it", "Sale": "sales"}
+ADMINS = {"it1"}
+DEFAULT_PASSWORD = "password"  # demo: mọi tài khoản dùng chung, nên đổi trước khi dùng thật
 
 CUSTOMER_COLS = ["customer_id", "nationality", "full_name", "name_latin", "name_kana", "email",
                  "phone", "national_id", "address", "city", "segment"]
@@ -87,6 +100,16 @@ CSV_CONTRACTS = [
 ]
 
 
+def user_rows() -> list[tuple]:
+    rows = []
+    for dept, people in STAFF.items():
+        for i, name in enumerate(people, 1):
+            username = f"{USERNAME_PREFIX[dept]}{i}"
+            role = "admin" if username in ADMINS else "user"
+            rows.append((username, hash_password(DEFAULT_PASSWORD), role, dept, name, device_id_for(dept, i)))
+    return rows
+
+
 def write_db(path: Path) -> None:
     path.unlink(missing_ok=True)
     con = sqlite3.connect(path)
@@ -94,6 +117,8 @@ def write_db(path: Path) -> None:
     con.execute(f"CREATE TABLE contracts ({', '.join(CONTRACT_COLS)}, PRIMARY KEY(contract_id))")
     con.executemany(f"INSERT INTO customers VALUES ({','.join('?' * len(CUSTOMER_COLS))})", DB_CUSTOMERS)
     con.executemany(f"INSERT INTO contracts VALUES ({','.join('?' * len(CONTRACT_COLS))})", DB_CONTRACTS)
+    con.execute(USERS_SCHEMA)
+    con.executemany("INSERT INTO users VALUES (?, ?, ?, ?, ?, ?)", user_rows())
     con.commit()
     con.close()
 
@@ -112,3 +137,5 @@ if __name__ == "__main__":
     print(f"DB : {HERE / 'company.db'} ({len(DB_CUSTOMERS)} khách hàng, {len(DB_CONTRACTS)} hợp đồng)")
     print(f"CSV: {HERE / 'customers.csv'} ({len(CSV_CUSTOMERS)} khách hàng)")
     print(f"CSV: {HERE / 'contracts.csv'} ({len(CSV_CONTRACTS)} hợp đồng)")
+    print(f"Users: {sum(map(len, STAFF.values()))} tài khoản trong bảng users, admin: {', '.join(sorted(ADMINS))}, "
+          f"mật khẩu mặc định \"{DEFAULT_PASSWORD}\"")

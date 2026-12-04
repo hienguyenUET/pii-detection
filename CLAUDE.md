@@ -14,7 +14,7 @@ No build, lint or test suite. The environment is managed with uv (`pyproject.tom
 
 ```sh
 uv sync                             # create .venv from uv.lock
-uv run data/seed.py                 # (re)create data/company.db + customers.csv + contracts.csv
+uv run data/seed.py                 # (re)create data/company.db (+ users table) + customers.csv + contracts.csv
 uv run mdm/enroll.py                # create devices.json + tokens.local.json (no-op if they exist)
 uv run mdm/enroll.py --force        # reissue every device token (invalidates old ones)
 
@@ -58,6 +58,8 @@ Invariants to preserve:
 - **Fail closed**: any exception during masking rejects the request (500); nothing is forwarded unmasked.
 - **Audit log never holds tokens or masked values**: `prompt_preview` is taken from the masked body (so values a department's `allow_labels` lets through do appear); block-label rejections log only label counts.
 - `mdm/claude-code-managed-settings.json` routes Claude Code through the proxy via `ANTHROPIC_BASE_URL` + `apiKeyHelper`. Do not add `forceLoginMethod` / `forceLoginOrgUUID`; they block `apiKeyHelper` sessions at startup.
+
+Login accounts (for a web UI not built yet) live in the `users` table of `data/company.db`, created by `data/seed.py` from `STAFF` / `device_id_for` in `mdm/enroll.py`; schema and PBKDF2 hashing are in `web/auth.py`. Usernames `hr1..`, `it1..`, `sales1..`; `it1` is the only admin; `department` must match the `policy.json` keys (`HR`, `IT`, `Sale`). Passwords are only ever stored hashed; re-seeding resets them all to the demo default. `client/chat.py` uses a SQLite authorizer (`PRIVATE_TABLES`) so `/sql` cannot read `users`; keep any new credential table out of `catalog.json` and add it there.
 
 `mdm/tokens.local.json` holds the plaintext device tokens (demo only; `client/chat.py` reads it by `--device`). Don't print or copy its contents. `devices.json` stores only hashes.
 

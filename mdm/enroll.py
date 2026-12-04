@@ -25,6 +25,10 @@ STAFF = {
 }
 
 
+def device_id_for(dept: str, i: int) -> str:
+    return f"LT-{dept.upper()}-{i:02d}"
+
+
 def main() -> None:
     if DEVICES.exists() and "--force" not in sys.argv:
         print(f"{DEVICES} đã tồn tại, giữ nguyên (dùng --force để cấp lại).")
@@ -32,7 +36,7 @@ def main() -> None:
     devices, tokens = [], {}
     for dept, people in STAFF.items():
         for i, name in enumerate(people, 1):
-            device_id = f"LT-{dept.upper()}-{i:02d}"
+            device_id = device_id_for(dept, i)
             token = f"mdm-{device_id.lower()}-{secrets.token_hex(16)}"
             tokens[device_id] = token
             devices.append({

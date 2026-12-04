@@ -13,7 +13,8 @@
 ```
 
 ```
-data/seed.py             tạo mock data: company.db (SQLite) + customers.csv + contracts.csv
+data/seed.py             tạo mock data: company.db (SQLite) + customers.csv + contracts.csv + bảng users
+web/auth.py              schema bảng users, băm / kiểm tra mật khẩu (cho web UI sau này)
 data/catalog.json        cột nào nhạy cảm, gắn nhãn gì
 mdm/enroll.py            đăng ký 11 laptop, cấp device token -> devices.json (chỉ lưu hash)
 mdm/claude-code-managed-settings.json   mẫu cấu hình MDM đẩy xuống máy cho Claude Code
@@ -37,6 +38,17 @@ Cột `nationality` (VN/JP). Khách Nhật có thêm `name_latin` (romaji) và `
 
 Nhạy cảm (bị che): tên khách (mọi cách viết), email, SĐT, CCCD/My Number, địa chỉ, giá trị hợp đồng, số tài khoản, mã số thuế.
 Không nhạy cảm (gửi bình thường): mã KH/HĐ, quốc tịch, thành phố, phân khúc, sản phẩm, ngày, trạng thái, nhân viên phụ trách.
+
+### Tài khoản đăng nhập (bảng `users` trong `company.db`)
+
+| Tài khoản | Phòng | Quyền |
+|---|---|---|
+| `hr1`, `hr2` | HR | user |
+| `it1` | IT | **admin** |
+| `it2`..`it5` | IT | user |
+| `sales1`..`sales4` | Sale | user |
+
+Cột: `username`, `password_hash`, `role` (`user` / `admin`, có ràng buộc CHECK), `department` (trùng tên phòng trong `policy.json`), `full_name`, `device_id` (laptop MDM của người đó). Mật khẩu mặc định của mọi tài khoản là `password`, chỉ lưu hash PBKDF2-SHA256 có salt riêng. Chạy lại `data/seed.py` sẽ đặt lại toàn bộ mật khẩu về mặc định. Bảng này không nằm trong `catalog.json`, và `/sql` trong chatbot không đọc được bảng này, nên hash mật khẩu không bao giờ bị gửi lên AI.
 
 ## Chạy
 
