@@ -15,4 +15,15 @@ Các việc để đưa demo gần với production hơn. Chưa làm; hiện pro
 
 - [ ] **HTTPS** giữa laptop/backend và proxy.
 - [ ] **Chạy nhiều bản proxy** để không có điểm lỗi đơn; mỗi bản tự lấy key từ secrets manager.
-- [ ] **Chặn ở tầng mạng**: firewall hoặc egress proxy không cho laptop gọi thẳng `api.anthropic.com` / `api.openai.com`, chỉ proxy được ra ngoài.
+- [x] **Chặn ở tầng mạng** (Docker Compose): mạng `office` là `internal`, laptop chỉ ra web qua service `firewall` (`network/firewall/`), chặn theo tên miền trong `rules.json`.
+- [ ] **Chặn ở tầng mạng trên máy thật**: firewall công ty / MDM chỉ cho IP của proxy gọi `api.anthropic.com` / `api.openai.com`, laptop chỉ ra web qua firewall (PAC file hoặc cấu hình proxy do MDM đẩy), VPN always-on khi ở ngoài văn phòng.
+- [ ] **Firewall theo phòng ban**: laptop xác thực với firewall bằng device token (`Proxy-Authorization`), mỗi phòng một bộ luật, log ghi tài khoản thay vì chỉ tên container.
+- [ ] **Chặn domain fronting**: firewall hiện chỉ thấy tên miền trong `CONNECT`. Cần kiểm SNI của TLS ClientHello khớp tên đã xin, hoặc TLS inspection; chặn thêm DNS-over-HTTPS công cộng.
+
+## Demo
+
+- [ ] **Laptop có trình duyệt**: hiện container laptop chỉ có terminal (`client/chat.py`), còn web UI mở bằng trình duyệt trên host. Thêm một laptop (không cần cả 11) có trình duyệt xem qua noVNC, để thấy trong trình duyệt là laptop vào được web UI nhưng không mở được claude.ai / chatgpt.com. Cần:
+  - image có trình duyệt + noVNC (ví dụ image Firefox của linuxserver hoặc Kasm), nặng cỡ vài trăm MB đến hơn 1 GB;
+  - một container trung gian ở cả `public` và `office`, chỉ chuyển tiếp noVNC ra host, vì Docker không publish cổng cho container chỉ nằm trong mạng `internal` (cho laptop vào mạng thường thì nó ra được internet, mất cách ly);
+  - nối `frontend` vào mạng `office` để laptop thấy được web UI;
+  - trình duyệt đặt `firewall:3128` làm proxy (bỏ qua `frontend`), để thấy claude.ai / chatgpt.com bị chặn 403 còn trang khác vẫn mở.

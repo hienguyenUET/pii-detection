@@ -33,7 +33,10 @@ flowchart LR
     ACCOUNTS[("company.db · users")]
     ANT["Anthropic API"]
     OAI["OpenAI API"]
-    FW["Firewall / VPN<br/>chặn ra thẳng claude.ai, chatgpt.com,<br/>api.anthropic.com, api.openai.com"]
+    FW["Firewall (network/firewall/)<br/>lối ra web duy nhất của laptop,<br/>chặn theo tên miền (rules.json)"]
+    FWLOG[("Firewall log<br/>máy nào mở / bị chặn trang nào")]
+    NET["Web được phép"]
+    VPN["VPN always-on<br/>khi ở ngoài văn phòng"]
 
     HR --> APP
     IT --> APP
@@ -65,13 +68,18 @@ flowchart LR
     SWAP -->|"/openai/v1/..."| OAI
     ANT -->|"câu trả lời có placeholder<br/>(stream)"| APP
     OAI -->|"câu trả lời có placeholder<br/>(stream)"| APP
-    ANT -->|"câu trả lời có placeholder"| WEB_AUTH
-    OAI -->|"câu trả lời có placeholder"| WEB_AUTH
-    WEB_AUTH --> WEB
+    ANT -->|"SSE qua proxy"| WEB_AUTH
+    OAI -->|"SSE qua proxy"| WEB_AUTH
+    WEB_AUTH -->|"SSE · câu trả lời và tóm tắt suy nghĩ"| WEB
+    WEB -->|"Dừng · đóng kết nối đang chạy"| WEB_AUTH
 
     REJ --> LOG
     DET --> LOG
 
-    APP -.->|"truy cập trực tiếp: bị chặn"| FW
-    FW -.- ANT
-    FW -.- OAI
+    APP -->|"web qua HTTP(S)_PROXY"| FW
+    FW -->|"trang được phép"| NET
+    FW --x|"chặn 403: claude.ai, chatgpt.com,<br/>gọi thẳng API, AI ngoài"| ANT
+    FW --x|"chặn 403"| OAI
+    FW --> FWLOG
+    APP -.->|"ngoài văn phòng"| VPN
+    VPN -.-> FW

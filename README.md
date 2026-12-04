@@ -12,23 +12,27 @@
  └──────────────────┘
 ```
 
-Ba phần khởi tạo riêng: proxy (`network/`), web backend (`backend/`), giao diện (`frontend/`).
+Ba phần khởi tạo riêng: proxy và firewall (`network/`), web backend (`backend/`), giao diện (`frontend/`).
 
 ```
  trình duyệt ──> frontend (nginx) ──/api──> backend (web API) ──service token + X-Auth-User──┐
  laptop MDM ─────────────────────────────────────────────────device token──────────────────>  proxy ──> Anthropic / OpenAI
+ laptop MDM ──HTTP(S)_PROXY──> firewall ──> web được phép (AI ngoài, gọi thẳng API: chặn 403)
 ```
 
 ```
-docker-compose.yml       môi trường cách ly: proxy, backend, frontend + 11 laptop giả lập
+docker-compose.yml       môi trường cách ly: proxy, firewall, backend, frontend + 11 laptop giả lập
 
-network/                 proxy, chỉ dùng thư viện chuẩn; là phần duy nhất giữ key tổ chức và ra được internet
+network/                 proxy và firewall, chỉ dùng thư viện chuẩn; là phần duy nhất ra được internet (chỉ proxy giữ key tổ chức)
   proxy/reverse_proxy.py   reverse proxy: xác thực, policy, che, đổi key, audit log
   proxy/detector.py        bộ phát hiện + che
   proxy/policy.json        bộ policy riêng cho từng phòng ban
   proxy/models.json        model của giao diện web và các mức effort
+  firewall/forward_proxy.py  firewall: lối ra web duy nhất của laptop, chặn trang web theo tên miền
+  firewall/rules.json      luật chặn / cho phép trang web
   .env.example             mẫu file .env chứa key tổ chức
   logs/audit.jsonl         audit log
+  logs/firewall.jsonl      log của firewall: máy nào mở / bị chặn trang nào
   Dockerfile, pyproject.toml
 
 backend/                 web API, dữ liệu, MDM giả lập, laptop giả lập (proxy chỉ đọc data/ và mdm/devices.json)
@@ -39,7 +43,7 @@ backend/                 web API, dữ liệu, MDM giả lập, laptop giả l�
   mdm/enroll.py            đăng ký 11 laptop, cấp device token + service token của web -> devices.json (chỉ lưu hash)
   mdm/claude-code-managed-settings.json   mẫu cấu hình MDM đẩy xuống máy cho Claude Code
   client/chat.py           chatbot trên laptop (mặc định OpenAI; --provider anthropic để dùng Claude)
-  client/check_isolation.py  kiểm tra máy chỉ ra ngoài được qua proxy
+  client/check_isolation.py  kiểm tra máy chỉ ra ngoài được qua proxy (AI) và firewall (web)
   Dockerfile               image dùng chung cho init, backend và laptop
 
 frontend/                giao diện React + Material UI Core; Dockerfile build rồi phục vụ bằng nginx
@@ -84,6 +88,11 @@ cd network
 cp .env.example .env             # rồi điền ORG_OPENAI_API_KEY / ORG_ANTHROPIC_API_KEY
 uv run proxy                     # hoặc thử không key: PROXY_DRY_RUN=1 ORG_OPENAI_API_KEY=demo-only uv run proxy
 
+# Tuỳ chọn: firewall (cổng 3128), luật trong network/firewall/rules.json
+cd network
+uv run firewall
+curl -x http://127.0.0.1:3128 https://chatgpt.com/   # bị chặn: CONNECT tunnel failed, response 403
+
 # Terminal 2: web backend (cổng 8000), gọi proxy ở http://127.0.0.1:8080 (đổi bằng PROXY_URL)
 cd backend
 uv run backend
@@ -117,24 +126,26 @@ Cần Docker và Compose >= 2.24 (OrbStack, Colima hoặc Docker Desktop). Chạ
 ```sh
 cp network/.env.example network/.env      # điền key tổ chức (bỏ trống -> DRY-RUN)
 docker compose run --rm init              # 1 lần: tạo company.db nếu chưa có + cấp device token, service token web
-docker compose up -d                      # proxy + backend + frontend; giao diện ở http://127.0.0.1:3000
+docker compose up -d                      # proxy + firewall + backend + frontend; giao diện ở http://127.0.0.1:3000
 docker compose up -d proxy                # hoặc chỉ proxy (cổng 127.0.0.1:8080 trên host để gọi thử)
 docker compose run --rm hr2               # laptop của hr2 (LT-HR-02); có đủ hr1..hr2, it1..it5, sales1..sales4
 docker compose run --rm sales3 --provider anthropic   # mặc định OpenAI, thêm cờ này để dùng Claude
 docker compose run --rm --entrypoint python hr1 client/check_isolation.py   # phải báo "Cách ly đúng"
 docker compose logs -f proxy              # xem proxy che / chặn gì; audit log ở network/logs/audit.jsonl
+docker compose logs -f firewall           # trang nào được mở / bị chặn; log ở network/logs/firewall.jsonl
 docker compose down
 ```
 
 | Service | Mạng | Có gì |
 |---|---|---|
 | `proxy` | `egress` + `office` | key tổ chức (`network/.env`), `devices.json` (chỉ hash), `policy.json`, `models.json`, data (chỉ đọc) |
+| `firewall` | `egress` + `office` | `firewall/rules.json` (chỉ đọc); không giữ key hay token nào |
 | `backend` | `office` + `web` | service token (`backend/mdm/tokens/web.token`), data (ghi được, để quản lý tài khoản); không có key tổ chức |
 | `frontend` | `web` + `public` | chỉ file tĩnh đã build; cổng 127.0.0.1:3000 trên host |
-| `hr1`..`hr2`, `it1`..`it5`, `sales1`..`sales4` (mỗi người một laptop, tên = tài khoản) | chỉ `office` | chỉ token của chính máy đó (`backend/mdm/tokens/<máy>.token`), data (chỉ đọc) cho `/sql`, `/csv` |
+| `hr1`..`hr2`, `it1`..`it5`, `sales1`..`sales4` (mỗi người một laptop, tên = tài khoản) | chỉ `office`, ra web qua `firewall` (`HTTP_PROXY` / `HTTPS_PROXY`) | chỉ token của chính máy đó (`backend/mdm/tokens/<máy>.token`), data (chỉ đọc) cho `/sql`, `/csv` |
 | `init` | không có mạng | ghi `company.db` (nếu chưa có), `devices.json`, token |
 
-Mạng `office` và `web` là `internal`: không có internet, laptop và backend chỉ gọi được `proxy` (frontend không thấy proxy). `public` chỉ để mở cổng 3000 cho trình duyệt trên host. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. Ba phòng chung một mạng: proxy biết phòng ban qua device token chứ không qua IP, và audit log ghi tài khoản (`username`) của máy gửi prompt. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.
+Mạng `office` và `web` là `internal`: không có internet. Laptop chỉ gọi được `proxy` (AI) và `firewall` (web), backend chỉ dùng `proxy` (frontend không thấy proxy). `public` chỉ để mở cổng 3000 cho trình duyệt trên host. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. Ba phòng chung một mạng: proxy biết phòng ban qua device token chứ không qua IP, và audit log ghi tài khoản (`username`) của máy gửi prompt. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.
 
 Thử riêng bộ detector (trong `network/`): `uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"`
 
@@ -190,16 +201,55 @@ Anthropic: messages, count_tokens, models. OpenAI: chat/completions, responses, 
 - Laptop không giữ API key hay đăng nhập Anthropic / OpenAI nào, chỉ có device token do MDM cấp. Proxy mới giữ key của tổ chức.
 - Token OAuth của gói Claude Pro/Max (`sk-ant-oat...`) → 403. API key riêng của Anthropic (`sk-ant-api...`) hay OpenAI (`sk-...`, `sk-proj-...`) → 403. Token lạ → 401. Máy có `status` khác `active` trong `devices.json` → 403 (thu hồi máy).
 - Với Claude Code: MDM đẩy `mdm/claude-code-managed-settings.json` (đặt `ANTHROPIC_BASE_URL` về proxy, `apiKeyHelper` in ra device token). Không kèm `forceLoginMethod` / `forceLoginOrgUUID`, vì khi có hai key đó thì Claude Code chặn phiên dùng `apiKeyHelper`.
-- Reverse proxy chỉ thấy traffic được gửi tới nó. Muốn chặn hẳn gói cá nhân thì phải chặn ở tầng mạng: laptop không được ra thẳng `claude.ai`, `claude.com`, `api.anthropic.com`, `anthropic.com`, `chatgpt.com`, `api.openai.com`; chỉ IP của proxy được gọi `api.anthropic.com` / `api.openai.com`. Khi ở ngoài văn phòng thì dùng VPN always-on do MDM ép.
+- Reverse proxy chỉ thấy traffic được gửi tới nó. Muốn chặn hẳn gói cá nhân thì phải chặn ở tầng mạng: laptop không được ra thẳng `claude.ai`, `claude.com`, `api.anthropic.com`, `anthropic.com`, `chatgpt.com`, `api.openai.com`; chỉ IP của proxy được gọi `api.anthropic.com` / `api.openai.com`. Trong Docker Compose phần này đã có (xem [Firewall](#firewall-chặn-trang-web)). Khi ở ngoài văn phòng thì dùng VPN always-on do MDM ép.
 - Muốn dùng claude.ai bản Enterprise song song: cần thêm một forward proxy / SWG có TLS inspection, chèn header `anthropic-allowed-org-ids: <org-uuid>` (Tenant Restrictions). Tài khoản ngoài org nhận 403 `tenant_restriction_violation`.
+
+## Firewall (chặn trang web)
+
+Hai lớp đi cùng nhau:
+- **Tầng mạng**: laptop nằm trong mạng `office` là `internal`, không có đường ra internet. Gọi thẳng `chatgpt.com` hay `api.openai.com` đều không tới, kể cả khi phần mềm trên máy bỏ qua cấu hình proxy.
+- **Tầng ứng dụng** (`network/firewall/forward_proxy.py`): service `firewall` nằm ở cả `office` và `egress`, là lối ra web duy nhất của laptop. Laptop có `HTTP_PROXY` / `HTTPS_PROXY` = `http://firewall:3128`; `NO_PROXY` gồm `proxy` nên gọi AI vẫn đi thẳng tới reverse proxy. Mỗi kết nối được xét theo `network/firewall/rules.json`.
+
+Muốn chặn thêm trang nào thì thêm tên miền vào một nhóm trong `block` (tên nhóm tuỳ ý, hiện trong log và trang báo chặn). Sửa file có hiệu lực ngay ở kết nối kế tiếp, không cần restart. Ví dụ dưới đây thêm nhóm `mang_xa_hoi` và mở riêng `status.openai.com` so với file mặc định:
+
+```json
+{
+  "default": "allow",
+  "allowed_ports": [80, 443],
+  "block_ip_literals": true,
+  "block_private_networks": true,
+  "block": {
+    "ai_phai_qua_proxy": ["anthropic.com", "claude.ai", "claude.com", "openai.com", "chatgpt.com"],
+    "ai_ngoai_cong_ty": ["gemini.google.com", "perplexity.ai", "deepseek.com"],
+    "mang_xa_hoi": ["facebook.com", "tiktok.com"]
+  },
+  "allow": {
+    "trang_trang_thai": ["status.openai.com"]
+  }
+}
+```
+
+- Tên miền khớp cả tên miền con: `openai.com` chặn luôn `api.openai.com`, `chat.openai.com`; `notopenai.com` không bị chặn.
+- Luật khớp dài nhất thắng, bằng nhau thì chặn thắng. Ví dụ trên chặn `openai.com` nhưng vẫn mở `status.openai.com`.
+- `default`: `allow` thì chỉ chặn những gì có trong `block`. `deny` thì chỉ cho những gì có trong `allow` (danh sách trắng).
+- `allowed_ports`: cổng khác bị chặn.
+- `block_ip_literals`: chặn gọi thẳng bằng địa chỉ IP (kể cả dạng `2130706433`), để không vượt được luật tên miền.
+- `block_private_networks`: tên miền phân giải ra IP nội bộ / loopback / link-local thì chặn, để không dùng firewall đi vào proxy, backend hay máy host.
+- File thiếu hoặc lỗi thì chặn tất cả (fail closed) cho tới khi sửa xong.
+
+Bị chặn thì firewall trả 403 kèm luật đã áp (curl: `CONNECT tunnel failed, response 403`). Mỗi kết nối ghi một dòng JSON vào `network/logs/firewall.jsonl`: thời gian, IP và tên máy gửi (reverse DNS, trong Docker là tên container, ví dụ `pii-detection-hr1-run-…`), phương thức, host, cổng, kết quả (`allowed` / `blocked` / `error`) và luật. Không ghi path hay query.
+
+Test (trong `network/`, không cần internet): `uv run python -m unittest firewall.test_firewall`.
+
+Giới hạn: firewall không giải mã HTTPS, chỉ thấy tên miền trong `CONNECT`. Nó không chặn được domain fronting (CONNECT tới tên được phép rồi gửi SNI / Host của trang bị chặn) và không xét nội dung trang. Luật hiện áp chung cho mọi phòng ban, vì firewall không biết máy nào thuộc phòng nào (chưa xác thực bằng device token).
 
 ## Audit log
 
-Mỗi request một dòng JSON trong `network/logs/audit.jsonl`: thời gian, nguồn (`source`: `device` cho laptop, `web` cho giao diện), tài khoản (`username`: với laptop tra bảng `users` theo `device_id` của máy gửi, vì laptop không đăng nhập; với web là tài khoản đang đăng nhập do backend gửi kèm), máy (`device_id`, `null` với web), người, phòng ban, bên (`provider`: `anthropic` / `openai`), model, `masked` (nhãn → số lần che), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected`) và lý do. Log không chứa token, và không chứa giá trị gốc nào ngoài các nhãn mà policy của phòng đó cho gửi nguyên văn (`allow_labels`, ví dụ tên khách với phòng Sale).
+Mỗi request một dòng JSON trong `network/logs/audit.jsonl`: thời gian, nguồn (`source`: `device` cho laptop, `web` cho giao diện), tài khoản (`username`: với laptop tra bảng `users` theo `device_id` của máy gửi, vì laptop không đăng nhập; với web là tài khoản đang đăng nhập do backend gửi kèm), máy (`device_id`, `null` với web), người, phòng ban, bên (`provider`: `anthropic` / `openai`), model, `masked` (nhãn → số lần che), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected` / `cancelled`) và lý do. Log không chứa token, và không chứa giá trị gốc nào ngoài các nhãn mà policy của phòng đó cho gửi nguyên văn (`allow_labels`, ví dụ tên khách với phòng Sale).
 
 ## Giới hạn
 
-- Đây là chặn ở tầng ứng dụng. Thực tế còn phải chặn ở firewall/MDM để laptop không gọi thẳng `api.anthropic.com` / `claude.ai`, và proxy phải chạy HTTPS.
+- Firewall chỉ có trong môi trường Docker Compose (mạng `internal` + service `firewall`). Chạy bằng uv trên máy thật thì laptop vẫn gọi thẳng được `api.anthropic.com` / `claude.ai`; thực tế còn phải chặn ở firewall của công ty / MDM, và proxy phải chạy HTTPS.
 - Dictionary chỉ khớp nguyên chuỗi: "chị Trang", "anh An", chỉ họ hoặc chỉ tên kiểu Nhật (`山田さん`, `ハナコさん`), hiragana (`やまだ たろう`), hay số tiền viết "1,25 tỷ" sẽ lọt. Pattern chỉ bù được email/SĐT/số giấy tờ. Tên người Nhật không có trong DB/CSV (ví dụ `中村さん`) không bị phát hiện.
 - File đính kèm dạng PDF/ảnh (base64) không được quét.
 - Câu trả lời trả về vẫn chứa placeholder, proxy không đổi ngược lại thành giá trị thật.
