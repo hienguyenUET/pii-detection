@@ -38,6 +38,8 @@ const messages = {
   effort_xhigh: ['Very high', 'Rất cao', '非常に高い'],
   effort_max: ['Maximum', 'Tối đa', '最大'],
   send: ['Send message', 'Gửi tin nhắn', 'メッセージを送信'],
+  sendShortcut: ['to send', 'để gửi', 'で送信'],
+  newlineShortcut: ['for a new line', 'để xuống dòng', 'で改行'],
   thinking: ['Preparing a response…', 'Đang chuẩn bị câu trả lời…', '回答を準備しています…'],
   load: ['Loading…', 'Đang tải…', '読み込み中…'],
   retry: ['Retry', 'Thử lại', '再試行'],

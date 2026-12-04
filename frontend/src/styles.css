@@ -113,6 +113,11 @@ button, a, input, textarea { -webkit-tap-highlight-color: transparent; }
   transition: border-color 180ms var(--ease), box-shadow 180ms var(--ease); }
 .composer:focus-within { border-color: var(--accent); }
 .composer .prompt-input { padding: 10px 15px 0; }
+.composer-editor { min-block-size: 1.5em; max-block-size: min(10rem, 32dvh); overflow: auto; outline: none; }
+.composer-editor p { margin-block: 0; }
+.composer-editor:has(> p:only-child > .ProseMirror-trailingBreak:only-child)::before {
+  content: attr(data-placeholder); color: var(--muted); position: absolute; pointer-events: none; }
+.composer-editor[contenteditable="false"] { opacity: .6; }
 .composer-controls { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: flex-end; gap: 8px 16px; padding: 6px 12px 8px; }
 .composer-effort-controls { flex: none; align-items: flex-end; gap: 8px; }
 .composer-select.MuiInputBase-root { inline-size: 184px; block-size: 36px; flex: none;

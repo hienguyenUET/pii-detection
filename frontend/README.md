@@ -25,6 +25,6 @@ Môi trường ngoài máy local cần HTTPS, `WEB_SECURE_COOKIE=1` và mật kh
 
 Danh sách model, các mức effort và mặc định của web nằm trong [`network/proxy/models.json`](../network/proxy/models.json). Mặc định hiện tại là `high` cho mọi model. Proxy đọc lại file ở mỗi request, không cần khởi động lại.
 
-Khi đổi model, giao diện chọn effort mặc định từ cấu hình. Nhập Markdown trực tiếp vào ô chat và dùng `Ctrl/⌘ + Enter` để gửi. Tin nhắn và câu trả lời đều hiển thị theo định dạng Markdown.
+Khi đổi model, giao diện chọn effort mặc định từ cấu hình. Ô chat định dạng Markdown ngay khi gõ, ví dụ `# ` tạo tiêu đề và `**chữ đậm**` tạo chữ đậm. Nhấn `Enter` để gửi hoặc để tiếp tục danh sách đang soạn. Dùng `Shift + Enter` để xuống dòng và `Ctrl/⌘ + Enter` để gửi từ bất kỳ vị trí nào trong ô chat. Tin nhắn và câu trả lời đều hiển thị theo định dạng Markdown.
 
 Chạy kiểm thử API với database tạm và upstream loopback từ `backend/` bằng `uv run python -m unittest web.test_app`.

@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Box, Button, CircularProgress, IconButton, MenuItem, Select,
-  Stack, TextField, Tooltip, Typography, useTheme } from '@mui/material';
+  Stack, Tooltip, Typography, useTheme } from '@mui/material';
 import { ArrowUpwardRounded, AutoAwesomeRounded, PsychologyOutlined, TuneRounded } from '@mui/icons-material';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { api } from './api.js';
+import PromptEditor from './PromptEditor.jsx';
 import { composerSelectMenu } from './theme.js';
 
 function Markdown({ children }) {
@@ -41,7 +42,6 @@ export default function Chat({ t, hidden, onExpired, conversation, updateConvers
   const [effort, setEffort] = useState('');
   const [modelReload, setModelReload] = useState(0);
   const [modelError, setModelError] = useState('');
-  const input = useRef(null);
   const bottom = useRef(null);
   const scroll = useRef(null);
   const requests = useRef(new Map());
@@ -74,10 +74,6 @@ export default function Chat({ t, hidden, onExpired, conversation, updateConvers
   useEffect(() => {
     if (!hidden && (messages.length || pending) && scroll.current) scroll.current.scrollTop = bottom.current.offsetTop;
   }, [id, messages, pending, hidden, error]);
-  useEffect(() => {
-    if (!hidden && !title) input.current?.focus();
-  }, [id, hidden, title]);
-
   async function send(event) {
     event.preventDefault();
     if (!canSend || requests.current.has(id)) return;
@@ -130,15 +126,8 @@ export default function Chat({ t, hidden, onExpired, conversation, updateConvers
       }}>{t('retry')}</Button>}>{t(modelError || 'noAvailableModels')}</Alert>}
       {error && <Alert severity="error" onClose={() => updateConversation(id, { error: '' })}>{t(error)}</Alert>}
       <Box component="form" className="composer" onSubmit={send}>
-        <TextField inputRef={input} value={draft} onChange={event => updateConversation(id, { draft: event.target.value })}
-          placeholder={t('prompt')} fullWidth multiline minRows={1} maxRows={5} variant="standard" disabled={Boolean(pending)}
-          onKeyDown={event => {
-            if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              if (canSend) event.currentTarget.closest('form').requestSubmit();
-            }
-          }}
-          slotProps={{ input: { disableUnderline: true }, htmlInput: { 'aria-label': t('prompt') } }} className="prompt-input" />
+        <PromptEditor key={`${id}:${Boolean(pending)}`} draft={draft} onChange={value => updateConversation(id, { draft: value })}
+          label={t('prompt')} autoFocus={!hidden && !title} disabled={Boolean(pending)} />
         <Box className="composer-controls">
           <Choice label={t('model')} value={modelId} disabled={!models.length || Boolean(pending)}
             icon={<TuneRounded fontSize="small" />} renderValue={() => model?.label || t(models.length || modelError ? 'model' : 'load')}
@@ -161,14 +150,14 @@ export default function Chat({ t, hidden, onExpired, conversation, updateConvers
               </MenuItem>)}
             </Choice>
             <Tooltip title={t('send')}><span><IconButton type="submit" className="send-button" aria-label={t('send')}
-              aria-keyshortcuts="Control+Enter Meta+Enter" disabled={!canSend}>
+              aria-keyshortcuts="Enter Control+Enter Meta+Enter" disabled={!canSend}>
               <ArrowUpwardRounded />
             </IconButton></span></Tooltip>
           </Stack>
         </Box>
       </Box>
       <Typography component="p" className="composer-shortcut" variant="body2" color="text.secondary">
-        <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd>
+        <kbd>Enter</kbd> {t('sendShortcut')} · <kbd>Shift</kbd> + <kbd>Enter</kbd> {t('newlineShortcut')}
       </Typography>
     </Box>
   </Box>;
