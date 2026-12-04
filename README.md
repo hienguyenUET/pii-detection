@@ -25,7 +25,7 @@ mdm/claude-code-managed-settings.json   mẫu cấu hình MDM đẩy xuống má
 proxy/reverse_proxy.py   reverse proxy (stdlib)
 proxy/detector.py        bộ phát hiện + che
 proxy/policy.json        bộ policy riêng cho từng phòng ban
-client/chat.py           chatbot trên laptop (SDK anthropic hoặc openai, chọn bằng --provider)
+client/chat.py           chatbot trên laptop (mặc định OpenAI; --provider anthropic để dùng Claude)
 client/check_isolation.py  kiểm tra máy client chỉ ra ngoài được qua proxy
 pyproject.toml, uv.lock  môi trường uv: SDK anthropic + openai cho client (proxy chỉ dùng thư viện chuẩn)
 .env.example             mẫu file .env chứa key tổ chức cho proxy
@@ -73,9 +73,9 @@ cp .env.example .env             # rồi điền ORG_OPENAI_API_KEY / ORG_ANTHRO
 uv run proxy/reverse_proxy.py
 
 # Terminal 2..n: mỗi terminal giả làm một laptop
-uv run client/chat.py --device LT-HR-01                        # Claude
-uv run client/chat.py --device LT-SALE-02 --provider openai    # OpenAI, mặc định gpt-5.5
-uv run client/chat.py --device LT-IT-03 --provider openai --model gpt-5.4-mini
+uv run client/chat.py --device LT-HR-01                          # OpenAI (mặc định), model gpt-5.5
+uv run client/chat.py --device LT-SALE-02 --provider anthropic    # Claude
+uv run client/chat.py --device LT-IT-03 --model gpt-5.4-mini
 ```
 
 Trong chat thử:
@@ -94,9 +94,9 @@ Cần Docker và Compose >= 2.24 (OrbStack, Colima hoặc Docker Desktop). Chạ
 cp backend/.env.example backend/.env      # điền key tổ chức (bỏ trống -> DRY-RUN)
 docker compose run --rm init              # 1 lần: tạo company.db nếu chưa có + cấp device token
 docker compose up -d proxy                # proxy, cổng 127.0.0.1:8080 trên host để gọi thử
-docker compose run --rm hr                # laptop LT-HR-01; tương tự: it (LT-IT-01), sale (LT-SALE-01)
-docker compose run --rm sale --provider openai
-docker compose run --rm --entrypoint python hr client/check_isolation.py   # phải báo "Cách ly đúng"
+docker compose run --rm hr2               # laptop của hr2 (LT-HR-02); có đủ hr1..hr2, it1..it5, sales1..sales4
+docker compose run --rm sales3 --provider anthropic   # mặc định OpenAI, thêm cờ này để dùng Claude
+docker compose run --rm --entrypoint python hr1 client/check_isolation.py   # phải báo "Cách ly đúng"
 docker compose logs -f proxy              # xem proxy che / chặn gì; audit log ở backend/logs/audit.jsonl
 docker compose down
 ```
@@ -104,7 +104,7 @@ docker compose down
 | Service | Mạng | Có gì |
 |---|---|---|
 | `proxy` | `egress` + `office` | key tổ chức (`backend/.env`), `devices.json` (chỉ hash), `policy.json`, data (chỉ đọc) |
-| `hr` / `it` / `sale` | chỉ `office` | chỉ token của chính máy đó (`backend/mdm/tokens/<máy>.token`), data (chỉ đọc) cho `/sql`, `/csv` |
+| `hr1`..`hr2`, `it1`..`it5`, `sales1`..`sales4` (mỗi người một laptop, tên = tài khoản) | chỉ `office` | chỉ token của chính máy đó (`backend/mdm/tokens/<máy>.token`), data (chỉ đọc) cho `/sql`, `/csv` |
 | `init` | không có mạng | ghi `company.db` (nếu chưa có), `devices.json`, token |
 
 Mạng `office` là `internal`: không có internet, laptop chỉ gọi được `proxy`. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. Ba phòng chung một mạng: proxy biết phòng ban qua device token chứ không qua IP, và audit log ghi tài khoản (`username`) của máy gửi prompt. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.

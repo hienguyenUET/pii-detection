@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Chatbot cài trên mỗi laptop. Chỉ nói chuyện với reverse proxy của công ty.
 
-    uv run client/chat.py --device LT-SALE-01                       # Claude (Anthropic)
-    uv run client/chat.py --device LT-SALE-01 --provider openai     # OpenAI (Chat Completions)
-    uv run client/chat.py --device LT-SALE-01 --provider openai --model gpt-5.4-mini
+    uv run client/chat.py --device LT-SALE-01                          # OpenAI (Chat Completions), mặc định
+    uv run client/chat.py --device LT-SALE-01 --provider anthropic     # Claude
+    uv run client/chat.py --device LT-SALE-01 --model gpt-5.4-mini
 
 Lệnh trong chat:
     /sql <câu SQL>      chạy trên data/company.db, kết quả được đính vào câu hỏi kế tiếp
@@ -96,7 +96,7 @@ def error_text(e) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", required=True, help="ví dụ LT-HR-01, LT-IT-03, LT-SALE-02")
-    ap.add_argument("--provider", choices=["anthropic", "openai"], default="anthropic")
+    ap.add_argument("--provider", choices=["anthropic", "openai"], default="openai")
     ap.add_argument("--model", help="mặc định: " + ", ".join(f"{k}={v}" for k, v in DEFAULT_MODEL.items()))
     ap.add_argument("--proxy", default="http://127.0.0.1:8080")
     ap.add_argument("--token-file", default=os.environ.get("DEVICE_TOKEN_FILE"),

@@ -2,9 +2,9 @@
 #
 #   docker compose run --rm init          # 1 lần: tạo company.db nếu chưa có + cấp device token
 #   docker compose up -d proxy            # proxy (đọc key từ backend/.env, thiếu key -> DRY-RUN)
-#   docker compose run --rm hr            # laptop phòng HR (LT-HR-01); tương tự: it, sale
-#   docker compose run --rm sale --provider openai
-#   docker compose run --rm --entrypoint python hr client/check_isolation.py
+#   docker compose run --rm hr2           # laptop của hr2 (LT-HR-02); có đủ hr1..hr2, it1..it5, sales1..sales4
+#   docker compose run --rm it3 --provider anthropic    # mặc định là OpenAI
+#   docker compose run --rm --entrypoint python hr1 client/check_isolation.py
 #
 # Mạng: mọi laptop (HR, IT, Sale) chung một mạng internal "office" (không có internet), chỉ thấy proxy.
 # Proxy là service duy nhất nối cả vào mạng egress để ra Anthropic / OpenAI. Proxy biết phòng ban
@@ -15,6 +15,8 @@ name: pii-detection
 x-backend: &backend
   build: ./backend
   image: pii-detection-backend:local
+
+x-data-ro: &data_ro ./backend/data:/app/data:ro  # cho /sql, /csv
 
 x-client: &client
   <<: *backend
@@ -66,41 +68,83 @@ services:
       timeout: 3s
       retries: 15
 
-  hr:
+  # Mỗi người một laptop, tên service = tài khoản trong bảng users. Token cài sẵn đúng máy đó.
+  hr1:  # Nguyễn Thu Hà, phòng HR
     <<: *client
     entrypoint: ["python", "client/chat.py", "--device", "LT-HR-01", "--proxy", "http://proxy:8080"]
     volumes:
-      - ./backend/data:/app/data:ro
-      - type: bind
-        source: ./backend/mdm/tokens/LT-HR-01.token
-        target: /run/secrets/device_token
-        read_only: true
-        bind:
-          create_host_path: false
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-HR-01.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
 
-  it:
+  hr2:  # Trần Minh Thư, phòng HR
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-HR-02", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-HR-02.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  it1:  # Lê Quốc Huy, phòng IT
     <<: *client
     entrypoint: ["python", "client/chat.py", "--device", "LT-IT-01", "--proxy", "http://proxy:8080"]
     volumes:
-      - ./backend/data:/app/data:ro
-      - type: bind
-        source: ./backend/mdm/tokens/LT-IT-01.token
-        target: /run/secrets/device_token
-        read_only: true
-        bind:
-          create_host_path: false
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-IT-01.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
 
-  sale:
+  it2:  # Phạm Đức Long, phòng IT
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-IT-02", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-IT-02.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  it3:  # Võ Thanh Tùng, phòng IT
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-IT-03", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-IT-03.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  it4:  # Đặng Ngọc Mai, phòng IT
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-IT-04", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-IT-04.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  it5:  # Bùi Gia Bảo, phòng IT
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-IT-05", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-IT-05.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  sales1:  # Hoàng Anh Khoa, phòng Sale
     <<: *client
     entrypoint: ["python", "client/chat.py", "--device", "LT-SALE-01", "--proxy", "http://proxy:8080"]
     volumes:
-      - ./backend/data:/app/data:ro
-      - type: bind
-        source: ./backend/mdm/tokens/LT-SALE-01.token
-        target: /run/secrets/device_token
-        read_only: true
-        bind:
-          create_host_path: false
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-SALE-01.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  sales2:  # Đỗ Phương Linh, phòng Sale
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-SALE-02", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-SALE-02.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  sales3:  # Ngô Văn Tài, phòng Sale
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-SALE-03", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-SALE-03.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  sales4:  # Vũ Hải Yến, phòng Sale
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-SALE-04", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-SALE-04.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
 
 networks:
   egress: {}

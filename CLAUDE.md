@@ -29,8 +29,8 @@ uv run proxy/reverse_proxy.py       # a provider without its ORG_*_API_KEY runs 
                                     # machine, responds with the masked prompt that would have been sent
 cp .env.example .env                # org keys go in .env (gitignored); shell env vars override it
 
-uv run client/chat.py --device LT-SALE-02                      # one terminal per simulated laptop (Claude)
-uv run client/chat.py --device LT-SALE-02 --provider openai    # OpenAI Chat Completions, --model to override
+uv run client/chat.py --device LT-SALE-02                      # one terminal per simulated laptop (OpenAI)
+uv run client/chat.py --device LT-SALE-02 --provider anthropic # default provider is openai (Chat Completions); --model to override
 ```
 
 Fastest way to check a detector change, no proxy needed (with no args it runs built-in VN/JP samples):
@@ -44,11 +44,11 @@ To test live forwarding without real keys, point `PROXY_UPSTREAM` / `PROXY_OPENA
 
 ## Docker
 
-`docker-compose.yml` at the repo root builds one image from `backend/Dockerfile` (uv + `uv.lock`) for every service. Flow: `docker compose run --rm init` (profile `setup`, no network: seed if `company.db` is missing, then enroll) → `docker compose up -d proxy` → `docker compose run --rm hr|it|sale [--provider openai]` (profile `clients`).
+`docker-compose.yml` at the repo root builds one image from `backend/Dockerfile` (uv + `uv.lock`) for every service. Flow: `docker compose run --rm init` (profile `setup`, no network: seed if `company.db` is missing, then enroll) → `docker compose up -d proxy` → `docker compose run --rm <username> [--provider anthropic]` (profile `clients`; default provider is OpenAI).
 - All department clients share one `internal` network `office` with no internet; `proxy` is the only service also on `egress`. Department comes from the device token, not the network. `client/check_isolation.py` verifies the isolation from inside a client.
 - Clients get only their own token, bind-mounted from `mdm/tokens/<device>.token` and read via `DEVICE_TOKEN_FILE`; they never see `mdm/`, `.env` or any org key. The proxy gets `devices.json` (hashes only), `policy.json`, `data/` read-only, `logs/` and `.env` via `env_file`.
 - Generated-file mounts use `create_host_path: false`, so skipping `init` fails loudly instead of Docker creating empty directories. `.dockerignore` keeps `.env`, tokens and `devices.json` out of the image; keep it that way when adding files.
-- Adding a client for another device = copy a client service, change `--device` and the token path.
+- One client service per person/laptop, named after the `users` account (`hr1`..`hr2`, `it1`..`it5`, `sales1`..`sales4`), each with a fixed `--device` and only that device's token. A new employee needs a `STAFF` entry in `mdm/enroll.py`, a re-run of init (`enroll.py` + re-seed for the `users` row) and a matching service in `docker-compose.yml`.
 
 ## Architecture
 
