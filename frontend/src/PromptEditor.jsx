@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { TextField } from '@mui/material';
-import { Editor, defaultValueCtx, editorViewCtx, editorViewOptionsCtx, rootCtx, serializerCtx } from '@milkdown/kit/core';
+import { Editor, defaultValueCtx, editorViewCtx, editorViewOptionsCtx, parserCtx, rootCtx, serializerCtx } from '@milkdown/kit/core';
 import { clipboard } from '@milkdown/kit/plugin/clipboard';
 import { history } from '@milkdown/kit/plugin/history';
 import { commonmark, imageSchema, remarkPreserveEmptyLinePlugin } from '@milkdown/kit/preset/commonmark';
 import { gfm } from '@milkdown/kit/preset/gfm';
 import { chainCommands, newlineInCode, splitBlockKeepMarks } from '@milkdown/kit/prose/commands';
-import { Plugin } from '@milkdown/kit/prose/state';
+import { Plugin, Selection } from '@milkdown/kit/prose/state';
 import { $prose } from '@milkdown/kit/utils';
 import '@milkdown/kit/prose/view/style/prosemirror.css';
 
@@ -29,21 +29,62 @@ function handlePromptKeyDown(event, view) {
   return true;
 }
 
-export default function PromptEditor({ draft, onChange, label, autoFocus, disabled }) {
+// ↑ ở dòng đầu lấy câu hỏi trước đó (mới nhất trước), ↓ ở dòng cuối đi tới câu sau rồi trả lại bản nháp.
+// Khi đang xem một câu hỏi cũ chưa sửa thì ↑ / ↓ luôn chuyển câu, kể cả câu dài nhiều dòng.
+function recallKey(event, view, browsing) {
+  if (event.isComposing || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return 0;
+  const direction = { ArrowUp: -1, ArrowDown: 1 }[event.key];
+  const { selection, doc } = view.state;
+  if (!direction || !selection.empty) return 0;
+  if (browsing) return direction;
+  const edge = direction < 0 ? Selection.atStart(doc) : Selection.atEnd(doc);
+  const sameBlock = selection.$head.start() === edge.$head.start();
+  return sameBlock && view.endOfTextblock(direction < 0 ? 'up' : 'down') ? direction : 0;
+}
+
+export default function PromptEditor({ draft, onChange, label, autoFocus, disabled, questions }) {
   const root = useRef(null);
   const latest = useRef(null);
-  latest.current = { draft, onChange, disabled };
+  latest.current = { draft, onChange, disabled, questions };
+  // index: câu hỏi đang hiện (null = bản nháp); saved: bản nháp trước khi bấm ↑.
+  const recall = useRef({ index: null, saved: '', applying: false });
   const [view, setView] = useState(null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let active = true;
+    let editorCtx;
+
+    function recallQuestion(view, event) {
+      const state = recall.current;
+      const direction = recallKey(event, view, state.index !== null);
+      const { questions, draft: current } = latest.current;
+      const next = (state.index ?? questions.length) + direction;
+      if (!direction) return false;
+      if (next < 0 || next > questions.length) {
+        // Đang ở câu hỏi cũ nhất thì ↑ thêm không làm gì, con trỏ giữ nguyên chỗ cũ.
+        if (state.index === null) return false;
+        event.preventDefault();
+        return true;
+      }
+      if (state.index === null) state.saved = current;
+      state.index = next === questions.length ? null : next;
+      const doc = editorCtx.get(parserCtx)(state.index === null ? state.saved : questions[next]);
+      const tr = view.state.tr.replaceWith(0, view.state.doc.content.size, doc.content);
+      state.applying = true;
+      view.dispatch(tr.setSelection(Selection.atEnd(tr.doc)).scrollIntoView());
+      state.applying = false;
+      event.preventDefault();
+      return true;
+    }
+
     const editor = Editor.make().config(ctx => {
+      editorCtx = ctx;
       ctx.set(rootCtx, root.current);
       ctx.set(defaultValueCtx, latest.current.draft);
       ctx.set(editorViewOptionsCtx, {
         editable: () => !latest.current.disabled,
-        handleKeyDown: (view, event) => handlePromptKeyDown(event, view),
+        handleKeyDown: (view, event) => recallQuestion(view, event) || handlePromptKeyDown(event, view),
       });
 
       // Giữ URL ảnh trong Markdown mà không tải ảnh từ máy chủ bên ngoài.
@@ -62,6 +103,7 @@ export default function PromptEditor({ draft, onChange, label, autoFocus, disabl
       view: () => ({
         update(next, previous) {
           if (active && !next.state.doc.eq(previous.doc)) {
+            if (!recall.current.applying) recall.current.index = null;
             latest.current.onChange(ctx.get(serializerCtx)(next.state.doc));
           }
         },

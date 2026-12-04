@@ -147,7 +147,7 @@ export default function Users({ t, user, onUser, onExpired }) {
             </TableRow></TableHead>
             <TableBody>
               {rows.map(row => <TableRow key={row.username} hover>
-                <TableCell component="th" scope="row"><Stack direction="row" spacing={1.5} alignItems="center">
+                <TableCell component="th" scope="row"><Stack direction="row" spacing={1.5} sx={{ alignItems: 'center' }}>
                   <Avatar className="table-avatar" aria-hidden="true">{Array.from(row.full_name.trim())[0]?.toLocaleUpperCase()}</Avatar>
                   <Box><Typography fontWeight={650}>{row.full_name}</Typography>
                     <Typography variant="body2" color="text.secondary">@{row.username}</Typography></Box>

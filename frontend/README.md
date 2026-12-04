@@ -27,4 +27,10 @@ Danh sách model, các mức effort và mặc định của web nằm trong [`ne
 
 Khi đổi model, giao diện chọn effort mặc định từ cấu hình. Ô chat định dạng Markdown ngay khi gõ, ví dụ `# ` tạo tiêu đề và `**chữ đậm**` tạo chữ đậm. Nhấn `Enter` để gửi hoặc để tiếp tục danh sách đang soạn. Dùng `Shift + Enter` để xuống dòng và `Ctrl/⌘ + Enter` để gửi từ bất kỳ vị trí nào trong ô chat. Tin nhắn và câu trả lời đều hiển thị theo định dạng Markdown.
 
+Khi chờ model, chat hiện **Đang suy nghĩ…** kèm đoạn tóm tắt suy nghĩ mới nhất nếu model cung cấp (đoạn mới thay đoạn cũ); câu trả lời bắt đầu thì phần suy nghĩ biến mất và không được lưu. Câu trả lời Markdown hiện dần theo luồng SSE, kể cả khi nhiều chữ đến cùng lúc. Khung chat chỉ tự cuộn theo câu trả lời khi đang ở cuối; kéo lên thì đứng yên. Nút **Dừng phản hồi** đóng kết nối tới backend và proxy. Câu hỏi và phần câu trả lời đã hiển thị vẫn nằm trong hội thoại. Nếu chưa có câu trả lời, ô nhập cũng khôi phục bản nháp.
+
+Dưới mỗi tin nhắn là giờ gửi (24h) và nút sao chép. Giờ và nút sao chép của câu hỏi chỉ hiện khi rê chuột hoặc dùng bàn phím; nút sao chép của câu trả lời luôn hiện. Trong ô chat, `↑` ở dòng đầu lấy lại câu hỏi trước của hội thoại (mới nhất trước), `↓` ở dòng cuối đi tới câu sau rồi trả lại bản nháp.
+
+Khi hội thoại có từ hai câu hỏi và khung chat đủ rộng, cạnh trái có thanh vạch: mỗi vạch là một câu hỏi, vạch của các câu đang hiện trên màn hình sáng hơn. Rê chuột hoặc Tab tới vạch để xem trước câu hỏi và đầu câu trả lời, bấm để cuộn tới, và đánh dấu câu hỏi bằng nút bookmark (chỉ giữ trong phiên). Nút lên đầu (giữa mép trên) và xuống cuối (giữa mép dưới) hiện khi khung chat đã cuộn khỏi đầu hoặc cuối.
+
 Chạy kiểm thử API với database tạm và upstream loopback từ `backend/` bằng `uv run python -m unittest web.test_app`.

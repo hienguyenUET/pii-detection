@@ -26,7 +26,7 @@ function Brand({ t }) {
 function Preferences({ t, language, setLanguage, mode, setMode }) {
   const [anchor, setAnchor] = useState(null);
   const modeLabel = t(mode === 'dark' ? 'themeLight' : 'themeDark');
-  return <Stack direction="row" spacing={0.75} alignItems="center">
+  return <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center' }}>
     <Button color="inherit" aria-label={t('language')} aria-haspopup="menu" aria-expanded={Boolean(anchor)}
       startIcon={<TranslateRounded fontSize="small" />} onClick={event => setAnchor(event.currentTarget)}>
       {language === 'vi' ? 'VI' : language === 'ja' ? '日本語' : 'EN'}
@@ -100,7 +100,7 @@ function Login({ t, preferences, onLogin }) {
 }
 
 function blankConversation(id) {
-  return { id, title: '', lastSentAt: 0, messages: [], draft: '', pending: '', error: '' };
+  return { id, title: '', lastSentAt: 0, messages: [], draft: '', pending: null, error: '' };
 }
 
 function Workspace({ t, preferences, user, onUser, onExpired }) {
@@ -191,7 +191,7 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
             <LogoutRounded fontSize="small" />
           </IconButton>
         </Tooltip> : <>
-          <Stack direction="row" alignItems="center" spacing={1}>
+          <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
             <Avatar className="account-avatar">{initials}</Avatar>
             <Box className="account-details"><Typography noWrap>{user.full_name}</Typography>
               <Typography noWrap variant="body2" color="text.secondary">{user.department} · {t(user.role)}</Typography></Box>
@@ -209,7 +209,7 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
     {desktop && !showUsers && history}
     <Box className="workarea">
       <Box component="header" className="topbar">
-        <Stack direction="row" alignItems="center" spacing={1} minWidth={0}>
+        <Stack direction="row" spacing={1} sx={{ alignItems: 'center', minWidth: 0 }}>
           {desktop && <><Typography variant="body2" color="text.secondary" noWrap>{t('workspace')}</Typography>
             <ChevronRightRounded fontSize="small" color="disabled" /></>}
           <Typography variant="body2" fontWeight={650} noWrap>{t(showUsers ? 'users' : 'chat')}</Typography>
