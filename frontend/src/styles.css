@@ -52,6 +52,12 @@ button, a, input, textarea { -webkit-tap-highlight-color: transparent; }
   transition: width 180ms var(--ease), flex-basis 180ms var(--ease), padding 180ms var(--ease); }
 .sidebar-heading { display: flex; gap: 6px; justify-content: space-between; align-items: center; min-height: 44px; margin-bottom: 20px; }
 .sidebar-heading .MuiIconButton-root { flex: none; }
+/* Khi đóng / mở sidebar, chữ không được xuống dòng trong lúc chiều rộng đang đổi (làm các mục cao lên rồi co lại);
+   phần chưa đủ chỗ bị cắt và hiện dần khi sidebar rộng ra. */
+.sidebar { overflow: hidden; }
+.sidebar :is(.brand, .MuiListItemText-root, .sidebar-logout) { white-space: nowrap; overflow: hidden; }
+.sidebar:not(.sidebar--compact) :is(.brand, .MuiListItemText-root, .sidebar-user) { animation: sidebar-reveal 180ms var(--ease) both; }
+@keyframes sidebar-reveal { from { opacity: 0; } }
 .sidebar--compact { width: 64px; flex-basis: 64px; padding-inline: 8px; }
 .sidebar--compact .sidebar-heading { justify-content: center; }
 :is(.sidebar, .conversation-history) .MuiListItemButton-root { border-radius: 10px; padding: 7px 10px; margin: 3px 0; color: var(--muted); }
@@ -63,8 +69,18 @@ button, a, input, textarea { -webkit-tap-highlight-color: transparent; }
 .sidebar--compact .MuiListItemButton-root.Mui-selected::before { content: ''; position: absolute;
   inset: 9px auto 9px -4px; width: 3px; border-radius: 3px; background: var(--accent); }
 .conversation-history { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; margin: 22px 0 12px; }
-.workspace > .conversation-history { flex: 0 0 clamp(172px, 18vw, 228px); margin: 0; padding: 24px 12px 14px;
-  background: var(--surface); border-right: 1px solid var(--border); }
+/* Khung hội thoại gần đây trên desktop: nội dung giữ độ rộng cố định, khung ngoài co giãn nên chữ không dàn lại khi đóng / mở. */
+.history-pane { flex: none; display: flex; overflow: hidden; background: var(--surface); border-right: 1px solid var(--border);
+  transition: width 200ms var(--ease), border-color 200ms var(--ease); }
+.history-pane--closed { border-right-width: 0; }
+.history-pane--resizing { transition: none; }
+.history-pane > .conversation-history { flex: none; width: var(--history-width); margin: 0; padding: 24px 12px 14px; box-sizing: border-box; }
+.history-resizer { flex: none; width: 0; position: relative; z-index: 3; outline: none; }
+.history-resizer::before { content: ''; position: absolute; inset: 0 -4px; cursor: col-resize; }
+.history-resizer::after { content: ''; position: absolute; inset: 0 -1px; width: 2px; background: transparent; transition: background-color 150ms; }
+.history-resizer:is(:hover, :focus-visible)::after, .resizing-history .history-resizer::after { background: var(--accent); }
+.resizing-history { cursor: col-resize; user-select: none; }
+.topbar-title .history-toggle-icon { transform: scaleX(-1); }
 .conversation-history > h2 { padding: 0 10px 5px; font-weight: 650; }
 .conversation-history .history-empty { padding: 6px 10px; }
 .conversation-history .MuiList-root { min-height: 0; overflow-y: auto; scrollbar-color: var(--border) transparent; }
@@ -85,6 +101,8 @@ button, a, input, textarea { -webkit-tap-highlight-color: transparent; }
 .workarea { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .topbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 clamp(14px, 3vw, 32px);
   min-height: 64px; border-bottom: 1px solid var(--border); background: var(--page); }
+.topbar-title { display: flex; align-items: center; gap: 12px; min-width: 0; color: var(--muted); }
+.topbar-title .MuiTypography-root { color: var(--text); font-size: 1.05rem; font-weight: 550; }
 
 .chat-page { flex: 1; min-height: 0; display: flex; flex-direction: column;
   background: radial-gradient(ellipse at 50% 28%, var(--glow), transparent 68%), var(--page); }

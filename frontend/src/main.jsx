@@ -4,9 +4,9 @@ import { BrowserRouter, Link, Navigate, useLocation } from 'react-router-dom';
 import { Alert, Avatar, Box, Button, CircularProgress, CssBaseline, Drawer, IconButton,
   InputAdornment, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack,
   TextField, Tooltip, Typography, useMediaQuery } from '@mui/material';
-import { AddRounded, AutoAwesomeRounded, CheckRounded, ChevronRightRounded, CloseRounded, DarkModeOutlined,
+import { AddRounded, AutoAwesomeRounded, CheckRounded, CloseRounded, DarkModeOutlined,
   GroupsOutlined, LightModeOutlined, LockOutlined, LogoutRounded, MenuOpenRounded, MenuRounded, PersonOutlineRounded,
-  TranslateRounded, VisibilityOffOutlined, VisibilityOutlined, ChatBubbleOutlineRounded } from '@mui/icons-material';
+  TranslateRounded, ViewSidebarOutlined, VisibilityOffOutlined, VisibilityOutlined, ChatBubbleOutlineRounded } from '@mui/icons-material';
 import { ThemeProvider } from '@mui/material/styles';
 import { api } from './api.js';
 import { languages, translator } from './i18n.js';
@@ -103,16 +103,65 @@ function blankConversation(id) {
   return { id, title: '', lastSentAt: 0, messages: [], draft: '', pending: null, error: '' };
 }
 
+// Độ rộng khung "Hội thoại gần đây": kéo hẹp quá mức collapse thì tự đóng, kéo ra lại thì mở.
+const HISTORY = { min: 180, max: 420, collapse: 140, initial: 220 };
+const historyWidthOf = value => Math.min(HISTORY.max, Math.max(HISTORY.min, Math.round(value)));
+
 function Workspace({ t, preferences, user, onUser, onExpired }) {
   const { pathname } = useLocation();
   const showUsers = pathname === '/users' && user.role === 'admin';
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(true);
   const [drawer, setDrawer] = useState(false);
   const [conversations, setConversations] = useState(() => [blankConversation(0)]);
   const [conversationId, setConversationId] = useState(0);
   const [error, setError] = useState('');
   const [signingOut, setSigningOut] = useState(false);
   const nextChatId = useRef(1);
+  const [historyWidth, setHistoryWidth] = useState(() =>
+    historyWidthOf(Number(localStorage.getItem('dept-history-width')) || HISTORY.initial));
+  const [historyOpen, setHistoryOpen] = useState(() => localStorage.getItem('dept-history-open') !== 'false');
+  const [resizing, setResizing] = useState(false);
+  useEffect(() => { localStorage.setItem('dept-history-width', historyWidth); }, [historyWidth]);
+  useEffect(() => { localStorage.setItem('dept-history-open', historyOpen); }, [historyOpen]);
+  useEffect(() => {
+    document.body.classList.toggle('resizing-history', resizing);
+  }, [resizing]);
+
+  function startHistoryResize(event) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const handle = event.currentTarget;
+    const startX = event.clientX;
+    const startWidth = historyOpen ? historyWidth : 0;
+    let open = historyOpen;
+    handle.setPointerCapture(event.pointerId);
+    setResizing(true);
+    const move = moveEvent => {
+      const width = startWidth + moveEvent.clientX - startX;
+      open = width >= HISTORY.collapse;
+      setHistoryOpen(open);
+      if (open) setHistoryWidth(historyWidthOf(width));
+    };
+    const end = () => {
+      // Kéo đóng thì giữ lại độ rộng trước khi kéo, để lần mở sau không bị hẹp nhất.
+      if (!open && startWidth) setHistoryWidth(startWidth);
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', end);
+      handle.removeEventListener('pointercancel', end);
+      setResizing(false);
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+  }
+  function resizeHistoryByKey(event) {
+    const step = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    if (!historyOpen) setHistoryOpen(step > 0);
+    else if (historyWidth + step < HISTORY.min) setHistoryOpen(false);
+    else setHistoryWidth(historyWidthOf(historyWidth + step));
+  }
   const conversation = conversations.find(item => item.id === conversationId);
   const recent = conversations.filter(item => item.title).sort((a, b) => b.lastSentAt - a.lastSentAt || b.id - a.id);
   const desktop = useMediaQuery('(min-width: 840px)');
@@ -206,14 +255,30 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
     {!showUsers && pathname !== '/chat' && <Navigate to="/chat" replace />}
     {renderSidebar(!desktop || collapsed)}
     {!desktop && <Drawer open={drawer} onClose={() => setDrawer(false)}>{renderSidebar(false)}</Drawer>}
-    {desktop && !showUsers && history}
+    {desktop && !showUsers && <>
+      <Box id="history-pane" style={{ width: historyOpen ? historyWidth : 0, '--history-width': `${historyWidth}px` }}
+        className={['history-pane', !historyOpen && 'history-pane--closed', resizing && 'history-pane--resizing'].filter(Boolean).join(' ')}
+        inert={!historyOpen}>{history}</Box>
+      <div className="history-resizer" role="separator" aria-orientation="vertical" aria-controls="history-pane"
+        aria-label={t('resizeHistory')} aria-valuemin={0} aria-valuemax={HISTORY.max}
+        aria-valuenow={historyOpen ? historyWidth : 0} tabIndex={0}
+        onPointerDown={startHistoryResize} onKeyDown={resizeHistoryByKey} />
+    </>}
     <Box className="workarea">
       <Box component="header" className="topbar">
-        <Stack direction="row" spacing={1} sx={{ alignItems: 'center', minWidth: 0 }}>
-          {desktop && <><Typography variant="body2" color="text.secondary" noWrap>{t('workspace')}</Typography>
-            <ChevronRightRounded fontSize="small" color="disabled" /></>}
-          <Typography variant="body2" fontWeight={650} noWrap>{t(showUsers ? 'users' : 'chat')}</Typography>
-        </Stack>
+        {/* Tiêu đề trang: tên cuộc trò chuyện đang mở, hoặc tên trang quản lý người dùng. */}
+        <Box className="topbar-title">
+          {desktop && !showUsers && <Tooltip title={t(historyOpen ? 'hideHistory' : 'showHistory')}>
+            <IconButton size="small" aria-label={t(historyOpen ? 'hideHistory' : 'showHistory')}
+              aria-expanded={historyOpen} aria-controls="history-pane" onClick={() => setHistoryOpen(open => !open)}>
+              <ViewSidebarOutlined fontSize="small" className="history-toggle-icon" />
+            </IconButton>
+          </Tooltip>}
+          {showUsers ? <GroupsOutlined fontSize="small" /> : <ChatBubbleOutlineRounded fontSize="small" />}
+          <Typography component="div" noWrap title={showUsers ? undefined : conversation.title || undefined}>
+            {showUsers ? t('users') : conversation.title || t('newChat')}
+          </Typography>
+        </Box>
         {preferences}
       </Box>
       {error && <Alert severity="error" onClose={() => setError('')}>{t(error)}</Alert>}
