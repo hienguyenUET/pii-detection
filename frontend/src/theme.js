@@ -1,5 +1,11 @@
 import { createTheme } from '@mui/material/styles';
 
+export const composerSelectMenu = {
+  anchorOrigin: { vertical: 'top', horizontal: 'right' },
+  transformOrigin: { vertical: 'bottom', horizontal: 'right' },
+  slotProps: { list: { disablePadding: true }, paper: { sx: { mt: 0 } } },
+};
+
 export function workspaceTheme(mode, reduceMotion) {
   const dark = mode === 'dark';
   return createTheme({

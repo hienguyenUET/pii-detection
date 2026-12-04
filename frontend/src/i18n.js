@@ -32,7 +32,6 @@ const messages = {
   prompt: ['Ask your department assistant…', 'Hỏi trợ lý phòng ban…', '部門のアシスタントに質問…'],
   model: ['Model', 'Model', 'モデル'],
   effort: ['Effort', 'Effort', '推論レベル'],
-  effort_none: ['Off', 'Tắt', 'オフ'],
   effort_low: ['Low', 'Thấp', '低'],
   effort_medium: ['Medium', 'Trung bình', '中'],
   effort_high: ['High', 'Cao', '高'],

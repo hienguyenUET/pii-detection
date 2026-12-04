@@ -1,0 +1,25 @@
+{
+  "defaultEffort": "high",
+  "models": {
+    "gpt-5.5": {
+      "label": "GPT-5.5",
+      "provider": "openai",
+      "efforts": ["low", "medium", "high", "xhigh"]
+    },
+    "gpt-5.4-mini": {
+      "label": "GPT-5.4 mini",
+      "provider": "openai",
+      "efforts": ["low", "medium", "high", "xhigh"]
+    },
+    "claude-opus-5-5": {
+      "label": "Claude Opus 5.5",
+      "provider": "anthropic",
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    "claude-sonnet-4-6": {
+      "label": "Claude Sonnet 4.6",
+      "provider": "anthropic",
+      "efforts": ["low", "medium", "high", "max"]
+    }
+  }
+}

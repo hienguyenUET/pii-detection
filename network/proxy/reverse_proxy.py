@@ -30,14 +30,14 @@ Luồng xử lý mỗi request:
      phòng nào, bên nào, che gì, bao nhiêu.
      Log không bao giờ chứa giá trị nhạy cảm gốc hay token.
 
-/internal/providers và /internal/models/<bên>/<model> (chỉ service token) cho web backend biết
-bên nào đã có key và model nào dùng được, mà key không bao giờ rời proxy.
+GET /internal/models (chỉ service token, kèm X-Auth-User) trả danh sách model của web (models.json)
+với cờ available do proxy quyết định: bên đó có key tổ chức, phòng ban của tài khoản được gọi path
+chat của bên đó, và provider xác nhận model còn dùng được. Key không bao giờ rời proxy.
 Chỉ dùng thư viện chuẩn.
 """
 import hashlib
 import json
 import os
-import re
 import sqlite3
 import ssl
 import sys
@@ -45,6 +45,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -77,6 +78,7 @@ def load_env_file(path: Path) -> None:
 load_env_file(ENV_FILE)
 
 POLICY_FILE = ROOT / "proxy" / "policy.json"
+MODELS_FILE = ROOT / "proxy" / "models.json"  # model của web, mức effort; đọc lại mỗi request
 DATA_DIR = Path(os.environ.get("PROXY_DATA_DIR", BACKEND / "data"))  # catalog, company.db, CSV (chỉ đọc)
 DB_FILE = DATA_DIR / "company.db"  # bảng users: phòng ban của tài khoản, tài khoản của từng máy
 DEVICES_FILE = Path(os.environ.get("PROXY_DEVICES_FILE", BACKEND / "mdm" / "devices.json"))
@@ -117,13 +119,27 @@ if not TLS.cert_store_stats()["x509_ca"] and os.path.exists("/etc/ssl/cert.pem")
 HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding",
        "accept-encoding", "te", "upgrade", "proxy-connection"}
 CREDS = {"authorization", "x-api-key", "openai-organization", "openai-project", "x-auth-user"}
-MODEL_ROUTE = re.compile(r"/internal/models/(openai|anthropic)/([A-Za-z0-9._-]{1,100})")
+# Path chat mà web backend gọi cho từng bên; phòng ban không được gọi path này thì model của bên đó bị tắt.
+WEB_CHAT_PATHS = {"anthropic": "/v1/messages", "openai": "/openai/v1/responses"}
 
 DETECTOR = Detector(DATA_DIR)
 
 
 def load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_models() -> dict:
+    config = load_json(MODELS_FILE)
+    default = config["defaultEffort"]
+    for model, conf in config["models"].items():
+        if conf["provider"] not in PROVIDERS or default not in conf["efforts"]:
+            raise ValueError(f"models.json: {model} sai provider hoặc không hỗ trợ defaultEffort {default}")
+    return config
+
+
+def path_allowed(policy: dict, path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in policy.get("allowed_paths", []))
 
 
 def provider_auth_headers(provider: str, key: str) -> dict[str, str]:
@@ -316,19 +332,38 @@ class Handler(BaseHTTPRequestHandler):
         self.handle_provider(path, identity, started)
 
     def handle_internal(self, path: str):
-        """API nội bộ cho web backend (chỉ service token): trạng thái provider và model, không lộ key."""
+        """API nội bộ cho web backend (chỉ service token): model nào dùng được, không lộ key."""
         token = self.token()
         if self.command != "GET":
             return self.reply_json(405, {"error": "methodNotAllowed"})
         if not token or not self.is_service(hashlib.sha256(token.encode()).hexdigest(), load_json(DEVICES_FILE)):
             return self.reply_json(401, {"error": "serviceTokenRequired"})
-        if path == "/internal/providers":
-            return self.reply_json(200, {"providers": {
-                name: {"configured": bool(p["key"].strip()), "dry_run": p["dry_run"]} for name, p in PROVIDERS.items()}})
-        model = MODEL_ROUTE.fullmatch(path)
-        if model:
-            return self.reply_json(200, {"available": self.model_available(*model.groups())})
-        return self.reply_json(404, {"error": "notFound"})
+        if path != "/internal/models":
+            return self.reply_json(404, {"error": "notFound"})
+        identity, code, why = self.web_identity()
+        if code:
+            return self.reply_json(code, {"error": why})
+        try:
+            models = self.web_models(identity["department"])
+        except (OSError, ValueError, KeyError, TypeError) as error:  # models.json / policy.json hỏng
+            print(f"[proxy] /internal/models lỗi cấu hình: {error}", flush=True)
+            return self.reply_json(500, {"error": "modelConfigInvalid"})
+        self.reply_json(200, {"models": models})
+
+    def web_models(self, department: str) -> list[dict]:
+        """Model của web cho một phòng ban. available: bên đó có key tổ chức (dry-run với key giả vẫn
+        tính), phòng ban được gọi path chat của bên đó, và provider xác nhận model (dry-run: bỏ qua)."""
+        config = load_models()
+        policies = load_json(POLICY_FILE)
+        policy = policies["departments"].get(department, policies["default"])
+        usable = {name for name, p in PROVIDERS.items()
+                  if p["key"].strip() and path_allowed(policy, WEB_CHAT_PATHS[name])}
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            checks = {model: executor.submit(self.model_available, conf["provider"], model)
+                      for model, conf in config["models"].items() if conf["provider"] in usable}
+            return [{"id": model, "label": conf["label"], "provider": conf["provider"], "efforts": conf["efforts"],
+                     "defaultEffort": config["defaultEffort"], "available": model in checks and checks[model].result()}
+                    for model, conf in config["models"].items()]
 
     def request_context(self, path, provider, identity):
         return {"request_id": uuid.uuid4().hex[:12], "method": self.command, "path": path,
@@ -341,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
 
         policies = load_json(POLICY_FILE)
         policy = policies["departments"].get(department, policies["default"])
-        if not any(path == p or path.startswith(p + "/") for p in policy.get("allowed_paths", [])):
+        if not path_allowed(policy, path):
             return self.reject(403, "permission_error",
                                f"Phòng {department} không được gọi path {path}", ctx)
 

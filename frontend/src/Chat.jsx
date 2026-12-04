@@ -5,6 +5,7 @@ import { ArrowUpwardRounded, AutoAwesomeRounded, PsychologyOutlined, TuneRounded
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { api } from './api.js';
+import { composerSelectMenu } from './theme.js';
 
 function Markdown({ children }) {
   return <Box className="markdown"><ReactMarkdown skipHtml remarkPlugins={[remarkGfm]} components={{
@@ -18,7 +19,7 @@ function Choice({ label, value, onChange, icon, children, renderValue, disabled,
   return <Select size="small" value={value} onChange={onChange} disabled={disabled} displayEmpty
     renderValue={selected => <span className="composer-choice-label">{icon}{renderValue(selected)}</span>}
     inputProps={{ 'aria-label': label }}
-    MenuProps={{ transitionDuration: transitions.duration.short, slotProps: { list: { disablePadding: true } } }}
+    MenuProps={{ ...composerSelectMenu, transitionDuration: transitions.duration.short }}
     className={`composer-select ${className}`}>{children}</Select>;
 }
 

@@ -26,6 +26,7 @@ network/                 proxy, chỉ dùng thư viện chuẩn; là phần duy 
   proxy/reverse_proxy.py   reverse proxy: xác thực, policy, che, đổi key, audit log
   proxy/detector.py        bộ phát hiện + che
   proxy/policy.json        bộ policy riêng cho từng phòng ban
+  proxy/models.json        model của giao diện web và các mức effort
   .env.example             mẫu file .env chứa key tổ chức
   logs/audit.jsonl         audit log
   Dockerfile, pyproject.toml
@@ -127,7 +128,7 @@ docker compose down
 
 | Service | Mạng | Có gì |
 |---|---|---|
-| `proxy` | `egress` + `office` | key tổ chức (`network/.env`), `devices.json` (chỉ hash), `policy.json`, data (chỉ đọc) |
+| `proxy` | `egress` + `office` | key tổ chức (`network/.env`), `devices.json` (chỉ hash), `policy.json`, `models.json`, data (chỉ đọc) |
 | `backend` | `office` + `web` | service token (`backend/mdm/tokens/web.token`), data (ghi được, để quản lý tài khoản); không có key tổ chức |
 | `frontend` | `web` + `public` | chỉ file tĩnh đã build; cổng 127.0.0.1:3000 trên host |
 | `hr1`..`hr2`, `it1`..`it5`, `sales1`..`sales4` (mỗi người một laptop, tên = tài khoản) | chỉ `office` | chỉ token của chính máy đó (`backend/mdm/tokens/<máy>.token`), data (chỉ đọc) cho `/sql`, `/csv` |
@@ -141,7 +142,7 @@ Proxy tự đọc `network/.env` khi khởi động; biến đặt sẵn trong s
 
 ## Web backend và proxy
 
-Backend không giữ key Anthropic / OpenAI nào. Mỗi lượt chat trên web, backend kiểm tra phiên đăng nhập rồi gọi proxy qua HTTP bằng service token (`backend/mdm/tokens/web.token`, `devices.json` chỉ lưu hash trong `services`) kèm header `X-Auth-User` là tài khoản đang đăng nhập. Proxy tra bảng `users` để lấy phòng ban, áp policy, che, ghi audit, bỏ `X-Auth-User` rồi mới gửi lên provider. Tài khoản không tồn tại → 403, thiếu `X-Auth-User` → 401. Danh sách model khả dụng lấy qua `GET /internal/providers` và `GET /internal/models/<bên>/<model>` của proxy (chỉ service token gọi được), nên key không rời proxy. Phiên đăng nhập lưu trong bộ nhớ backend, hết khi backend khởi động lại.
+Backend không giữ key Anthropic / OpenAI nào. Mỗi lượt chat trên web, backend kiểm tra phiên đăng nhập rồi gọi proxy qua HTTP bằng service token (`backend/mdm/tokens/web.token`, `devices.json` chỉ lưu hash trong `services`) kèm header `X-Auth-User` là tài khoản đang đăng nhập. Proxy tra bảng `users` để lấy phòng ban, áp policy, che, ghi audit, bỏ `X-Auth-User` rồi mới gửi lên provider. Tài khoản không tồn tại → 403, thiếu `X-Auth-User` → 401. Danh sách model do proxy quyết định: backend gọi `GET /internal/models` (chỉ service token, kèm `X-Auth-User`) rồi chuyển nguyên kết quả cho giao diện. Proxy đọc `network/proxy/models.json` và đánh dấu một model là dùng được khi bên đó có key tổ chức, phòng ban của tài khoản được gọi path chat của bên đó trong `policy.json`, và provider xác nhận model còn tồn tại. Key không rời proxy. Sửa `models.json` có hiệu lực ngay ở request kế tiếp. Phiên đăng nhập lưu trong bộ nhớ backend, hết khi backend khởi động lại.
 
 ## Anthropic và OpenAI
 

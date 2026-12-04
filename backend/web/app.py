@@ -6,7 +6,8 @@ Service riêng, khởi tạo độc lập với proxy (network/) và frontend. B
 Anthropic / OpenAI nào: mọi lượt chat gửi sang proxy qua HTTP bằng service token
 (mdm/tokens/web.token, cấp bởi mdm/enroll.py) kèm X-Auth-User = tài khoản đang đăng nhập.
 Proxy tra bảng users để biết phòng ban, áp policy, che dữ liệu và ghi audit log.
-Bên nào có key và model nào dùng được: hỏi proxy qua /internal/providers và /internal/models/...
+Danh sách model và model nào dùng được do proxy quyết định (GET /internal/models, network/proxy/models.json);
+backend chỉ chuyển kết quả cho frontend và dùng nó để kiểm tra model / effort khi chat.
 
 Biến môi trường: WEB_HOST (127.0.0.1), WEB_PORT (8000), PROXY_URL (http://127.0.0.1:8080),
 WEB_SERVICE_TOKEN_FILE (mdm/tokens/web.token), POLICY_FILE (../network/proxy/policy.json, để lấy
@@ -22,13 +23,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent  # backend/
 if __package__ in (None, ""):  # chạy thẳng file: python web/app.py
@@ -43,13 +43,6 @@ POLICY_FILE = Path(os.environ.get('POLICY_FILE', ROOT.parent / 'network' / 'prox
 DB_FILE = ROOT / 'data' / 'company.db'
 TRUST_FORWARDED = os.environ.get('WEB_TRUST_FORWARDED') == '1'
 
-OPENAI_EFFORT = ['none', 'low', 'medium', 'high', 'xhigh']
-MODELS = {
-    'gpt-5.5': ('GPT-5.5', 'openai', OPENAI_EFFORT, 'medium'),
-    'gpt-5.4-mini': ('GPT-5.4 mini', 'openai', OPENAI_EFFORT, 'none'),
-    'claude-opus-5-5': ('Claude Opus 5.5', 'anthropic', ['low', 'medium', 'high', 'xhigh', 'max'], 'medium'),
-    'claude-sonnet-4-6': ('Claude Sonnet 4.6', 'anthropic', ['low', 'medium', 'high', 'max'], 'high'),
-}
 SYSTEM = ('Bạn là trợ lý nội bộ của công ty. Trả lời theo ngôn ngữ người dùng. '
           'Giữ nguyên các placeholder như [EMAIL_1]; không đoán giá trị gốc.')
 COOKIE = 'dept_session'
@@ -106,24 +99,15 @@ def call_proxy(method, path, body=None, username=None, headers=None, timeout=600
             return error.code, error.read()
 
 
-def proxy_json(path, timeout=10):
-    status, body = call_proxy('GET', path, timeout=timeout)
+def web_models(username):
+    """Danh sách model kèm cờ available cho tài khoản này, do proxy quyết định."""
+    status, body = call_proxy('GET', '/internal/models', username=username, timeout=15)
     if status != 200:
-        raise OSError(f'proxy {path} -> {status}')
-    return json.loads(body)
-
-
-def configured_providers():
-    """Bên đã có key tổ chức trên proxy (dry-run với key giả vẫn tính là có)."""
-    providers = proxy_json('/internal/providers')['providers']
-    return {name for name, state in providers.items() if state.get('configured')}
-
-
-def model_available(provider, model):
-    try:
-        return proxy_json(f'/internal/models/{provider}/{quote(model, safe="")}')['available'] is True
-    except (OSError, ValueError, KeyError):
-        return False
+        raise OSError(f'proxy /internal/models -> {status}')
+    models = json.loads(body)['models']
+    if not isinstance(models, list):
+        raise ValueError('proxy /internal/models: models phải là list')
+    return models
 
 
 def checked_username(data):
@@ -246,24 +230,10 @@ class WebApp:
                 require(row['role'] == 'admin', 403, 'forbidden')
                 return self.users(db, path, method)
         if path == '/api/models' and method == 'GET':
-            return self.models()
+            return self.respond(200, {'models': web_models(row['username'])})
         if path == '/api/chat' and method == 'POST':
             return self.chat(row)
         raise APIError(404, 'notFound')
-
-    def models(self):
-        configured = configured_providers()
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            checks = {
-                model: executor.submit(model_available, provider, model)
-                for model, (_, provider, _, _) in MODELS.items() if provider in configured
-            }
-            models = [
-                dict(id=model, label=label, provider=provider, efforts=efforts, defaultEffort=default,
-                     available=model in checks and checks[model].result())
-                for model, (label, provider, efforts, default) in MODELS.items()
-            ]
-        return self.respond(200, {'models': models})
 
     def profile(self, data):
         name, department, role = (data.get(key) for key in ('full_name', 'department', 'role'))
@@ -325,11 +295,13 @@ class WebApp:
     def chat(self, user):
         data = self.read_json()
         model, effort, messages = (data.get(key) for key in ('model', 'effort', 'messages'))
-        require(isinstance(model, str) and model in MODELS, 400, 'invalidModel')
-        _, provider, efforts, default = MODELS[model]
-        require(provider in configured_providers(), 503, 'providerUnavailable')
-        effort = default if effort is None else effort
-        require(effort in efforts, 400, 'invalidEffort')
+        require(isinstance(model, str), 400, 'invalidModel')
+        config = next((item for item in web_models(user['username']) if item.get('id') == model), None)
+        require(config is not None, 400, 'invalidModel')
+        require(config.get('available') is True, 503, 'providerUnavailable')
+        provider = config['provider']
+        effort = config['defaultEffort'] if effort is None else effort
+        require(effort in config['efforts'], 400, 'invalidEffort')
         require(isinstance(messages, list) and messages and len(messages) % 2 == 1, 400, 'invalidRequest')
         for i, message in enumerate(messages):
             role = 'assistant' if i % 2 else 'user'

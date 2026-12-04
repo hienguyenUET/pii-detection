@@ -61,6 +61,7 @@ services:
       - ./backend/data:/srv/data:ro  # từ điển che + bảng users của backend, proxy chỉ đọc
       - ./network/logs:/app/logs
       - ./network/proxy/policy.json:/app/proxy/policy.json:ro
+      - ./network/proxy/models.json:/app/proxy/models.json:ro  # danh sách model của web, sửa là có hiệu lực
       - type: bind  # chỉ inventory (hash), không có token gốc
         source: ./backend/mdm/devices.json
         target: /srv/mdm/devices.json

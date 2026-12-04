@@ -188,6 +188,25 @@ class WebTests(unittest.TestCase):
             'messages': [{'role': 'user', 'content': 'Thẻ 4111 1111 1111 1111'}],
         }, cookie)[0], 403)
 
+    def test_web_models_default_to_high_without_an_off_effort(self):
+        cookie = self.login('hr1')
+        status, result, _ = self.request('GET', '/api/models', cookie=cookie)
+        self.assertEqual(status, 200)
+        for model in result['models']:
+            with self.subTest(model=model['id']):
+                self.assertEqual(model['defaultEffort'], 'high')
+                self.assertIn('high', model['efforts'])
+                self.assertNotIn('none', model['efforts'])
+
+        for model, field in [('gpt-5.4-mini', 'reasoning'), ('claude-sonnet-4-6', 'output_config')]:
+            with self.subTest(model=model):
+                payload = {'model': model, 'messages': [{'role': 'user', 'content': 'Câu hỏi'}]}
+                status, result, _ = self.request('POST', '/api/chat', payload, cookie)
+                self.assertEqual(status, 200, result)
+                self.assertEqual(result['payload'][field], {'effort': 'high'})
+                status, result, _ = self.request('POST', '/api/chat', {**payload, 'effort': 'none'}, cookie)
+                self.assertEqual((status, result), (400, {'error': 'invalidEffort'}))
+
     def test_model_availability_depends_on_configured_provider_key(self):
         cookie = self.login('hr1')
         with patch.dict(proxy.PROVIDERS, {'anthropic': {**proxy.PROVIDERS['anthropic'], 'key': '  ', 'dry_run': True}}):
@@ -214,6 +233,31 @@ class WebTests(unittest.TestCase):
         with patch.dict(proxy.PROVIDERS, {'openai': {**proxy.PROVIDERS['openai'], 'key': 'rejected-key'}}):
             models = self.request('GET', '/api/models', cookie=cookie)[1]['models']
             self.assertEqual([model['id'] for model in models if model['available']], ['claude-sonnet-4-6'])
+
+    def test_model_availability_follows_department_policy(self):
+        cookie = self.login('hr1')
+        policy = json.loads(proxy.POLICY_FILE.read_text(encoding='utf-8'))
+        policy['departments']['HR']['allowed_paths'].remove('/v1/messages')
+        policy_file = self.tmp / 'policy-no-anthropic.json'
+        policy_file.write_text(json.dumps(policy), encoding='utf-8')
+        with patch.object(proxy, 'POLICY_FILE', policy_file):
+            models = self.request('GET', '/api/models', cookie=cookie)[1]['models']
+            self.assertEqual([model['id'] for model in models if model['available']], ['gpt-5.5', 'gpt-5.4-mini'])
+            status, result, _ = self.request('POST', '/api/chat', {
+                'model': 'claude-sonnet-4-6', 'messages': [{'role': 'user', 'content': 'Câu hỏi'}],
+            }, cookie)
+            self.assertEqual((status, result), (503, {'error': 'providerUnavailable'}))
+        admin = self.login('it1')  # phòng IT vẫn theo policy gốc
+        models = self.request('GET', '/api/models', cookie=admin)[1]['models']
+        self.assertTrue(next(model for model in models if model['id'] == 'claude-sonnet-4-6')['available'])
+
+    def test_broken_model_config_fails_closed(self):
+        cookie = self.login('hr1')
+        broken = self.tmp / 'models-broken.json'
+        broken.write_text(json.dumps({'defaultEffort': 'none', 'models': {
+            'gpt-5.5': {'label': 'GPT-5.5', 'provider': 'openai', 'efforts': ['low']}}}), encoding='utf-8')
+        with patch.object(proxy, 'MODELS_FILE', broken):
+            self.assertEqual(self.request('GET', '/api/models', cookie=cookie)[:2], (503, {'error': 'serviceUnavailable'}))
 
     def test_model_catalog_dry_run_uses_local_catalog(self):
         cookie = self.login('hr1')
@@ -252,11 +296,15 @@ class WebTests(unittest.TestCase):
     def test_proxy_service_token_rules(self):
         service = {'Authorization': f'Bearer {SERVICE_TOKEN}', 'Content-Type': 'application/json'}
         body = json.dumps({'model': 'gpt-5.5', 'input': 'Email test@example.com'})
-        # /internal chỉ dành cho service token.
-        self.assertEqual(self.proxy_call('GET', '/internal/providers', {})[0], 401)
-        self.assertEqual(self.proxy_call('GET', '/internal/providers', {'Authorization': 'Bearer mdm-unknown'})[0], 401)
-        status, data = self.proxy_call('GET', '/internal/providers', service)
+        # /internal chỉ dành cho service token, và phải kèm tài khoản có thật.
+        self.assertEqual(self.proxy_call('GET', '/internal/models', {})[0], 401)
+        self.assertEqual(self.proxy_call('GET', '/internal/models', {'Authorization': 'Bearer mdm-unknown'})[0], 401)
+        self.assertEqual(self.proxy_call('GET', '/internal/models', service)[0], 401)
+        self.assertEqual(self.proxy_call('GET', '/internal/models', {**service, 'X-Auth-User': 'ghost'})[0], 403)
+        self.assertEqual(self.proxy_call('GET', '/internal/providers', service)[0], 404)
+        status, data = self.proxy_call('GET', '/internal/models', {**service, 'X-Auth-User': 'hr1'})
         self.assertEqual(status, 200)
+        self.assertEqual(len(data['models']), 4)
         self.assertNotIn('test-org-key', json.dumps(data))
         # Gọi provider bằng service token phải kèm tài khoản có thật.
         self.assertEqual(self.proxy_call('POST', '/openai/v1/responses', service, body)[0], 401)
