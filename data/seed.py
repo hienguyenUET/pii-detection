@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tạo mock data: company.db (SQLite) + customers.csv + contracts.csv.
 
-    python3 data/seed.py
+    uv run data/seed.py
 
 Toàn bộ là dữ liệu giả. DB và CSV chứa các bản ghi khác nhau để proxy phải học
 dữ liệu nhạy cảm từ cả hai nơi. Cột nào nhạy cảm được khai báo trong catalog.json.

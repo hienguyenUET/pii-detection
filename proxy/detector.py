@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phát hiện và che dữ liệu nhạy cảm (Việt + Nhật) trong request gửi lên Claude.
+"""Phát hiện và che dữ liệu nhạy cảm (Việt + Nhật) trong request gửi lên Claude / OpenAI.
 
 Hai lớp phát hiện:
   1. Dictionary: mọi giá trị ở cột nhạy cảm (theo data/catalog.json) trong company.db
@@ -15,7 +15,7 @@ Mọi cách viết của cùng một bản ghi được thay bằng cùng một 
 ví dụ 山田 太郎 / Yamada Taro / ヤマダタロウ -> [CUSTOMER_NAME_1].
 
 Chạy thử không cần proxy:
-    python3 proxy/detector.py "山田太郎さんの電話は090-4821-3307です"
+    uv run proxy/detector.py "山田太郎さんの電話は090-4821-3307です"
 """
 import csv
 import json
@@ -188,17 +188,25 @@ class MaskSession:
             text = rx.sub(pat_hit, text)
         return text
 
-    def mask_messages_body(self, body: dict) -> dict:
-        """Che trong `system` và `messages` của một request Messages API."""
+    def mask_fields(self, body: dict, fields) -> dict:
+        """Che các trường top-level `fields` của body, ví dụ system/messages (Anthropic,
+        Chat Completions) hay instructions/input/prompt (OpenAI Responses)."""
         out = dict(body)
-        if "system" in out:
-            out["system"] = self._walk(out["system"])
-        if "messages" in out:
-            out["messages"] = self._walk(out["messages"])
+        for field in fields:
+            if field in out:
+                out[field] = self._walk(out[field])
         return out
 
+    def mask_messages_body(self, body: dict) -> dict:
+        """Che trong `system` và `messages` của một request Anthropic Messages API."""
+        return self.mask_fields(body, ("system", "messages"))
+
+    # Khoá không phải nội dung: id, tên tool, dữ liệu base64 / URL / file (sửa sẽ hỏng ảnh, file).
     SKIP_KEYS = {"type", "id", "tool_use_id", "name", "media_type", "data", "signature",
-                 "cache_control", "role", "url", "file_id"}
+                 "cache_control", "role", "url", "file_id",
+                 "tool_call_id", "call_id", "image_url", "file_data", "file_url", "encrypted_content"}
+    # Block có chữ ký / mã hoá, sửa là bị API từ chối.
+    SKIP_TYPES = {"thinking", "redacted_thinking", "reasoning"}
 
     def _walk(self, obj):
         if isinstance(obj, str):
@@ -206,8 +214,8 @@ class MaskSession:
         if isinstance(obj, list):
             return [self._walk(x) for x in obj]
         if isinstance(obj, dict):
-            if obj.get("type") in ("thinking", "redacted_thinking"):
-                return obj  # có chữ ký, sửa là bị API từ chối
+            if obj.get("type") in self.SKIP_TYPES:
+                return obj
             return {k: v if k in self.SKIP_KEYS else self._walk(v) for k, v in obj.items()}
         return obj
 

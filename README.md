@@ -1,14 +1,15 @@
 # Hệ thống 3 phòng ban + reverse proxy che dữ liệu nhạy cảm
 
 ```
- Laptop MDM (11 máy)                 Reverse proxy (server công ty)            Anthropic
- HR x2, IT x5, Sale x4
- ┌──────────────────┐  device token  ┌───────────────────────────────┐ org key ┌──────────────┐
- │ chatbot / Claude │ ─────────────> │ 1. xác thực thiết bị (MDM)    │ ──────> │ api.anthropic│
- │ Code             │                │ 2. chặn gói cá nhân / key riêng│         │ .com         │
- │ (không có key    │ <───────────── │ 3. detect + mask theo phòng ban│ <────── │              │
- │  Anthropic nào)  │   stream SSE   │ 4. ghi audit log               │         └──────────────┘
- └──────────────────┘                └───────────────────────────────┘
+ Laptop MDM (11 máy)                 Reverse proxy (server công ty)             org key
+ HR x2, IT x5, Sale x4                                                          ┌──────────────────┐
+ ┌──────────────────┐  device token  ┌────────────────────────────────┐ /v1/... │ api.anthropic.com│
+ │ chatbot / Claude │ ─────────────> │ 1. xác thực thiết bị (MDM)     │ ──────> └──────────────────┘
+ │ Code / tool dùng │                │ 2. chặn gói cá nhân / key riêng│
+ │ SDK OpenAI       │ <───────────── │ 3. detect + mask theo phòng ban│ /openai/v1/... ┌────────────────┐
+ │ (không giữ key   │   stream SSE   │ 4. ghi audit log               │ ─────────────> │ api.openai.com │
+ │  nào)            │                └────────────────────────────────┘                └────────────────┘
+ └──────────────────┘
 ```
 
 ```
@@ -19,7 +20,9 @@ mdm/claude-code-managed-settings.json   mẫu cấu hình MDM đẩy xuống má
 proxy/reverse_proxy.py   reverse proxy (stdlib)
 proxy/detector.py        bộ phát hiện + che
 proxy/policy.json        bộ policy riêng cho từng phòng ban
-client/chat.py           chatbot trên laptop (Anthropic Python SDK)
+client/chat.py           chatbot trên laptop (SDK anthropic hoặc openai, chọn bằng --provider)
+pyproject.toml, uv.lock  môi trường uv: SDK anthropic + openai cho client (proxy chỉ dùng thư viện chuẩn)
+.env.example             mẫu file .env chứa key tổ chức cho proxy
 logs/audit.jsonl         audit log
 ```
 
@@ -37,20 +40,24 @@ Không nhạy cảm (gửi bình thường): mã KH/HĐ, quốc tịch, thành p
 
 ## Chạy
 
+Cần [uv](https://docs.astral.sh/uv/). `uv sync` tạo `.venv` (Python >= 3.10) và cài đúng phiên bản trong `uv.lock`; `uv run` tự sync nếu chưa có.
+
 ```sh
 cd dept-system
-python3 data/seed.py
-python3 mdm/enroll.py
-pip install anthropic            # chỉ client cần
+uv sync
+uv run data/seed.py
+uv run mdm/enroll.py
 
-# Terminal 1: proxy. Không có key -> DRY-RUN (không gửi gì ra ngoài, trả về nội dung đã che)
-python3 proxy/reverse_proxy.py
-# Có key tổ chức -> gửi thật
-ORG_ANTHROPIC_API_KEY=sk-ant-api... python3 proxy/reverse_proxy.py
+# Key tổ chức: điền vào .env (đã nằm trong .gitignore, không commit)
+cp .env.example .env             # rồi điền ORG_OPENAI_API_KEY / ORG_ANTHROPIC_API_KEY
+
+# Terminal 1: proxy. Thiếu key của bên nào -> bên đó chạy DRY-RUN (không gửi gì ra ngoài, trả về nội dung đã che)
+uv run proxy/reverse_proxy.py
 
 # Terminal 2..n: mỗi terminal giả làm một laptop
-python3 client/chat.py --device LT-HR-01
-python3 client/chat.py --device LT-SALE-02
+uv run client/chat.py --device LT-HR-01                        # Claude
+uv run client/chat.py --device LT-SALE-02 --provider openai    # OpenAI, mặc định gpt-5.5
+uv run client/chat.py --device LT-IT-03 --provider openai --model gpt-5.4-mini
 ```
 
 Trong chat thử:
@@ -61,9 +68,21 @@ Tóm tắt các khách này
 Hợp đồng nào giá trị lớn nhất?
 ```
 
-Thử riêng bộ detector: `python3 proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"`
+Thử riêng bộ detector: `uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"`
 
-Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `PROXY_UPSTREAM`, `ORG_ANTHROPIC_API_KEY`, `PROXY_DRY_RUN=1`.
+Proxy tự đọc `.env` ở thư mục gốc khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run proxy/reverse_proxy.py`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run).
+
+## Anthropic và OpenAI
+
+Proxy chọn đích theo path. Phải tách prefix vì hai API trùng path (`/v1/models`).
+
+| Bên | Client trỏ tới | Path được che | Trường được che |
+|---|---|---|---|
+| Anthropic | `base_url=http://proxy:8080` (Claude Code: `ANTHROPIC_BASE_URL`) | `/v1/messages`, `/v1/messages/count_tokens` | `system`, `messages` |
+| OpenAI | `base_url=http://proxy:8080/openai/v1` | `/openai/v1/chat/completions` | `messages` |
+| OpenAI | như trên | `/openai/v1/responses`, `/openai/v1/responses/input_tokens` | `instructions`, `input`, `prompt` |
+
+Proxy bỏ credential của client (`x-api-key`, `Authorization`, `OpenAI-Organization`, `OpenAI-Project`) rồi gắn key tổ chức của bên tương ứng. Request có body gửi tới path không nằm trong bảng trên (embeddings, upload file, batch...) bị chặn 403 vì proxy không biết che chỗ nào, kể cả khi path đó có trong `allowed_paths`.
 
 ## Phát hiện
 
@@ -75,7 +94,7 @@ Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROX
    Tiếng Nhật viết liền nên `山田太郎さん` vẫn khớp. Sửa DB/CSV là proxy tự nạp lại.
 2. **Pattern**: email, SĐT Việt và Nhật, CCCD 12 số, My Number / CCCD đứng sau từ khoá (`マイナンバー`, `個人番号`, `CCCD`), số thẻ (kiểm Luhn), MST / `法人番号`, số tài khoản sau `STK` / `tài khoản` / `口座`, mã bưu điện `〒xxx-xxxx`. Bắt cả dữ liệu không có trong DB/CSV.
 
-Mọi cách viết của cùng một bản ghi đều về cùng một placeholder (`山田 太郎`, `Yamada Taro`, `ヤマダ タロウ` → `[CUSTOMER_NAME_1]`), nên model vẫn hiểu dòng nào thuộc khách nào và placeholder giữ nguyên qua các lượt hội thoại. Thinking block không bị đụng tới vì có chữ ký. Nếu detector lỗi thì request bị chặn, không gửi đi.
+Mọi cách viết của cùng một bản ghi đều về cùng một placeholder (`山田 太郎`, `Yamada Taro`, `ヤマダ タロウ` → `[CUSTOMER_NAME_1]`), nên model vẫn hiểu dòng nào thuộc khách nào và placeholder giữ nguyên qua các lượt hội thoại. Thinking block (Anthropic) và reasoning item (OpenAI) không bị đụng tới vì có chữ ký / mã hoá. Ảnh, file, id, tên tool cũng được giữ nguyên; `arguments` của tool call và kết quả tool thì vẫn được che. Nếu detector lỗi thì request bị chặn, không gửi đi.
 
 ## Policy phòng ban
 
@@ -83,26 +102,28 @@ Mọi cách viết của cùng một bản ghi đều về cùng một placehold
 
 - `allow_labels`: nhãn được gửi nguyên văn.
 - `block_labels`: gặp nhãn này là chặn cả request (403), không gửi gì đi.
-- `allowed_paths`: API path phòng đó được gọi.
+- `allowed_paths`: path phòng đó được gọi tới proxy (`/v1/...` là Anthropic, `/openai/v1/...` là OpenAI). Bỏ hết path của một bên là phòng đó không dùng được bên đó.
 - Nhãn không nằm trong hai danh sách trên thì bị che. Phòng không có trong file dùng bộ `default`.
 
 | Phòng | Gửi nguyên văn | Chặn cả request | Path |
 |---|---|---|---|
-| HR | (không) | `BANK_ACCOUNT`, `CREDIT_CARD`, `CONTRACT_VALUE` | messages, count_tokens, models |
-| IT | (không) | (không) | messages, count_tokens, models |
-| Sale | `CUSTOMER_NAME`, `EMAIL`, `PHONE` | `NATIONAL_ID`, `CREDIT_CARD` | messages, count_tokens, models |
+| HR | (không) | `BANK_ACCOUNT`, `CREDIT_CARD`, `CONTRACT_VALUE` | Anthropic + OpenAI |
+| IT | (không) | (không) | Anthropic + OpenAI |
+| Sale | `CUSTOMER_NAME`, `EMAIL`, `PHONE` | `NATIONAL_ID`, `CREDIT_CARD` | Anthropic + OpenAI |
+
+Anthropic: messages, count_tokens, models. OpenAI: chat/completions, responses, models.
 
 ## Chặn gói cá nhân
 
-- Laptop không giữ API key hay đăng nhập Anthropic nào, chỉ có device token do MDM cấp. Proxy mới giữ key của tổ chức.
-- Token OAuth của gói Pro/Max (`sk-ant-oat...`) → 403. API key riêng (`sk-ant-api...`) → 403. Token lạ → 401. Máy có `status` khác `active` trong `devices.json` → 403 (thu hồi máy).
+- Laptop không giữ API key hay đăng nhập Anthropic / OpenAI nào, chỉ có device token do MDM cấp. Proxy mới giữ key của tổ chức.
+- Token OAuth của gói Claude Pro/Max (`sk-ant-oat...`) → 403. API key riêng của Anthropic (`sk-ant-api...`) hay OpenAI (`sk-...`, `sk-proj-...`) → 403. Token lạ → 401. Máy có `status` khác `active` trong `devices.json` → 403 (thu hồi máy).
 - Với Claude Code: MDM đẩy `mdm/claude-code-managed-settings.json` (đặt `ANTHROPIC_BASE_URL` về proxy, `apiKeyHelper` in ra device token). Không kèm `forceLoginMethod` / `forceLoginOrgUUID`, vì khi có hai key đó thì Claude Code chặn phiên dùng `apiKeyHelper`.
-- Reverse proxy chỉ thấy traffic được gửi tới nó. Muốn chặn hẳn gói cá nhân thì phải chặn ở tầng mạng: laptop không được ra thẳng `claude.ai`, `claude.com`, `api.anthropic.com`, `anthropic.com`; chỉ IP của proxy được gọi `api.anthropic.com`. Khi ở ngoài văn phòng thì dùng VPN always-on do MDM ép.
+- Reverse proxy chỉ thấy traffic được gửi tới nó. Muốn chặn hẳn gói cá nhân thì phải chặn ở tầng mạng: laptop không được ra thẳng `claude.ai`, `claude.com`, `api.anthropic.com`, `anthropic.com`, `chatgpt.com`, `api.openai.com`; chỉ IP của proxy được gọi `api.anthropic.com` / `api.openai.com`. Khi ở ngoài văn phòng thì dùng VPN always-on do MDM ép.
 - Muốn dùng claude.ai bản Enterprise song song: cần thêm một forward proxy / SWG có TLS inspection, chèn header `anthropic-allowed-org-ids: <org-uuid>` (Tenant Restrictions). Tài khoản ngoài org nhận 403 `tenant_restriction_violation`.
 
 ## Audit log
 
-Mỗi request một dòng JSON trong `logs/audit.jsonl`: thời gian, máy, người, phòng ban, model, `masked` (nhãn → số lần che), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected`) và lý do. Log không bao giờ chứa giá trị gốc hay token.
+Mỗi request một dòng JSON trong `logs/audit.jsonl`: thời gian, máy, người, phòng ban, bên (`provider`: `anthropic` / `openai`), model, `masked` (nhãn → số lần che), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected`) và lý do. Log không chứa token, và không chứa giá trị gốc nào ngoài các nhãn mà policy của phòng đó cho gửi nguyên văn (`allow_labels`, ví dụ tên khách với phòng Sale).
 
 ## Giới hạn
 
@@ -110,4 +131,6 @@ Mỗi request một dòng JSON trong `logs/audit.jsonl`: thời gian, máy, ngư
 - Dictionary chỉ khớp nguyên chuỗi: "chị Trang", "anh An", chỉ họ hoặc chỉ tên kiểu Nhật (`山田さん`, `ハナコさん`), hiragana (`やまだ たろう`), hay số tiền viết "1,25 tỷ" sẽ lọt. Pattern chỉ bù được email/SĐT/số giấy tờ. Tên người Nhật không có trong DB/CSV (ví dụ `中村さん`) không bị phát hiện.
 - File đính kèm dạng PDF/ảnh (base64) không được quét.
 - Câu trả lời trả về vẫn chứa placeholder, proxy không đổi ngược lại thành giá trị thật.
+- Placeholder được đánh số theo thứ tự xuất hiện trong từng request, nên chỉ nhất quán giữa các lượt khi client gửi lại toàn bộ hội thoại (như `client/chat.py`). Nếu dùng hội thoại lưu phía OpenAI (`previous_response_id`, `conversation`) thì `[CUSTOMER_NAME_1]` ở lượt mới có thể là người khác với lượt trước.
+- Phần tóm tắt trong reasoning item của OpenAI được gửi lại nguyên văn (giống thinking block của Anthropic).
 - `mdm/tokens.local.json` chỉ có để demo. Thực tế mỗi máy chỉ giữ token của chính nó.

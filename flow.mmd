@@ -8,7 +8,7 @@ flowchart LR
     end
 
     subgraph Laptop["Laptop MDM"]
-        APP["Chatbot / Claude Code<br/>chỉ giữ device token,<br/>không có key Anthropic"]
+        APP["Chatbot / Claude Code / tool dùng SDK OpenAI<br/>chỉ giữ device token,<br/>không có key Anthropic / OpenAI"]
     end
 
     subgraph Data["Dữ liệu công ty (VN + JP)"]
@@ -22,14 +22,15 @@ flowchart LR
         PATH{"Path được phép?"}
         DET["Detect + mask<br/>dictionary + pattern"]
         POL["Policy riêng từng phòng<br/>gửi nguyên văn / che / chặn,<br/>path được phép"]
-        SWAP["Đổi sang API key<br/>của tổ chức"]
+        SWAP["Chọn bên theo path<br/>đổi sang API key<br/>của tổ chức"]
     end
 
     MDM["MDM<br/>danh sách thiết bị,<br/>device token, managed settings"]
     LOG[("Audit log<br/>chỉ ghi bản đã che")]
     REJ["Từ chối 401 / 403"]
     ANT["Anthropic API"]
-    FW["Firewall / VPN<br/>chặn ra thẳng claude.ai,<br/>api.anthropic.com"]
+    OAI["OpenAI API"]
+    FW["Firewall / VPN<br/>chặn ra thẳng claude.ai, chatgpt.com,<br/>api.anthropic.com, api.openai.com"]
 
     HR --> APP
     IT --> APP
@@ -51,13 +52,16 @@ flowchart LR
     CAT --> DET
     POL --> DET
 
-    DET -->|"lỗi detection"| REJ
+    DET -->|"lỗi detection /<br/>path chưa hỗ trợ che"| REJ
     DET -->|"request đã che"| SWAP
-    SWAP --> ANT
+    SWAP -->|"/v1/..."| ANT
+    SWAP -->|"/openai/v1/..."| OAI
     ANT -->|"câu trả lời có placeholder<br/>(stream)"| APP
+    OAI -->|"câu trả lời có placeholder<br/>(stream)"| APP
 
     REJ --> LOG
     DET --> LOG
 
     APP -.->|"truy cập trực tiếp: bị chặn"| FW
     FW -.- ANT
+    FW -.- OAI

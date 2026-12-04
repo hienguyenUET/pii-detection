@@ -6,3 +6,8 @@ __pycache__/
 logs/*.jsonl
 .DS_Store
 mdm/devices.json
+# Key / cấu hình local - không bao giờ commit
+.env
+.env.*
+!.env.example
+.venv/

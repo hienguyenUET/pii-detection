@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""Reverse proxy duy nhất được phép gọi Anthropic API.
+"""Reverse proxy duy nhất được phép gọi Anthropic API và OpenAI API.
 
-    ORG_ANTHROPIC_API_KEY=sk-ant-api... python3 proxy/reverse_proxy.py
-    python3 proxy/reverse_proxy.py        # không có key -> DRY-RUN, không gửi gì ra ngoài
+    ORG_ANTHROPIC_API_KEY=sk-ant-api... ORG_OPENAI_API_KEY=sk-... uv run proxy/reverse_proxy.py
+    uv run proxy/reverse_proxy.py        # thiếu key của bên nào -> bên đó chạy DRY-RUN, không gửi gì ra ngoài
+
+Đích được chọn theo path:
+    /v1/...          -> Anthropic  (ANTHROPIC_BASE_URL / base_url của SDK anthropic = gốc proxy)
+    /openai/v1/...   -> OpenAI     (base_url của SDK openai = <proxy>/openai/v1)
+Phải tách prefix vì hai API trùng path (/v1/models).
 
 Luồng xử lý mỗi request:
   1. Xác thực thiết bị: client gửi device token (MDM cấp) qua x-api-key hoặc
-     Authorization: Bearer. Token OAuth của gói cá nhân (sk-ant-oat...) hoặc API key
-     riêng (sk-ant-api...) bị từ chối. Máy bị MDM thu hồi (status != active) bị từ chối.
+     Authorization: Bearer. Token OAuth của gói Claude cá nhân (sk-ant-oat...), API key
+     riêng của Anthropic (sk-ant-api...) hoặc của OpenAI (sk-...) bị từ chối. Máy bị MDM
+     thu hồi (status != active) bị từ chối.
   2. Lấy policy của phòng ban (policy.json). Chỉ cho phép các path của phòng đó.
-  3. Che dữ liệu nhạy cảm trong system/messages theo policy của phòng ban; gặp nhãn
-     trong block_labels thì chặn cả request.
-  4. Thay credential bằng API key của tổ chức rồi chuyển lên api.anthropic.com
+  3. Che dữ liệu nhạy cảm trong các trường hội thoại (MASK_FIELDS) theo policy của phòng
+     ban; gặp nhãn trong block_labels thì chặn cả request. Request có body gửi tới path
+     không có trong MASK_FIELDS bị chặn, vì proxy không biết phải che chỗ nào.
+  4. Thay credential bằng API key của tổ chức (bên tương ứng) rồi chuyển tiếp
      (stream SSE trả về nguyên vẹn).
-  5. Ghi một dòng JSON vào logs/audit.jsonl: ai, máy nào, phòng nào, che gì, bao nhiêu.
+  5. Ghi một dòng JSON vào logs/audit.jsonl: ai, máy nào, phòng nào, bên nào, che gì, bao nhiêu.
      Log không bao giờ chứa giá trị nhạy cảm gốc hay token.
 Chỉ dùng thư viện chuẩn.
 """
@@ -37,12 +44,53 @@ ROOT = Path(__file__).resolve().parent.parent
 POLICY_FILE = ROOT / "proxy" / "policy.json"
 DEVICES_FILE = ROOT / "mdm" / "devices.json"
 AUDIT_LOG = ROOT / "logs" / "audit.jsonl"
+ENV_FILE = ROOT / ".env"
 
-HOST = os.environ.get("PROXY_HOST", "127.0.0.1")
+
+def load_env_file(path: Path) -> None:
+    """Nạp KEY=VALUE từ .env (không commit file này). Biến đã đặt sẵn trong shell được ưu tiên."""
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.removeprefix("export ").split("=", 1)
+        key, value = key.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
+load_env_file(ENV_FILE)
+
+HOST =os.environ.get("PROXY_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PROXY_PORT", "8080"))
-UPSTREAM = os.environ.get("PROXY_UPSTREAM", "https://api.anthropic.com").rstrip("/")
-ORG_KEY = os.environ.get("ORG_ANTHROPIC_API_KEY", "")
-DRY_RUN = not ORG_KEY or os.environ.get("PROXY_DRY_RUN") == "1"
+FORCE_DRY_RUN = os.environ.get("PROXY_DRY_RUN") == "1"
+
+PROVIDERS = {
+    "anthropic": {
+        "prefix": "",
+        "upstream": os.environ.get("PROXY_UPSTREAM", "https://api.anthropic.com").rstrip("/"),
+        "key": os.environ.get("ORG_ANTHROPIC_API_KEY", ""),
+    },
+    "openai": {
+        "prefix": "/openai",
+        "upstream": os.environ.get("PROXY_OPENAI_UPSTREAM", "https://api.openai.com").rstrip("/"),
+        "key": os.environ.get("ORG_OPENAI_API_KEY", ""),
+    },
+}
+for _p in PROVIDERS.values():
+    _p["dry_run"] = FORCE_DRY_RUN or not _p["key"]
+
+# (bên, path phía upstream) -> các trường top-level của body chứa nội dung cần che.
+MASK_FIELDS = {
+    ("anthropic", "/v1/messages"): ("system", "messages"),
+    ("anthropic", "/v1/messages/count_tokens"): ("system", "messages"),
+    ("openai", "/v1/chat/completions"): ("messages",),
+    ("openai", "/v1/responses"): ("instructions", "input", "prompt"),
+    ("openai", "/v1/responses/input_tokens"): ("instructions", "input", "prompt"),
+}
 
 TLS = ssl.create_default_context()
 if not TLS.cert_store_stats()["x509_ca"] and os.path.exists("/etc/ssl/cert.pem"):
@@ -50,7 +98,7 @@ if not TLS.cert_store_stats()["x509_ca"] and os.path.exists("/etc/ssl/cert.pem")
 
 HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding",
        "accept-encoding", "te", "upgrade", "proxy-connection"}
-CREDS = {"authorization", "x-api-key"}
+CREDS = {"authorization", "x-api-key", "openai-organization", "openai-project"}
 
 DETECTOR = Detector()
 
@@ -69,14 +117,28 @@ def audit(entry: dict) -> None:
           f"masked={entry.get('masked', {})} {entry.get('reason', '')}", flush=True)
 
 
+def route(path: str) -> tuple[str, str]:
+    """(bên, path phía upstream) từ path client gọi tới proxy."""
+    prefix = PROVIDERS["openai"]["prefix"]
+    if path == prefix or path.startswith(prefix + "/"):
+        return "openai", path[len(prefix):]
+    return "anthropic", path
+
+
 def last_user_text(body: dict, limit: int = 300) -> str:
-    for msg in reversed(body.get("messages", [])):
-        if msg.get("role") != "user":
+    """Câu hỏi cuối của user: messages (Anthropic, Chat Completions) hoặc input (Responses)."""
+    if isinstance(body.get("input"), str):
+        return body["input"][:limit]
+    for msg in reversed(body.get("messages") or body.get("input") or []):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
             continue
         c = msg.get("content")
         if isinstance(c, str):
             return c[:limit]
-        texts = [b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text"]
+        if not isinstance(c, list):
+            continue
+        texts = [b.get("text", "") for b in c
+                 if isinstance(b, dict) and b.get("type") in ("text", "input_text")]
         if texts:
             return " ".join(texts)[:limit]
     return ""
@@ -109,9 +171,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_sse(self, events: list[tuple[str | None, dict | str]]):
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        for name, data in events:
+            payload = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+            event = f"event: {name}\n" if name else ""
+            self.wfile.write(f"{event}data: {payload}\n\n".encode())
+
     def reject(self, status: int, kind: str, reason: str, ctx: dict):
         audit({**ctx, "action": "rejected", "status": status, "reason": reason})
-        self.reply_json(status, {"type": "error", "error": {"type": kind, "message": reason}})
+        if ctx.get("provider") == "openai":
+            err = {"error": {"message": reason, "type": kind, "param": None, "code": None}}
+        else:
+            err = {"type": "error", "error": {"type": kind, "message": reason}}
+        self.reply_json(status, err)
 
     def identify(self) -> tuple[dict | None, int, str]:
         """(thiết bị, mã lỗi, lý do). Mã lỗi 0 = hợp lệ."""
@@ -124,7 +199,9 @@ class Handler(BaseHTTPRequestHandler):
         if token.startswith("sk-ant-oat"):
             return None, 403, "Tài khoản Claude cá nhân (Pro/Max) không được phép. Chỉ dùng qua proxy của công ty."
         if token.startswith("sk-ant-"):
-            return None, 403, "Không được dùng API key riêng. Proxy sẽ dùng key của tổ chức."
+            return None, 403, "Không được dùng API key Anthropic riêng. Proxy sẽ dùng key của tổ chức."
+        if token.startswith("sk-"):
+            return None, 403, "Không được dùng API key OpenAI riêng. Proxy sẽ dùng key của tổ chức."
         h = hashlib.sha256(token.encode()).hexdigest()
         dev = next((d for d in load_json(DEVICES_FILE)["devices"] if d["token_sha256"] == h), None)
         if dev is None:
@@ -137,8 +214,9 @@ class Handler(BaseHTTPRequestHandler):
     def handle_request(self):
         started = time.monotonic()
         path = self.path.split("?", 1)[0]
+        provider, upath = route(path)
         ctx = {"request_id": uuid.uuid4().hex[:12], "method": self.command, "path": path,
-               "client_ip": self.client_address[0]}
+               "provider": provider, "client_ip": self.client_address[0]}
 
         dev, code, why = self.identify()
         if dev:
@@ -154,14 +232,20 @@ class Handler(BaseHTTPRequestHandler):
 
         raw = self.rfile.read(int(self.headers.get("content-length") or 0))
         body, masked, allowed = None, {}, {}
-        if raw and path.startswith("/v1/messages"):
+        if raw:
+            fields = MASK_FIELDS.get((provider, upath))
+            if fields is None:  # không biết che chỗ nào -> không gửi đi (fail closed)
+                return self.reject(403, "permission_error",
+                                   f"Proxy chưa hỗ trợ che dữ liệu cho path {path}, request bị chặn", ctx)
             try:
                 body = json.loads(raw)
             except json.JSONDecodeError:
-                return self.reject(400, "invalid_request_error", "Body không phải JSON", ctx)
+                body = None
+            if not isinstance(body, dict):
+                return self.reject(400, "invalid_request_error", "Body không phải JSON object", ctx)
             try:
                 sess = DETECTOR.session(policy.get("allow_labels", []))
-                body = sess.mask_messages_body(body)
+                body = sess.mask_fields(body, fields)
             except Exception as e:  # lỗi khi che -> không gửi đi (fail closed)
                 return self.reject(500, "api_error", f"Lỗi detection, request bị chặn: {e}", ctx)
             masked, allowed = dict(sess.masked), dict(sess.allowed)
@@ -174,14 +258,20 @@ class Handler(BaseHTTPRequestHandler):
         ctx.update(model=(body or {}).get("model"), masked=masked, allowed_unmasked=allowed,
                    prompt_preview=last_user_text(body or {}))
 
-        if DRY_RUN:
-            return self.dry_run(body or {}, ctx, started)
-        self.forward(raw, ctx, started)
+        if PROVIDERS[provider]["dry_run"]:
+            return self.dry_run(provider, upath, body or {}, ctx, started)
+        self.forward(provider, upath, raw, ctx, started)
 
-    def forward(self, raw: bytes, ctx: dict, started: float):
+    def forward(self, provider: str, upath: str, raw: bytes, ctx: dict, started: float):
+        conf = PROVIDERS[provider]
+        query = self.path[len(ctx["path"]):]
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP | CREDS}
-        headers["x-api-key"] = ORG_KEY
-        req = urllib.request.Request(UPSTREAM + self.path, data=raw if self.command == "POST" else None,
+        if provider == "openai":
+            headers["authorization"] = "Bearer " + conf["key"]
+        else:
+            headers["x-api-key"] = conf["key"]
+        req = urllib.request.Request(conf["upstream"] + upath + query,
+                                     data=raw if self.command == "POST" else None,
                                      headers=headers, method=self.command)
         try:
             resp = urllib.request.urlopen(req, context=TLS, timeout=600)
@@ -205,23 +295,25 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def dry_run(self, body: dict, ctx: dict, started: float):
-        """Không có API key: trả lời giả, cho thấy nội dung sẽ được gửi lên Anthropic."""
+    # ---------- dry-run: không có key, trả lời giả cho thấy nội dung sẽ được gửi đi ----------
+    def dry_run(self, provider: str, upath: str, body: dict, ctx: dict, started: float):
         audit({**ctx, "action": "dry_run", "status": 200,
                "latency_ms": int((time.monotonic() - started) * 1000)})
-        if self.path.startswith("/v1/models"):
-            return self.reply_json(200, {"data": [], "has_more": False})
-        if self.path.startswith("/v1/messages/count_tokens"):
-            return self.reply_json(200, {"input_tokens": 0})
         text = (f"[DRY-RUN] Proxy đã che {sum(ctx['masked'].values())} giá trị {ctx['masked']}. "
-                f"Đây là câu hỏi cuối cùng sẽ được gửi lên Anthropic:\n\n{last_user_text(body, 4000)}")
+                f"Đây là câu hỏi cuối cùng sẽ được gửi lên {provider}:\n\n{last_user_text(body, 4000)}")
+        if provider == "openai":
+            return self.dry_run_openai(upath, body, ctx, text)
+        if upath.startswith("/v1/models"):
+            return self.reply_json(200, {"data": [], "has_more": False})
+        if upath.startswith("/v1/messages/count_tokens"):
+            return self.reply_json(200, {"input_tokens": 0})
         msg = {"id": "msg_dryrun_" + ctx["request_id"], "type": "message", "role": "assistant",
                "model": body.get("model", "dry-run"), "content": [], "stop_reason": None,
                "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}
         if not body.get("stream"):
             msg.update(content=[{"type": "text", "text": text}], stop_reason="end_turn")
             return self.reply_json(200, msg)
-        events = [
+        self.send_sse([
             ("message_start", {"type": "message_start", "message": msg}),
             ("content_block_start", {"type": "content_block_start", "index": 0,
                                      "content_block": {"type": "text", "text": ""}}),
@@ -231,15 +323,62 @@ class Handler(BaseHTTPRequestHandler):
             ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
                                "usage": {"output_tokens": 0}}),
             ("message_stop", {"type": "message_stop"}),
+        ])
+
+    def dry_run_openai(self, upath: str, body: dict, ctx: dict, text: str):
+        rid, now, model = ctx["request_id"], int(time.time()), body.get("model", "dry-run")
+        if upath.startswith("/v1/models"):
+            return self.reply_json(200, {"object": "list", "data": []})
+        if upath.startswith("/v1/responses/input_tokens"):
+            return self.reply_json(200, {"object": "response.input_tokens", "input_tokens": 0})
+
+        if upath.startswith("/v1/chat/completions"):
+            if not body.get("stream"):
+                return self.reply_json(200, {
+                    "id": "chatcmpl-dryrun" + rid, "object": "chat.completion", "created": now, "model": model,
+                    "choices": [{"index": 0, "logprobs": None, "finish_reason": "stop",
+                                 "message": {"role": "assistant", "content": text, "refusal": None}}],
+                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
+            base = {"id": "chatcmpl-dryrun" + rid, "object": "chat.completion.chunk", "created": now, "model": model}
+            return self.send_sse([
+                (None, {**base, "choices": [{"index": 0, "finish_reason": None,
+                                             "delta": {"role": "assistant", "content": text}}]}),
+                (None, {**base, "choices": [{"index": 0, "finish_reason": "stop", "delta": {}}]}),
+                (None, "[DONE]"),
+            ])
+
+        # /v1/responses
+        part = {"type": "output_text", "text": text, "annotations": [], "logprobs": []}
+        item = {"type": "message", "id": "msg_dryrun" + rid, "status": "completed", "role": "assistant",
+                "content": [part]}
+        resp = {"id": "resp_dryrun" + rid, "object": "response", "created_at": now, "status": "completed",
+                "model": model, "output": [item], "error": None, "incomplete_details": None,
+                "instructions": None, "metadata": {}, "parallel_tool_calls": True, "temperature": None,
+                "top_p": None, "tool_choice": "auto", "tools": [],
+                "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+                          "input_tokens_details": {"cached_tokens": 0},
+                          "output_tokens_details": {"reasoning_tokens": 0}}}
+        if not body.get("stream"):
+            return self.reply_json(200, resp)
+        ids = {"item_id": item["id"], "output_index": 0, "content_index": 0}
+        events = [
+            ("response.created", {"response": {**resp, "status": "in_progress", "output": []}}),
+            ("response.output_item.added", {"output_index": 0,
+                                            "item": {**item, "status": "in_progress", "content": []}}),
+            ("response.content_part.added", {**ids, "part": {**part, "text": ""}}),
+            ("response.output_text.delta", {**ids, "delta": text, "logprobs": []}),
+            ("response.output_text.done", {**ids, "text": text, "logprobs": []}),
+            ("response.content_part.done", {**ids, "part": part}),
+            ("response.output_item.done", {"output_index": 0, "item": item}),
+            ("response.completed", {"response": resp}),
         ]
-        self.send_response(200)
-        self.send_header("content-type", "text/event-stream")
-        self.end_headers()
-        for name, data in events:
-            self.wfile.write(f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode())
+        self.send_sse([(name, {"type": name, "sequence_number": i, **data})
+                       for i, (name, data) in enumerate(events)])
 
 
 if __name__ == "__main__":
-    print(f"[proxy] {'DRY-RUN (không gửi gì lên Anthropic)' if DRY_RUN else 'LIVE -> ' + UPSTREAM}", flush=True)
+    for name, p in PROVIDERS.items():
+        mode = "DRY-RUN (không gửi gì ra ngoài)" if p["dry_run"] else "LIVE -> " + p["upstream"]
+        print(f"[proxy] {name:<9} {p['prefix']}/v1/...  {mode}", flush=True)
     print(f"[proxy] listening on http://{HOST}:{PORT}  audit log: {AUDIT_LOG}", flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

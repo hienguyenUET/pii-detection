@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Giả lập MDM: đăng ký 11 laptop (HR 2, IT 5, Sale 4) và cấp device token.
 
-    python3 mdm/enroll.py            # tạo nếu chưa có
-    python3 mdm/enroll.py --force    # cấp lại toàn bộ token
+    uv run mdm/enroll.py            # tạo nếu chưa có
+    uv run mdm/enroll.py --force    # cấp lại toàn bộ token
 
 - devices.json       : inventory mà proxy đọc. Chỉ lưu sha256 của token.
 - tokens.local.json  : token gốc. Thực tế MDM đẩy từng token xuống đúng máy đó

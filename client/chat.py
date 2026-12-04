@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Chatbot cài trên mỗi laptop. Chỉ nói chuyện với reverse proxy của công ty.
 
-    python3 client/chat.py --device LT-SALE-01
+    uv run client/chat.py --device LT-SALE-01                       # Claude (Anthropic)
+    uv run client/chat.py --device LT-SALE-01 --provider openai     # OpenAI (Chat Completions)
+    uv run client/chat.py --device LT-SALE-01 --provider openai --model gpt-5.4-mini
 
 Lệnh trong chat:
     /sql <câu SQL>      chạy trên data/company.db, kết quả được đính vào câu hỏi kế tiếp
@@ -9,18 +11,20 @@ Lệnh trong chat:
     /reset              xoá lịch sử hội thoại
     /quit               thoát
 
-Máy không giữ API key nào của Anthropic: thứ duy nhất nó có là device token do MDM
-cấp (ở demo này đọc từ mdm/tokens.local.json theo --device).
+Máy không giữ API key nào của Anthropic hay OpenAI: thứ duy nhất nó có là device token do
+MDM cấp (ở demo này đọc từ mdm/tokens.local.json theo --device). SDK anthropic / openai
+được cài qua `uv sync`.
 """
 import argparse
+import importlib
 import json
 import sqlite3
 from pathlib import Path
 
-import anthropic
-
 ROOT = Path(__file__).resolve().parent.parent
-MODEL = "claude-opus-5-5"
+DEFAULT_MODEL = {"anthropic": "claude-opus-5-5", "openai": "gpt-5.5"}
+SYSTEM = ("Bạn là trợ lý nội bộ của công ty. Các chuỗi dạng [EMAIL_1], [CUSTOMER_NAME_2]... "
+          "là dữ liệu đã được che; giữ nguyên chúng trong câu trả lời, không đoán giá trị thật.")
 
 
 def run_sql(query: str) -> str:
@@ -34,16 +38,73 @@ def run_sql(query: str) -> str:
     return "\n".join([",".join(cols)] + [",".join(str(v) for v in r) for r in rows])
 
 
+def ask_anthropic(client, model: str, messages: list) -> dict | None:
+    """Stream câu trả lời ra màn hình. Trả về lượt assistant, hoặc None nếu model từ chối."""
+    with client.beta.messages.stream(
+        model=model,
+        max_tokens=16000,
+        output_config={"effort": "medium"},
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+        system=SYSTEM,
+        messages=messages,
+    ) as stream:
+        for text in stream.text_stream:
+            print(text, end="", flush=True)
+        final = stream.get_final_message()
+    if final.stop_reason == "refusal":
+        return None
+    return {"role": "assistant", "content": final.content}
+
+
+def ask_openai(client, model: str, messages: list) -> dict | None:
+    stream = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "system", "content": SYSTEM}, *messages],
+        stream=True,
+    )
+    parts, refused = [], False
+    for chunk in stream:
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta
+        if delta.content:
+            print(delta.content, end="", flush=True)
+            parts.append(delta.content)
+        if getattr(delta, "refusal", None):
+            refused = True
+    if refused:
+        return None
+    return {"role": "assistant", "content": "".join(parts)}
+
+
+def error_text(e) -> str:
+    """Lấy câu lỗi của proxy từ body (Anthropic: {"error": {...}}, OpenAI: body = {...})."""
+    body = getattr(e, "body", None)
+    if isinstance(body, dict):
+        inner = body.get("error", body)
+        if isinstance(inner, dict) and inner.get("message"):
+            return inner["message"]
+    return e.message
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", required=True, help="ví dụ LT-HR-01, LT-IT-03, LT-SALE-02")
+    ap.add_argument("--provider", choices=["anthropic", "openai"], default="anthropic")
+    ap.add_argument("--model", help="mặc định: " + ", ".join(f"{k}={v}" for k, v in DEFAULT_MODEL.items()))
     ap.add_argument("--proxy", default="http://127.0.0.1:8080")
     args = ap.parse_args()
 
+    sdk = importlib.import_module(args.provider)
     token = json.loads((ROOT / "mdm" / "tokens.local.json").read_text())[args.device]
-    client = anthropic.Anthropic(api_key=token, base_url=args.proxy)
+    model = args.model or DEFAULT_MODEL[args.provider]
+    if args.provider == "openai":
+        client, ask, name = sdk.OpenAI(api_key=token, base_url=args.proxy + "/openai/v1"), ask_openai, "OpenAI"
+    else:
+        client, ask, name = sdk.Anthropic(api_key=token, base_url=args.proxy), ask_anthropic, "Claude"
     messages, attachment = [], ""
-    print(f"Thiết bị {args.device} -> {args.proxy}. Gõ /quit để thoát.")
+    print(f"Thiết bị {args.device} -> {args.proxy} ({args.provider}, {model}). Gõ /quit để thoát.")
 
     while True:
         try:
@@ -78,43 +139,31 @@ def main() -> None:
 
         messages.append({"role": "user", "content": line + attachment})
         attachment = ""
-        print("Claude: ", end="", flush=True)
+        print(f"{name}: ", end="", flush=True)
         try:
-            with client.beta.messages.stream(
-                model=MODEL,
-                max_tokens=16000,
-                output_config={"effort": "medium"},
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-                system="Bạn là trợ lý nội bộ của công ty. Các chuỗi dạng [EMAIL_1], [CUSTOMER_NAME_2]... "
-                       "là dữ liệu đã được che; giữ nguyên chúng trong câu trả lời, không đoán giá trị thật.",
-                messages=messages,
-            ) as stream:
-                for text in stream.text_stream:
-                    print(text, end="", flush=True)
-                final = stream.get_final_message()
-        except anthropic.AuthenticationError as e:
-            print(f"\n(proxy từ chối thiết bị: {e.message})")
+            reply = ask(client, model, messages)
+        except sdk.AuthenticationError as e:
+            print(f"\n(proxy từ chối thiết bị: {error_text(e)})")
             messages.pop()
             continue
-        except anthropic.PermissionDeniedError as e:
-            print(f"\n(bị chặn: {e.message})")
+        except sdk.PermissionDeniedError as e:
+            print(f"\n(bị chặn: {error_text(e)})")
             messages.pop()
             continue
-        except anthropic.APIConnectionError:
+        except sdk.APIConnectionError:
             print(f"\n(không kết nối được proxy {args.proxy})")
             messages.pop()
             continue
-        except anthropic.APIStatusError as e:
-            print(f"\n(lỗi {e.status_code}: {e.message})")
+        except sdk.APIStatusError as e:
+            print(f"\n(lỗi {e.status_code}: {error_text(e)})")
             messages.pop()
             continue
         print()
-        if final.stop_reason == "refusal":
-            print("(Claude từ chối trả lời câu này)")
+        if reply is None:
+            print(f"({name} từ chối trả lời câu này)")
             messages.pop()
             continue
-        messages.append({"role": "assistant", "content": final.content})
+        messages.append(reply)
 
 
 if __name__ == "__main__":

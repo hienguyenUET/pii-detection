@@ -1,0 +1,14 @@
+[project]
+name = "pii-detection"
+version = "0.1.0"
+description = "Reverse proxy che dữ liệu nhạy cảm (Việt + Nhật) trước khi gửi lên Anthropic / OpenAI"
+readme = "README.md"
+requires-python = ">=3.10"
+# Proxy, detector, seed, enroll chỉ dùng thư viện chuẩn; hai SDK dưới đây chỉ client/chat.py cần.
+dependencies = [
+    "anthropic>=2.17",
+    "openai>=3.63",
+]
+
+[tool.uv]
+package = false
