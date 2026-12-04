@@ -45,6 +45,12 @@ function Thinking({ text, t }) {
 const Message = memo(function Message({ index, role, content, timestamp, thinking, waiting, t }) {
   const assistant = role === 'assistant';
   const [copyStatus, setCopyStatus] = useState('');
+  // Dấu check (hoặc báo lỗi) giữ 2 giây rồi trở lại biểu tượng copy.
+  useEffect(() => {
+    if (!copyStatus) return;
+    const timer = setTimeout(() => setCopyStatus(''), 2000);
+    return () => clearTimeout(timer);
+  }, [copyStatus]);
   const copyLabel = assistant ? 'copyAnswer' : 'copyQuestion';
   const time = timestamp == null ? null : new Date(timestamp);
 
@@ -60,14 +66,14 @@ const Message = memo(function Message({ index, role, content, timestamp, thinkin
   // Câu trả lời bị dừng trước khi có chữ nào thì không còn gì để hiện.
   if (!waiting && !content) return null;
   return <Box component="article" className={`message ${assistant ? 'assistant-message' : 'user-message'} enter-message`}
-    data-index={index} aria-label={t(assistant ? 'assistant' : 'you')} onMouseLeave={() => setCopyStatus('')}>
+    data-index={index} aria-label={t(assistant ? 'assistant' : 'you')}>
     <Box className="message-body">
       {waiting ? <Thinking text={thinking} t={t} /> : <Markdown>{content}</Markdown>}
     </Box>
     {(time || content) && <Box className="message-meta">
       {content && <Tooltip title={t(copyStatus || copyLabel)}>
         <IconButton type="button" size="small" className="message-copy" aria-label={t(copyLabel)}
-          onClick={copy} onBlur={() => setCopyStatus('')}>
+          onClick={copy}>
           {copyStatus === 'copied' ? <CheckRounded fontSize="small" /> : <ContentCopyRounded fontSize="small" />}
         </IconButton>
       </Tooltip>}
