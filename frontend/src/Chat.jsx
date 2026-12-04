@@ -283,9 +283,7 @@ export default function Chat({ t, hidden, onExpired, conversation, updateConvers
               className="composer-select--effort"
               disabled={!model || Boolean(pending)} onChange={event => setEffort(event.target.value)}
               renderValue={value => value ? t(`effort_${value}`) : '—'}>
-              {model?.efforts.map(value => <MenuItem value={value} key={value}>{t(`effort_${value}`)}
-                <Typography variant="body2" component="code" color="text.secondary" sx={{ ml: 'auto', pl: 2 }}>{value}</Typography>
-              </MenuItem>)}
+              {model?.efforts.map(value => <MenuItem value={value} key={value}>{t(`effort_${value}`)}</MenuItem>)}
             </Choice>
             {pending ? <Tooltip title={t('stopGeneration')}><IconButton type="button" className="send-button"
               aria-label={t('stopGeneration')} onClick={() => requests.current.get(id)?.abort()}>
