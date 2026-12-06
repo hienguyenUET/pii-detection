@@ -22,7 +22,8 @@ Luồng xử lý mỗi request:
      (sk-ant-api...) hoặc của OpenAI (sk-...) bị từ chối.
   2. Lấy policy của phòng ban (policy.json). Chỉ cho phép các path của phòng đó.
   3. Che dữ liệu nhạy cảm trong các trường hội thoại (MASK_FIELDS) theo policy của phòng
-     ban; gặp nhãn trong block_labels thì chặn cả request. Request có body gửi tới path
+     ban (detector.py: dictionary, regex, ứng viên tên; NER khi đặt PROXY_NER_URL, NER lỗi thì
+     chặn); gặp nhãn trong block_labels thì chặn cả request. Request có body gửi tới path
      không có trong MASK_FIELDS bị chặn, vì proxy không biết phải che chỗ nào.
   4. Thay credential bằng API key của tổ chức (bên tương ứng) rồi chuyển tiếp
      (stream SSE trả về nguyên vẹn). Riêng luồng chat SSE của web backend, proxy gửi trước một
@@ -63,8 +64,6 @@ from threading import Event, Thread
 from urllib.parse import parse_qs, quote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import traces  # noqa: E402
-from detector import Detector, MaskSession  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent  # network/
 BACKEND = ROOT.parent / "backend"
@@ -87,6 +86,12 @@ def load_env_file(path: Path) -> None:
 
 
 load_env_file(ENV_FILE)
+
+# Import sau khi nạp .env: traces, detector, rules_loader, ner_client đọc biến môi trường ngay lúc import
+# (PROXY_TRACE_DB, PROXY_DATA_DIR, PROXY_RULES_DIR, PROXY_NER_URL...). Import trước thì các biến chỉ đặt
+# trong .env bị bỏ qua, ví dụ NER luôn tắt khi chạy local.
+import traces  # noqa: E402
+from detector import Detector, MaskSession  # noqa: E402
 
 POLICY_FILE = ROOT / "proxy" / "policy.json"
 MODELS_FILE = ROOT / "proxy" / "models.json"  # model của web, mức effort; đọc lại mỗi request
@@ -309,9 +314,30 @@ def ms(seconds: float) -> float:
     return round(seconds * 1000, 1)
 
 
+def mask_steps(started: float, prepared: float, sess: MaskSession) -> list[dict]:
+    """Bước con của span "mask" cho trace: nạp rule / từ điển, rồi từng lớp của detector theo thứ tự chạy.
+
+    Mỗi lớp chạy lần lượt trên từng đoạn chữ của body, nên thời gian của một lớp là tổng qua mọi đoạn và các
+    bước được xếp nối nhau (aggregated: true), không phải thời điểm thật của từng lần chạy."""
+    steps = [{"name": "prepare", "start": started, "end": prepared, "attributes": {}}]
+    at, ner = prepared, sess.ner_stats.as_dict() or {}
+    for name, seconds, hits in sess.stages:
+        attributes = {"aggregated": True, "texts": sess.texts}
+        if name == "ner":  # NER chỉ trả span; giá trị được che ở bước names (gộp với ứng viên tên)
+            attributes.update(model=ner.get("model"), requests=ner.get("texts", 0), cached=ner.get("cached", 0))
+        else:
+            attributes["hits"] = hits
+        if name == "names":
+            attributes["candidates"] = dict(sess.name_stats)
+        steps.append({"name": name, "start": at, "end": at + seconds, "attributes": attributes})
+        at += seconds
+    return steps
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"  # đóng kết nối = hết body, đủ cho streaming SSE
     trace = None  # dict của request đang xử lý; None với /internal và HEAD
+    detection = None  # "detection" của policy.json cho request đang xử lý
 
     def log_message(self, *_):  # đã có audit()
         pass
@@ -454,7 +480,7 @@ class Handler(BaseHTTPRequestHandler):
         for finding in self.trace["findings"]:
             finding["blocked"] = finding["label"] in blocked
         try:
-            self.trace["body"] = DETECTOR.session().mask_fields(original, fields)
+            self.trace["body"] = DETECTOR.session(detection=self.detection).mask_fields(original, fields)
         except Exception:  # không che được thì không lưu body
             self.trace["body"] = None
         self.trace["body_note"] = "unsent"
@@ -475,6 +501,9 @@ class Handler(BaseHTTPRequestHandler):
                               "duration_ms": ms((span["end"] or end) - span["start"]), "depth": 1,
                               "status": span["status"], "error": span.get("error"),
                               "attributes": span["attributes"]})
+                spans += [{"name": child["name"], "start_ms": ms(child["start"] - started),
+                           "duration_ms": ms(child["end"] - child["start"]), "depth": 2, "status": "ok",
+                           "error": None, "attributes": child["attributes"]} for child in span.get("children", ())]
             tee = self.wfile
             response = traces.split_response(bytes(tee.buffer), tee.size) if isinstance(tee, Tee) else None
             traces.record({
@@ -580,6 +609,7 @@ class Handler(BaseHTTPRequestHandler):
 
         policies = load_json(POLICY_FILE)
         policy = policies["departments"].get(department, policies["default"])
+        self.detection = policies.get("detection")  # ngưỡng ứng viên tên / NER, dùng chung mọi phòng
         self.begin("policy", department=department,
                    policy=department if department in policies["departments"] else "default")
         self.trace["policy"] = {key: policy.get(key) for key in ("allow_labels", "block_labels",
@@ -603,16 +633,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reject(400, "invalid_request_error", "Body không phải JSON object", ctx)
             mask_span = self.begin("mask", fields=list(fields))
             try:
-                sess = DETECTOR.session(policy.get("allow_labels", []))
+                sess = DETECTOR.session(policy.get("allow_labels", []), self.detection)
+                prepared = time.monotonic()
                 original, body = body, sess.mask_fields(body, fields)
             except Exception as e:  # lỗi khi che -> không gửi đi (fail closed)
                 return self.reject(500, "api_error", f"Lỗi detection, request bị chặn: {e}", ctx)
+            mask_span["children"] = mask_steps(mask_span["start"], prepared, sess)
             masked, allowed = dict(sess.masked), dict(sess.allowed)
             self.trace["findings"] = sess.findings
             methods = Counter()
             for finding in self.trace["findings"]:
                 methods[finding["method"]] += finding["count"]
-            mask_span["attributes"].update(masked=masked, allowed=allowed, methods=dict(methods))
+            mask_span["attributes"].update(masked=masked, allowed=allowed, methods=dict(methods),
+                                           name_candidates=dict(sess.name_stats), ner=sess.ner_stats.as_dict())
             files = sum(unscanned_files(body.get(field)) for field in fields)
             blocked = sorted((set(masked) | set(allowed)) & set(policy.get("block_labels", [])))
             if blocked:

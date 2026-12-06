@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 """Phát hiện và che dữ liệu nhạy cảm (Việt + Nhật) trong request gửi lên Claude / OpenAI.
 
-Hai lớp phát hiện:
+Rule tuỳ chỉnh nằm ở proxy/rules/ (rules_loader.py, đọc lại khi file đổi, file sai -> chặn request):
+regex.json (lớp 2), names.json (lớp 3), dictionary.json (từ khoá tự thêm cho lớp 1).
+
+Các lớp phát hiện:
   1. Dictionary: mọi giá trị ở cột nhạy cảm (theo data/catalog.json) trong company.db
-     và các file CSV, kèm các biến thể:
+     và các file CSV, cùng từ khoá trong rules/dictionary.json, kèm các biến thể:
        - tiếng Việt không dấu, không phân biệt hoa thường
        - tên Nhật viết liền / cách bằng dấu cách full-width, romaji đảo họ tên
        - katakana viết bằng hiragana / katakana half-width, tên viết trộn kanji + kana (山田たろう);
          không đổi kanji ra hiragana (xem to_hiragana)
        - số dạng full-width (０９０－…), SĐT dạng quốc tế (+84 / +81), địa chỉ bỏ 〒
        - số tiền 1.250.000.000 / 1,250,000,000
-  2. Pattern (regex): email, SĐT Việt + Nhật, CCCD, My Number / CCCD sau từ khoá, số thẻ (Luhn),
-     MST / 法人番号, số tài khoản sau từ khoá (STK, 口座…), mã bưu điện 〒.
-  3. NER (mô hình nhận dạng thực thể): CHƯA triển khai, xem NerLayer. Chỗ gắn đã có sẵn để trace
-     và trang Traces của web hiện được phương pháp "ner".
+  2. Pattern (rules/regex.json): email, mã khách hàng / mã hợp đồng (KH…, HD….-…), SĐT Việt + Nhật, CCCD,
+     My Number / CCCD sau từ khoá, số thẻ (Luhn), MST / 法人番号, số tài khoản sau từ khoá (STK, 口座…),
+     mã bưu điện 〒. Không cần giá trị có trong data.
+  3. Tên người không cần có trong data (names.py + rules/names.json): rule chung, không chấm điểm. Rule chắc chắn
+     (xưng hô / kính ngữ, họ Việt có dấu) -> che; rule dự phòng -> chỉ che khi chưa bật NER (fail closed).
+  4. NER (service riêng network/ner, client ner_client.py): chạy trên toàn bộ phần chữ còn lại khi đặt
+     PROXY_NER_URL; span có confidence của model đạt ner_min_score thì che (tên người, địa chỉ).
+Ngưỡng NER nằm ở "detection" trong policy.json. Mỗi lớp chỉ thấy phần chữ chưa được lớp trước xử lý.
 
 Mỗi lần phát hiện được ghi vào MaskSession.findings: nhãn, phương pháp (dictionary / regex / ner),
 rule (bảng.cột hoặc tên regex), placeholder, trường JSON chứa nó. Không ghi giá trị gốc.
@@ -30,9 +37,19 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import unicodedata
 from collections import Counter
 from pathlib import Path
+
+try:
+    from . import names
+    from .ner_client import NerClient, NerStats, timed
+    from .rules_loader import RULES_DIR, RuleSet
+except ImportError:  # chạy trực tiếp (uv run proxy/detector.py) hoặc import từ reverse_proxy (sys.path = proxy/)
+    import names
+    from ner_client import NerClient, NerStats, timed
+    from rules_loader import RULES_DIR, RuleSet
 
 # Dữ liệu là của backend; proxy chỉ đọc. Docker đặt PROXY_DATA_DIR, chạy local mặc định ../backend/data.
 DATA_DIR = Path(os.environ.get("PROXY_DATA_DIR", Path(__file__).resolve().parents[2] / "backend" / "data"))
@@ -42,24 +59,6 @@ CJK = re.compile(r"[぀-ヿ㐀-鿿ｦ-ﾟ]")  # hiragana, katakana, kanji
 # 山田太郎さん hay Yamada Taroさん vẫn khớp.
 EDGE = r"0-9A-Za-zÀ-ɏḀ-ỿ"
 FULLWIDTH = str.maketrans("0123456789-", "０１２３４５６７８９－")
-
-# (nhãn, tên rule, regex). Regex có nhóm (?P<v>...) thì chỉ che phần đó, giữ lại từ khoá phía trước.
-# Tên rule hiện trong trace để biết regex nào đã bắt.
-PATTERNS = [
-    ("EMAIL", "email", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")),
-    ("TAX_CODE", "tax_code_branch", re.compile(r"(?<!\d)\d{10}-\d{3}(?!\d)")),
-    ("TAX_CODE", "tax_code_keyword", re.compile(r"(?i:MST|mã số thuế|ma so thue|法人番号)\s*[:：]?\s*(?P<v>\d{13}|\d{10})(?!\d)")),
-    ("BANK_ACCOUNT", "bank_account_keyword", re.compile(r"(?i:STK|số tài khoản|so tai khoan|tài khoản|tai khoan|account(?: number| no\.?)?|口座番号|口座)"
-                                                        r"\s*[:：]?\s*(?:普通|当座)?\s*(?P<v>\d{6,19})(?!\d)")),
-    ("NATIONAL_ID", "national_id_keyword", re.compile(r"(?i:CCCD|CMND|マイナンバー|個人番号|my number)\s*[:：]?\s*"
-                                                      r"(?P<v>\d{4}[ -]?\d{4}[ -]?\d{4}|\d{9})(?!\d)")),
-    ("CREDIT_CARD", "credit_card_luhn", re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")),
-    ("NATIONAL_ID", "cccd_vn", re.compile(r"(?<!\d)0\d{11}(?!\d)")),  # CCCD Việt Nam
-    ("PHONE", "phone_jp", re.compile(r"(?<![\d+])(?:\+81[- ]?|0)(?:[789]0[-－ ]?\d{4}[-－ ]?\d{4}|\d{1,4}[-－]\d{1,4}[-－]\d{4})(?!\d)")),  # Nhật
-    ("PHONE", "phone_vn", re.compile(r"(?<![\d+])(?:\+84|84|0)[35789]\d(?:[ .]?\d){7}(?!\d)")),  # Việt Nam
-    ("ADDRESS", "postal_code_jp", re.compile(r"〒\s?\d{3}[-－]\d{4}")),  # mã bưu điện Nhật
-]
-
 
 KATAKANA = re.compile(r"[ァ-ヶｦ-ﾝ]")
 # Katakana -> hiragana: lệch đúng 0x60 code point, một ký tự đổi ra một ký tự (ァ..ヶ -> ぁ..ゖ).
@@ -148,17 +147,18 @@ def variants(value: str, label: str) -> set[str]:
 
 
 class Detector:
-    """Nạp từ điển giá trị nhạy cảm, tự nạp lại khi DB/CSV/catalog thay đổi."""
+    """Nạp từ điển giá trị nhạy cảm, tự nạp lại khi DB / CSV / catalog / file rule thay đổi."""
 
-    def __init__(self, data_dir: Path = DATA_DIR):
+    def __init__(self, data_dir: Path = DATA_DIR, rules_dir: Path = RULES_DIR):
         self.data_dir = data_dir
+        self.rules = RuleSet(names.NameRules.from_config, rules_dir)
         self._stamp = None
         self._lookup: dict[str, tuple[str, str, str]] = {}  # biến thể -> (bản ghi, nhãn, bảng.cột)
         self._regex = None
 
     def _files(self):
         return [self.data_dir / "catalog.json", self.data_dir / "company.db",
-                *sorted(self.data_dir.glob("*.csv"))]
+                *sorted(self.data_dir.glob("*.csv")), self.rules.dictionary.path]
 
     def _rows(self, table: str, cols: list[str]):
         db = self.data_dir / "company.db"
@@ -178,18 +178,23 @@ class Detector:
                 yield from csv.DictReader(f)
 
     def reload_if_changed(self) -> None:
-        stamp = tuple((p.name, p.stat().st_mtime_ns) for p in self._files() if p.exists())
+        stamp = tuple((str(p), p.stat().st_mtime_ns) for p in self._files() if p.exists())
         if stamp == self._stamp:
             return
+        terms = self.rules.dictionary.get()  # file sai -> ValueError
         catalog = json.loads((self.data_dir / "catalog.json").read_text(encoding="utf-8"))
         lookup = {}
+        for term in terms:  # rules/dictionary.json. Bản ghi là số thứ tự, không phải giá trị (trace không chứa giá trị).
+            for i, value in enumerate(term.values):
+                for v in variants(value, term.label):
+                    lookup[v.lower()] = (f"dictionary.json:{term.rule}#{i}", term.label, f"dictionary.json:{term.rule}")
         for table, spec in catalog.items():
             if table.startswith("_"):
                 continue
             key_col, cols = spec["key"], spec["columns"]
             for row in self._rows(table, [key_col, *cols]):
                 rec = f"{table}:{row.get(key_col)}"
-                names, seen = {}, set()  # cột tên Nhật của bản ghi, để ghép kanji + kana
+                jp_names, seen = {}, set()  # cột tên Nhật của bản ghi, để ghép kanji + kana
                 for col, label in cols.items():
                     value = str(row.get(col) or "").strip()
                     if len(value) < (2 if CJK.search(value) else 4):
@@ -198,10 +203,10 @@ class Detector:
                         lookup[v.lower()] = (rec, label, f"{table}.{col}")
                         seen.add(v.lower())
                     if label == "CUSTOMER_NAME" and CJK.search(value):
-                        names[col] = value
-                if len(names) > 1:
-                    rule = f"{table}.{'+'.join(names)}"  # customers.full_name+name_kana
-                    for v in mixed_names(list(names.values())):
+                        jp_names[col] = value
+                if len(jp_names) > 1:
+                    rule = f"{table}.{'+'.join(jp_names)}"  # customers.full_name+name_kana
+                    for v in mixed_names(list(jp_names.values())):
                         if v.lower() not in seen:
                             lookup[v.lower()] = (rec, "CUSTOMER_NAME", rule)
         alts = sorted(lookup, key=len, reverse=True)  # dài trước để không khớp chuỗi con
@@ -209,40 +214,77 @@ class Detector:
                                  re.IGNORECASE) if alts else None
         self._lookup, self._stamp = lookup, stamp
 
-    def session(self, allow_labels=()) -> "MaskSession":
+    def session(self, allow_labels=(), detection: dict | None = None) -> "MaskSession":
         self.reload_if_changed()
-        return MaskSession(self, set(allow_labels))
+        return MaskSession(self, set(allow_labels), detection_config(detection),
+                           self.rules.regex.get(), self.rules.names.get())
 
 
-class NerLayer:
-    """Lớp NER: mô hình nhận dạng thực thể (tên người, tổ chức, địa chỉ viết tự do...) cho những gì
-    dictionary và regex bỏ sót (tên gọi tắt, hiragana...). CHƯA triển khai: entities() luôn trả rỗng.
-
-    Khi gắn mô hình: trả [(start, end, nhãn, tên mô hình)] trên đoạn chữ đã qua dictionary + regex
-    (placeholder [NHÃN_n] đã có thì bỏ qua). MaskSession che và ghi phương pháp "ner" cho các kết quả
-    này, nên trace và trang Traces không phải sửa gì thêm."""
-
-    enabled = False
-    model = None
-
-    def entities(self, text: str) -> list[tuple[int, int, str, str]]:
-        return []
+# Ngưỡng mặc định; policy.json "detection" ghi đè từng khoá. ner_min_score so với confidence của model NER.
+DETECTION_DEFAULTS = {"ner_min_score": 0.5}
 
 
-NER = NerLayer()
+def detection_config(overrides: dict | None) -> dict:
+    """Ngưỡng 0..1 đã kiểm tra; giá trị sai -> ValueError (proxy chặn request, không đoán)."""
+    config = dict(DETECTION_DEFAULTS)
+    for key, value in (overrides or {}).items():
+        if key.startswith("_"):
+            continue
+        if key not in config or isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+            raise ValueError(f"policy.json detection.{key} không hợp lệ")
+        config[key] = float(value)
+    return config
+
+
+# Service NER (network/ner). Không đặt PROXY_NER_URL thì tắt.
+NER = NerClient.from_env()
+
+# Mỗi kết quả đã xử lý (placeholder hoặc chữ được policy cho gửi) được thay tạm bằng một ký tự Private Use
+# (plane 15) trong lúc quét, để lớp sau không quét lại bên trong placeholder hay giá trị đã cho phép.
+SENTINEL_BASE, SENTINEL_MAX = 0xF0000, 0xFFFFD
+SENTINEL = re.compile("[\U000F0000-\U000FFFFD]")
 
 
 class MaskSession:
     """Che dữ liệu cho một request. Cùng một bản ghi -> cùng một placeholder."""
 
-    def __init__(self, det: Detector, allow: set[str]):
+    def __init__(self, det: Detector, allow: set[str], detection: dict | None = None, patterns=None,
+                 name_rules: "names.NameRules | None" = None):
         self.det, self.allow = det, allow
+        # Rule của cả request lấy một lần: sửa file giữa chừng không làm các trường của cùng request lệch nhau.
+        self.patterns = det.rules.regex.get() if patterns is None else patterns
+        self.name_rules = name_rules or det.rules.names.get()
+        self.detection = detection or dict(DETECTION_DEFAULTS)
         self.placeholders: dict[tuple[str, str], str] = {}
         self.masked = Counter()   # nhãn -> số lần đã che
         self.allowed = Counter()  # nhãn -> số lần phát hiện nhưng policy cho phép gửi
+        # Ứng viên tên: masked (rule chắc chắn), masked_without_ner (rule dự phòng, chưa bật NER),
+        # left_to_ner (rule dự phòng, NER quyết).
+        self.name_stats = Counter()
+        self._full_names: set[str] = set()  # tên người nhiều từ đã gặp trong request (chữ thường)
+        self.ner_stats = NerStats()
         # (nhãn, bản ghi, phương pháp, rule) -> một dòng cho trace. Không chứa giá trị gốc.
         self._findings: dict[tuple[str, str, str, str], dict] = {}
         self._field = ""  # trường JSON đang quét, ví dụ messages[2].content[0].text
+        # Thời gian và số giá trị tìm được của từng lớp, cộng qua mọi đoạn chữ, theo thứ tự chạy trong _mask
+        # (dictionary, regex, ner, names); trace dựng các bước con của span "mask" từ đây.
+        self.texts = 0
+        self._stages: dict[str, list] = {}  # lớp -> [giây, số giá trị]
+        self._lap_at, self._lap_hits, self._hits = 0.0, 0, 0
+
+    @property
+    def stages(self) -> list[tuple[str, float, int]]:
+        """[(lớp, giây, số giá trị che / cho phép)] theo thứ tự chạy, cộng qua mọi đoạn chữ của request."""
+        return [(name, seconds, hits) for name, (seconds, hits) in self._stages.items()]
+
+    def _lap(self, stage: str | None):
+        """Kết thúc lớp đang chạy trên đoạn chữ hiện tại; stage None = bỏ phần thời gian này."""
+        now = time.monotonic()
+        if stage:
+            entry = self._stages.setdefault(stage, [0.0, 0])
+            entry[0] += now - self._lap_at
+            entry[1] += self._hits - self._lap_hits
+        self._lap_at, self._lap_hits = now, self._hits
 
     @property
     def findings(self) -> list[dict]:
@@ -250,7 +292,9 @@ class MaskSession:
         action (masked / allowed), placeholder, record (bảng:khoá, chỉ với dictionary), count, fields."""
         return [dict(f, fields=list(f["fields"])) for f in self._findings.values()]
 
-    def _token(self, label: str, canonical: str, original: str, method: str, rule: str) -> str:
+    def _token(self, label: str, canonical: str, original: str, method: str, rule: str,
+               score: float | None = None) -> str:
+        self._hits += 1
         allowed = label in self.allow
         if allowed:
             self.allowed[label] += 1
@@ -269,6 +313,8 @@ class MaskSession:
             "record": canonical if method == "dictionary" else None,
             "count": 0, "fields": {}})
         finding["count"] += 1
+        if score is not None:  # NER: confidence cao nhất của model, để chỉnh ner_min_score trên trang Traces
+            finding["score"] = max(score, finding.get("score") or 0.0)
         if self._field and len(finding["fields"]) < 20:
             finding["fields"][self._field] = None  # dict giữ thứ tự, không trùng
         return token
@@ -284,30 +330,120 @@ class MaskSession:
         return text if masked == plain else masked
 
     def _mask(self, text: str) -> str:
+        tokens: list[str] = []
+        self.texts += 1
+        self._lap(None)
+
+        def protect(token: str) -> str:
+            if SENTINEL_BASE + len(tokens) > SENTINEL_MAX:
+                raise ValueError("quá nhiều giá trị cần che trong một đoạn chữ")
+            tokens.append(token)
+            return chr(SENTINEL_BASE + len(tokens) - 1)
+
+        # Ký tự Private Use có sẵn trong chữ gốc: giữ nguyên, coi như đã xử lý.
+        text = SENTINEL.sub(lambda m: protect(m.group()), text)
         if self.det._regex:
             def dict_hit(m):
                 rec, label, column = self.det._lookup[m.group().lower()]
-                return self._token(label, rec, m.group(), "dictionary", column)
+                return protect(self._token(label, rec, m.group(), "dictionary", column))
             text = self.det._regex.sub(dict_hit, text)
-        for label, rule, rx in PATTERNS:
-            has_v = "v" in rx.groupindex
+        self._lap("dictionary")
+        for pattern in self.patterns:  # rules/regex.json, theo thứ tự trong file
+            has_v = "v" in pattern.regex.groupindex
 
-            def pat_hit(m, label=label, rule=rule, has_v=has_v):
+            def pat_hit(m, pattern=pattern, has_v=has_v):
                 raw = m.group("v") if has_v else m.group()
-                if label == "CREDIT_CARD" and not luhn_ok(raw):
+                if pattern.check == "luhn" and not luhn_ok(raw):
                     return m.group()
-                canon = raw.lower() if label == "EMAIL" else unicodedata.normalize("NFKC", raw)
-                tok = self._token(label, "pattern:" + re.sub(r"\W", "", canon), raw, "regex", rule)
+                canon = raw.lower() if pattern.canonical == "lower" else unicodedata.normalize("NFKC", raw)
+                tok = protect(self._token(pattern.label, "pattern:" + re.sub(r"\W", "", canon), raw, "regex",
+                                          pattern.rule))
                 if not has_v:
                     return tok
                 return m.group()[:m.start("v") - m.start()] + tok + m.group()[m.end("v") - m.start():]
-            text = rx.sub(pat_hit, text)
-        if NER.enabled:
-            for start, end, label, model in sorted(NER.entities(text), reverse=True):
-                raw = text[start:end]
-                canon = "ner:" + unicodedata.normalize("NFKC", raw).lower()
-                text = text[:start] + self._token(label, canon, raw, "ner", model) + text[end:]
-        return text
+            text = pattern.regex.sub(pat_hit, text)
+        self._lap("regex")
+        text = self._names_and_ner(text, tokens, protect)
+        self._lap("names")
+        return SENTINEL.sub(lambda m: tokens[ord(m.group()) - SENTINEL_BASE], text)
+
+    def _ner_spans(self, text: str, tokens: list[str]) -> list[tuple[int, int, str, float, str]]:
+        """Span NER (start, end, nhãn, điểm, model) trên `text`, bỏ span chạm vào phần đã xử lý.
+
+        NER nhận chữ đã thay ký tự đánh dấu bằng placeholder / giá trị được cho phép (đúng như sẽ gửi đi),
+        nên vị trí phải đổi ngược về `text`."""
+        if not NER.enabled or not any(c.isalpha() for c in SENTINEL.sub("", text)):
+            return []
+        parts, origin = [], []  # origin[i]: vị trí trong text của ký tự i trong chữ gửi NER, -1 = đã xử lý
+        for i, ch in enumerate(text):
+            if SENTINEL_BASE <= ord(ch) <= SENTINEL_MAX:
+                token = tokens[ord(ch) - SENTINEL_BASE]
+                parts.append(token)
+                origin.extend([-1] * len(token))
+            else:
+                parts.append(ch)
+                origin.append(i)
+        model, found = timed(NER, "".join(parts), self.ner_stats)
+        spans = []
+        for start, end, label, score in found:
+            where = origin[start:end]
+            if score < self.detection["ner_min_score"] or -1 in where:
+                continue
+            snapped = names.snap(text, where[0], where[-1] + 1)
+            if not snapped:
+                continue
+            start, end = snapped
+            if label == "PERSON_NAME":
+                # Chữ Latin viết thường toàn bộ (self, khách hàng...) gần như luôn là nhận nhầm, nhất là trong code.
+                # Tên viết thường ("gửi cho hiển") là giới hạn đã biết, NER cũng không bắt được.
+                if not names.CJK.search(text, start, end) and not any(c.isupper() for c in text[start:end]):
+                    continue
+                trimmed = self.name_rules.trim_person(text, start, end)
+                if not trimmed:
+                    continue
+                start, end = trimmed
+            spans.append((start, end, label, score, model))
+        return spans
+
+    def _names_and_ner(self, text: str, tokens: list[str], protect) -> str:
+        """Ứng viên tên (rule, names.py) và span NER, gộp lại rồi che."""
+        ner = self._ner_spans(text, tokens)
+        self._lap("ner" if NER.enabled else None)
+        hits = []  # (start, end, nhãn, phương pháp, rule, confidence của NER hoặc None)
+        for c in self.name_rules.candidates(text):
+            if c.sure:
+                hits.append((c.start, c.end, "PERSON_NAME", "regex", c.rule, None))
+                self.name_stats["masked"] += 1
+            elif not NER.enabled:  # rule dự phòng, không có NER để quyết: che (fail closed)
+                hits.append((c.start, c.end, "PERSON_NAME", "regex", c.rule, None))
+                self.name_stats["masked_without_ner"] += 1
+            else:  # NER đã chạy trên cả đoạn: nó thấy tên ở đây thì span của nó được che ở dưới
+                self.name_stats["left_to_ner"] += 1
+        hits += [(s, e, label, "ner", model, score) for s, e, label, score, model in ner]
+        if not hits:
+            return text
+        # Span chồng nhau gộp thành một (che phần hợp), nhãn / phương pháp theo span dài nhất.
+        hits.sort(key=lambda h: (h[0], -h[1]))
+        groups = []
+        for hit in hits:
+            if groups and hit[0] < groups[-1][1]:
+                start, end, best = groups[-1]
+                groups[-1] = (start, max(end, hit[1]), max(best, hit, key=lambda h: h[1] - h[0]))
+            else:
+                groups.append((hit[0], hit[1], hit))
+        keys = [re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text[start:end]).lower()) for start, end, _ in groups]
+        self._full_names.update(k for k, (_, _, hit) in zip(keys, groups) if hit[2] == "PERSON_NAME" and " " in k)
+        out, pos = [], 0  # trái sang phải, để placeholder được đánh số theo thứ tự xuất hiện
+        for key, (start, end, (_, _, label, method, rule, score)) in zip(keys, groups):
+            raw = text[start:end]
+            if label == "PERSON_NAME" and " " not in key:
+                # Tên rút gọn ("Hiển") của đúng một tên đầy đủ trong request ("Nguyễn Chí Hiển"): cùng placeholder.
+                full = [name for name in self._full_names if name.rsplit(" ", 1)[-1] == key]
+                key = full[0] if len(full) == 1 else key
+            canon = ("name:" if label == "PERSON_NAME" else "ner:") + key
+            out += [text[pos:start], protect(self._token(label, canon, raw, method, rule, score))]
+            pos = end
+        return "".join(out) + text[pos:]
 
     def mask_fields(self, body: dict, fields) -> dict:
         """Che các trường top-level `fields` của body, ví dụ system/messages (Anthropic,

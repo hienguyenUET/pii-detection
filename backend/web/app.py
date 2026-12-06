@@ -12,7 +12,8 @@ Trang Traces (chỉ admin) cũng lấy từ proxy (GET /internal/traces): backen
 
 Lịch sử hội thoại nằm trong history/chat.db (web/history.py). Mỗi lượt chat, backend lấy lịch sử
 từ đó (bản gốc) rồi gửi cả hội thoại cho proxy; proxy che và gửi kèm câu hỏi đã che ở đầu luồng SSE
-(event dept.masked) để backend lưu và trả cho giao diện, vì giao diện chỉ hiện bản đã che.
+(event dept.masked) để backend lưu cạnh bản gốc. Giao diện hiện bản gốc cho chính chủ hội thoại (câu
+người dùng đã gõ); bản đã che chỉ nằm trong history/chat.db và trace của proxy.
 
 Biến môi trường: WEB_HOST (127.0.0.1), WEB_PORT (8000), PROXY_URL (http://127.0.0.1:8080),
 WEB_SERVICE_TOKEN_FILE (mdm/tokens/web.token), POLICY_FILE (../network/proxy/policy.json, để lấy
@@ -467,7 +468,7 @@ class WebApp:
         self.http.reply_raw(status, body)
 
     def conversations(self, username, path, method):
-        """Lịch sử của chính tài khoản đang đăng nhập; không bao giờ trả bản gốc của tin nhắn."""
+        """Lịch sử của chính tài khoản đang đăng nhập: bản gốc câu hỏi và tệp; không trả bản đã che."""
         with history.connect(self.chat_db) as db:
             if path == '/api/conversations' and method == 'GET':
                 return self.respond(200, {'conversations': history.conversations(db, username)})
@@ -481,13 +482,13 @@ class WebApp:
                     history.delete(db, username, route[1])
                     return self.respond(200, {})
             if (route := ATTACHMENT_ROUTE.fullmatch(path)) and method == 'GET':
-                # Đúng thứ đã gửi lên provider: tệp chữ là bản đã che, ảnh / PDF là tệp gốc (proxy không quét).
+                # Tệp gốc người dùng đã tải lên (tệp chữ gửi provider là bản đã che, ảnh / PDF là chính tệp này).
                 row = history.attachment(db, username, int(route[1]))
                 require(row is not None, 404, 'notFound')
                 if row['kind'] == 'text':
-                    return self.http.reply_file('text/plain; charset=utf-8', row['masked_content'].encode(),
-                                                row['masked_name'])
-                return self.http.reply_file(row['media_type'], row['original_content'], row['masked_name'],
+                    return self.http.reply_file('text/plain; charset=utf-8', row['original_content'],
+                                                row['original_name'])
+                return self.http.reply_file(row['media_type'], row['original_content'], row['original_name'],
                                             inline=row['kind'] == 'image')
             if (route := BOOKMARK_ROUTE.fullmatch(path)) and method == 'PUT':
                 bookmarked = self.read_json().get('bookmarked')

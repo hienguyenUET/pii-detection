@@ -8,15 +8,15 @@ Vì khác file nên SQLite không ràng buộc được conversations.username v
 thì web/app.py tự cập nhật ở đây.
 
 Mỗi tin nhắn có hai bản:
-  - original_content: câu người dùng gõ (chưa che) hoặc câu trả lời provider gửi về. Chỉ dành cho
-    giao diện log sau này; API của web UI không bao giờ trả cột này.
-  - masked_content: câu đúng như proxy gửi lên provider (đã che theo policy phòng ban). Giao diện hội thoại
-    chỉ hiện bản này. Câu trả lời không được bỏ che nên hai bản của assistant giống nhau.
+  - original_content: câu người dùng gõ (chưa che) hoặc câu trả lời provider gửi về. Giao diện hội thoại hiện
+    bản này cho chính chủ hội thoại: người dùng thấy lại đúng câu mình đã gõ.
+  - masked_content: câu đúng như proxy gửi lên provider (đã che theo policy phòng ban), giữ để đối chiếu,
+    API của web UI không trả. Câu trả lời không được bỏ che nên hai bản của assistant giống nhau.
 Khi gửi lại lịch sử cho model, backend dùng original_content để proxy che lại cả hội thoại trong một lần:
 placeholder được đánh số theo thứ tự xuất hiện, nên các câu cũ giữ đúng số như bản đã che đã lưu.
 
-Tệp đính kèm (bảng attachments) cũng giữ hai bản: tên và nội dung gốc, tên đã che và (với tệp chữ) nội dung
-đã che. Ảnh và PDF được gửi nguyên lên provider vì proxy không quét được, nên không có bản che nội dung.
+Tệp đính kèm (bảng attachments) cũng giữ hai bản: tên và nội dung gốc (giao diện hiện / tải bản này), tên đã
+che và (với tệp chữ) nội dung đã che. Ảnh và PDF được gửi nguyên lên provider vì proxy không quét được, nên không có bản che nội dung.
 
 WEB_CHAT_RETENTION_DAYS: số ngày giữ hội thoại kể từ lần cập nhật cuối; 0 (mặc định) = giữ mãi.
 """
@@ -36,7 +36,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
     id          TEXT PRIMARY KEY,           -- ngẫu nhiên, không đoán được
     username    TEXT NOT NULL,              -- chủ hội thoại = users.username
-    title       TEXT NOT NULL,              -- lấy từ bản đã che của câu hỏi đầu
+    title       TEXT NOT NULL,              -- lấy từ câu hỏi đầu (bản gốc)
     created_at  INTEGER NOT NULL,           -- epoch ms
     updated_at  INTEGER NOT NULL
 );
@@ -118,8 +118,8 @@ def owned(db, username: str, conversation_id: str):
 
 
 def public_attachment(row) -> dict:
-    """Tệp đính kèm cho giao diện: tên đã che, không có nội dung (tải riêng qua attachment())."""
-    return {'id': row['id'], 'name': row['masked_name'], 'kind': row['kind'],
+    """Tệp đính kèm cho giao diện: tên gốc, không có nội dung (tải riêng qua attachment())."""
+    return {'id': row['id'], 'name': row['original_name'], 'kind': row['kind'],
             'media_type': row['media_type'], 'size': row['size']}
 
 
@@ -133,9 +133,9 @@ def attachments_of(db, conversation_id: str, columns: str) -> dict[int, list]:
 
 
 def messages(db, conversation_id: str) -> list[dict]:
-    """Tin nhắn cho giao diện: chỉ bản đã che."""
-    files = attachments_of(db, conversation_id, 'a.id, a.kind, a.media_type, a.size, a.masked_name')
-    rows = db.execute('SELECT id, role, masked_content AS content, model, effort, status, bookmarked, created_at '
+    """Tin nhắn cho giao diện: bản gốc người dùng đã gõ (bản đã che không trả ra ngoài)."""
+    files = attachments_of(db, conversation_id, 'a.id, a.kind, a.media_type, a.size, a.original_name')
+    rows = db.execute('SELECT id, role, original_content AS content, model, effort, status, bookmarked, created_at '
                       'FROM messages WHERE conversation_id = ? ORDER BY id', (conversation_id,))
     return [{**dict(row), 'bookmarked': bool(row['bookmarked']),
              'attachments': [public_attachment(item) for item in files.get(row['id'], [])]} for row in rows]
@@ -158,8 +158,8 @@ def model_history(db, conversation_id: str) -> list[dict]:
 
 
 def attachment(db, username: str, attachment_id: int):
-    """Một tệp của chính tài khoản: kind, media_type, masked_name, original_content, masked_content."""
-    return db.execute('SELECT a.kind, a.media_type, a.masked_name, a.original_content, a.masked_content '
+    """Một tệp của chính tài khoản: kind, media_type, original_name, original_content."""
+    return db.execute('SELECT a.kind, a.media_type, a.original_name, a.original_content '
                       'FROM attachments a JOIN messages m ON m.id = a.message_id '
                       'JOIN conversations c ON c.id = m.conversation_id WHERE a.id = ? AND c.username = ?',
                       (attachment_id, username)).fetchone()
@@ -204,7 +204,7 @@ class Turn:
         with connect(self.path) as db:
             if self.created:
                 self.conversation_id = secrets.token_urlsafe(18)
-                title = title_of(masked_question or ' '.join(name for name, _ in masked_files))
+                title = title_of(self.question or ' '.join(item['name'] for item in self.attachments))
                 db.execute('INSERT INTO conversations VALUES (?, ?, ?, ?, ?)',
                            (self.conversation_id, self.username, title, now, now))
             else:
@@ -223,10 +223,10 @@ class Turn:
                     'original_content, masked_content) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
                     (self.question_id, item['kind'], item['media_type'], len(item['data']), item['name'],
                      masked_name, item['data'], masked_text)).lastrowid
-                files.append({'id': file_id, 'name': masked_name, 'kind': item['kind'],
+                files.append({'id': file_id, 'name': item['name'], 'kind': item['kind'],
                               'media_type': item['media_type'], 'size': len(item['data'])})
         return {'type': 'dept.turn', 'conversation': {'id': self.conversation_id, 'title': title, 'updated_at': now},
-                'question': {'id': self.question_id, 'content': masked_question, 'created_at': now,
+                'question': {'id': self.question_id, 'content': self.question, 'created_at': now,
                              'attachments': files}}
 
     def finish(self, answer: str, status: str) -> None:

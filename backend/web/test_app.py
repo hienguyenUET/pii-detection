@@ -19,6 +19,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'network'))
 from proxy import reverse_proxy as proxy  # noqa: E402
+import detector  # noqa: E402  (module proxy dùng: reverse_proxy thêm network/proxy vào sys.path)
+from ner_client import NerClient  # noqa: E402
 from web import app as web  # noqa: E402
 from web import history  # noqa: E402
 from web.auth import USERS_SCHEMA, hash_password  # noqa: E402
@@ -113,6 +115,8 @@ class WebTests(unittest.TestCase):
         resources.enter_context(patch.multiple(proxy, DB_FILE=cls.db, AUDIT_LOG=cls.tmp / 'audit.jsonl',
                                                DEVICES_FILE=cls.inventory))
         resources.enter_context(patch.object(proxy.traces, 'TRACE_DB', cls.tmp / 'traces.db'))
+        # PROXY_NER_URL trong network/.env hoặc shell không được làm đổi kết quả test.
+        resources.enter_context(patch.object(detector, 'NER', NerClient(None)))
         cls.proxy_server = cls.start_server(resources, proxy.Handler)
         resources.enter_context(patch.multiple(web, DB_FILE=cls.db, SERVICE_TOKEN_FILE=token_file,
                                                PROXY_URL=f'http://127.0.0.1:{cls.proxy_server.server_port}'))
@@ -276,7 +280,7 @@ class WebTests(unittest.TestCase):
                         self.assertIsNone(response.getheader('Set-Cookie'))
                         self.assertEqual(response.readline(), b'event: dept.turn\n')
                         turn = json.loads(response.readline().removeprefix(b'data: '))
-                        self.assertIn('[EMAIL_', turn['question']['content'])
+                        self.assertEqual(turn['question']['content'], 'Email test@example.com')  # bản gốc
                         self.assertEqual(response.readline(), b'\n')
                         event = json.loads(response.readline().removeprefix(b'data: '))
                         payload = event['payload']
@@ -404,16 +408,19 @@ class WebTests(unittest.TestCase):
             models = self.request('GET', '/api/models', cookie=cookie)[1]['models']
             self.assertTrue(all(model['available'] for model in models))
 
-    def test_history_stores_original_and_shows_masked(self):
+    def test_history_shows_original_and_stores_masked(self):
         cookie = self.login('hr1')
         status, events = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Email test@example.com'})
         self.assertEqual(status, 200, events)
         turn = events[0]
         self.assertEqual(turn['type'], 'dept.turn')
-        first_masked = turn['question']['content']
+        # Giao diện nhận lại đúng câu người dùng gõ; provider chỉ nhận bản đã che (lưu riêng trong chat.db).
+        self.assertEqual(turn['question']['content'], 'Email test@example.com')
+        self.assertEqual(turn['conversation']['title'], 'Email test@example.com')
+        first_masked = self.payload(events)['input'][0]['content']
         self.assertNotIn('test@example.com', first_masked)
+        self.assertEqual(self.stored("SELECT masked_content FROM messages WHERE role = 'user'"), [(first_masked,)])
         conversation_id = turn['conversation']['id']
-        self.assertEqual(turn['conversation']['title'], first_masked)
 
         status, events = self.chat(cookie, {'model': 'gpt-5.5', 'conversation_id': conversation_id,
                                             'content': 'Gửi test@example.com và b@example.com'})
@@ -423,7 +430,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual([m['role'] for m in sent], ['user', 'assistant', 'user'])
         self.assertEqual(sent[0]['content'], first_masked)
         self.assertEqual(sent[1]['content'], 'Trả lời')
-        self.assertEqual(sent[2]['content'], events[0]['question']['content'])
+        self.assertEqual(events[0]['question']['content'], 'Gửi test@example.com và b@example.com')
         self.assertNotIn('example.com', json.dumps(sent))
 
         status, result, _ = self.request('GET', '/api/conversations', cookie=cookie)
@@ -432,13 +439,15 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([(m['role'], m['status']) for m in result['messages']],
                          [('user', 'complete'), ('assistant', 'complete')] * 2)
-        self.assertNotIn('example.com', json.dumps(result))
-        self.assertNotIn('original_content', json.dumps(result))
+        self.assertEqual([m['content'] for m in result['messages'] if m['role'] == 'user'],
+                         ['Email test@example.com', 'Gửi test@example.com và b@example.com'])
+        self.assertNotIn('[EMAIL_', json.dumps(result))
+        self.assertNotIn('masked_content', json.dumps(result))
         self.assertEqual(self.stored("SELECT original_content FROM messages WHERE role = 'user' ORDER BY id"),
                          [('Email test@example.com',), ('Gửi test@example.com và b@example.com',)])
         self.assertEqual(result['messages'][1]['model'], 'gpt-5.5')
 
-    def test_attachments_are_masked_stored_and_resent(self):
+    def test_attachments_are_masked_for_provider_and_shown_original(self):
         cookie = self.login('hr1')
         csv = 'Tên,Email\nAn,an@example.com\n'
         status, events = self.chat(cookie, {'model': 'claude-sonnet-4-6', 'content': 'Tóm tắt', 'attachments': [
@@ -447,7 +456,7 @@ class WebTests(unittest.TestCase):
         question = events[0]['question']
         self.assertEqual(question['content'], 'Tóm tắt')
         text_file, image = question['attachments']
-        self.assertNotIn('example.com', text_file['name'])
+        self.assertEqual(text_file['name'], 'khach test@example.com.csv')  # giao diện thấy tên gốc
         self.assertEqual((text_file['kind'], image['name'], image['kind'], image['media_type'], image['size']),
                          ('text', 'scan.png', 'image', 'image/png', len(PNG)))
         # Anthropic: tên tệp + nội dung tệp chữ là khối chữ (đã che), ảnh gửi nguyên, câu hỏi ở cuối.
@@ -461,7 +470,9 @@ class WebTests(unittest.TestCase):
 
         status, body, headers = self.download(f"/api/attachments/{text_file['id']}", cookie)
         self.assertEqual((status, headers.get_content_type()), (200, 'text/plain'))
-        self.assertEqual(body.decode(), sent[1]['text'])
+        self.assertEqual(body.decode(), csv)  # tải về tệp gốc; provider nhận bản đã che
+        self.assertNotIn('example.com', sent[1]['text'])
+        self.assertIn('khach', headers['Content-Disposition'])
         self.assertTrue(headers['Content-Disposition'].startswith('attachment;'))
         status, body, headers = self.download(f"/api/attachments/{image['id']}", cookie)
         self.assertEqual((status, body, headers['Content-Type']), (200, PNG, 'image/png'))
@@ -481,7 +492,7 @@ class WebTests(unittest.TestCase):
         status, result, _ = self.request('GET', f"/api/conversations/{events[0]['conversation']['id']}", cookie=cookie)
         self.assertEqual(result['messages'][0]['attachments'], question['attachments'])
         self.assertEqual(result['messages'][2]['attachments'], [])
-        self.assertNotIn('example.com', json.dumps(result))
+        self.assertNotIn('[EMAIL_', json.dumps(result))  # lịch sử hiện tên gốc, không phải bản đã che
 
     def test_attachment_checks(self):
         cookie = self.login('hr1')
@@ -556,14 +567,16 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.stored('SELECT COUNT(*) FROM messages'), [(0,)])
         self.assertEqual(self.request('GET', f'/api/conversations/{conversation_id}', cookie=cookie)[0], 404)
 
-    def test_dry_run_stream_also_reports_masked_question(self):
+    def test_dry_run_stream_also_saves_masked_question(self):
         cookie = self.login('hr1')
         for provider, model in [('openai', 'gpt-5.5'), ('anthropic', 'claude-sonnet-4-6')]:
             with self.subTest(provider=provider), patch.dict(proxy.PROVIDERS, {
                     provider: {**proxy.PROVIDERS[provider], 'dry_run': True}}):
                 status, events = self.chat(cookie, {'model': model, 'content': 'Email test@example.com'})
                 self.assertEqual(status, 200, events)
-                self.assertIn('[EMAIL_', events[0]['question']['content'])
+                self.assertEqual(events[0]['question']['content'], 'Email test@example.com')
+        self.assertTrue(all('[EMAIL_' in text for text, in
+                            self.stored("SELECT masked_content FROM messages WHERE role = 'user'")))
         answers = self.stored("SELECT masked_content FROM messages WHERE role = 'assistant'")
         self.assertEqual(len(answers), 2)
         self.assertTrue(all(text.startswith('[DRY-RUN]') for text, in answers))
@@ -713,9 +726,18 @@ class WebTests(unittest.TestCase):
         self.assertIn('200', trace['response']['status_line'])
         self.assertIn('event: dept.masked', trace['response']['body'])
         self.assertIn('response.output_text.delta', trace['response']['body'])
-        self.assertEqual([span['name'] for span in trace['spans']],
-                         ['proxy', 'authenticate', 'policy', 'mask', 'upstream', 'response'])
+        self.assertEqual([(span['name'], span['depth']) for span in trace['spans']],
+                         [('proxy', 0), ('authenticate', 1), ('policy', 1), ('mask', 1), ('prepare', 2),
+                          ('dictionary', 2), ('regex', 2), ('names', 2), ('upstream', 1), ('response', 1)])
         self.assertEqual(trace['spans'][3]['attributes']['methods'], {'regex': 1})
+        # Bước con của mask: nối tiếp nhau, nằm trong span mask, lớp regex tìm được email.
+        mask, steps = trace['spans'][3], trace['spans'][4:8]
+        for before, after in zip(steps, steps[1:]):
+            self.assertAlmostEqual(before['start_ms'] + before['duration_ms'], after['start_ms'], delta=0.2)
+        self.assertGreaterEqual(steps[0]['start_ms'], mask['start_ms'])
+        self.assertLessEqual(steps[-1]['start_ms'] + steps[-1]['duration_ms'], mask['start_ms'] + mask['duration_ms'] + 0.2)
+        # 2 đoạn chữ: instructions của web + câu hỏi.
+        self.assertEqual(steps[2]['attributes'], {'aggregated': True, 'texts': 2, 'hits': 1})
 
         trace = self.request('GET', f"/api/traces/{blocked['id']}", cookie=admin)[1]['trace']
         self.assertNotIn('4111', json.dumps(trace))

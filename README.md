@@ -21,11 +21,14 @@ Ba phần khởi tạo riêng: proxy và firewall (`network/`), web backend (`ba
 ```
 
 ```
-docker-compose.yml       môi trường cách ly: proxy, firewall, backend, frontend + 11 laptop giả lập
+docker-compose.yml       môi trường cách ly: proxy, NER, firewall, backend, frontend + 11 laptop giả lập
 
 network/                 proxy và firewall, chỉ dùng thư viện chuẩn; là phần duy nhất ra được internet (chỉ proxy giữ key tổ chức)
   proxy/reverse_proxy.py   reverse proxy: xác thực, policy, che, đổi key, audit log, trace
-  proxy/detector.py        bộ phát hiện + che (dictionary, regex; NER mới có chỗ gắn)
+  proxy/detector.py        bộ phát hiện + che (dictionary, regex, ứng viên tên, NER)
+  proxy/names.py           ứng viên tên người: rule chung (regex + ngữ cảnh, không chấm điểm), không cần tên có trong data
+  proxy/rules/             rule tuỳ chỉnh, sửa là có hiệu lực: regex.json, names.json, dictionary.json (rules_loader.py nạp)
+  proxy/ner_client.py      gọi service NER (chỉ thư viện chuẩn), cache theo hash
   proxy/traces.py          kho trace cho trang Traces của web (logs/traces.db)
   proxy/policy.json        bộ policy riêng cho từng phòng ban
   proxy/models.json        model của giao diện web và các mức effort
@@ -36,6 +39,8 @@ network/                 proxy và firewall, chỉ dùng thư viện chuẩn; l�
   logs/traces.db           trace từng request: header, body đã che, span, phát hiện bằng gì
   logs/firewall.jsonl      log của firewall: máy nào mở / bị chặn trang nào
   Dockerfile, pyproject.toml
+  ner/                     service NER riêng (uv project + Dockerfile riêng, dùng gliner2 + torch): nhận chữ chưa che,
+                           trả vị trí tên người / địa chỉ kèm điểm; chỉ proxy gọi được
 
 backend/                 web API, dữ liệu, MDM giả lập, laptop giả lập (proxy chỉ đọc data/ và mdm/devices.json)
   web/app.py               web API: đăng nhập, quản lý người dùng, chat (gọi proxy qua HTTP, không giữ key)
@@ -92,6 +97,11 @@ cd network
 cp .env.example .env             # rồi điền ORG_OPENAI_API_KEY / ORG_ANTHROPIC_API_KEY
 uv run proxy                     # hoặc thử không key: PROXY_DRY_RUN=1 ORG_OPENAI_API_KEY=demo-only uv run proxy
 
+# Tuỳ chọn: service NER (cổng 8090). Lần đầu tải model (~1 GB) từ Hugging Face.
+# Rồi chạy proxy với PROXY_NER_URL=http://127.0.0.1:8090 (hoặc ghi vào network/.env)
+cd network/ner
+uv run server.py
+
 # Tuỳ chọn: firewall (cổng 3128), luật trong network/firewall/rules.json
 cd network
 uv run firewall
@@ -142,18 +152,19 @@ docker compose down
 
 | Service | Mạng | Có gì |
 |---|---|---|
-| `proxy` | `egress` + `office` | key tổ chức (`network/.env`), `devices.json` (chỉ hash), `policy.json`, `models.json`, data (chỉ đọc) |
+| `proxy` | `egress` + `office` + `ner` | key tổ chức (`network/.env`), `devices.json` (chỉ hash), `policy.json`, `models.json`, data (chỉ đọc) |
+| `ner` | chỉ `ner` (internal) | model NER nằm sẵn trong image (tải lúc build); nhận chữ chưa che nên chỉ proxy thấy, không ra internet, không ghi chữ ra log |
 | `firewall` | `egress` + `office` | `firewall/rules.json` (chỉ đọc); không giữ key hay token nào |
 | `backend` | `office` + `web` | service token (`backend/mdm/tokens/web.token`), data (ghi được, để quản lý tài khoản); không có key tổ chức |
 | `frontend` | `web` + `public` | chỉ file tĩnh đã build; cổng 127.0.0.1:3000 trên host |
 | `hr1`..`hr2`, `it1`..`it5`, `sales1`..`sales4` (mỗi người một laptop, tên = tài khoản) | chỉ `office`, ra web qua `firewall` (`HTTP_PROXY` / `HTTPS_PROXY`) | chỉ token của chính máy đó (`backend/mdm/tokens/<máy>.token`), data (chỉ đọc) cho `/sql`, `/csv` |
 | `init` | không có mạng | ghi `company.db` (nếu chưa có), `devices.json`, token |
 
-Mạng `office` và `web` là `internal`: không có internet. Laptop chỉ gọi được `proxy` (AI) và `firewall` (web), backend chỉ dùng `proxy` (frontend không thấy proxy). `public` chỉ để mở cổng 3000 cho trình duyệt trên host. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. Ba phòng chung một mạng: proxy biết phòng ban qua device token chứ không qua IP, và audit log ghi tài khoản (`username`) của máy gửi prompt. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.
+Mạng `office`, `web` và `ner` là `internal`: không có internet. Lần đầu `docker compose up` build image NER (tải torch bản CPU và model, vài phút, image vài GB); proxy chờ NER sẵn sàng rồi mới chạy. Laptop chỉ gọi được `proxy` (AI) và `firewall` (web), backend chỉ dùng `proxy` (frontend không thấy proxy). `public` chỉ để mở cổng 3000 cho trình duyệt trên host. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. Ba phòng chung một mạng: proxy biết phòng ban qua device token chứ không qua IP, và audit log ghi tài khoản (`username`) của máy gửi prompt. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.
 
 Thử riêng bộ detector (trong `network/`): `uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"`
 
-Proxy tự đọc `network/.env` khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run proxy`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `PROXY_DATA_DIR` (mặc định `../backend/data`), `PROXY_DEVICES_FILE` (mặc định `../backend/mdm/devices.json`), `PROXY_AUDIT_LOG` (mặc định `network/logs/audit.jsonl`), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run), `PROXY_TRACE_DB` (mặc định `network/logs/traces.db`), `PROXY_TRACE_KEEP` (số trace giữ lại, mặc định 2000, `0` = tắt trace).
+Proxy tự đọc `network/.env` khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run proxy`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `PROXY_DATA_DIR` (mặc định `../backend/data`), `PROXY_DEVICES_FILE` (mặc định `../backend/mdm/devices.json`), `PROXY_AUDIT_LOG` (mặc định `network/logs/audit.jsonl`), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run), `PROXY_TRACE_DB` (mặc định `network/logs/traces.db`), `PROXY_TRACE_KEEP` (số trace giữ lại, mặc định 2000, `0` = tắt trace), `PROXY_RULES_DIR` (mặc định `network/proxy/rules`), `PROXY_NER_URL` (service NER, bỏ trống = tắt NER), `PROXY_NER_TIMEOUT` (giây, mặc định 30). Service NER: `NER_HOST` (127.0.0.1), `NER_PORT` (8090), `NER_MODEL` (`fastino/gliner2.5-multi-v1`), `NER_MIN_SCORE` (0.3), `NER_MAX_CHARS` (200000 ký tự mỗi request).
 
 ## Web backend và proxy
 
@@ -163,15 +174,15 @@ Backend không giữ key Anthropic / OpenAI nào. Mỗi lượt chat trên web, 
 
 Lịch sử chat web nằm trong `backend/history/chat.db` (SQLite, schema trong `backend/web/history.py`): mỗi tài khoản (`users.username`) có nhiều `conversations`, mỗi hội thoại có nhiều `messages`. File này tách khỏi `data/company.db` vì hai lý do: proxy dựng lại từ điển nhận diện mỗi khi `company.db` thay đổi, và `data/` được mount vào mọi laptop trong Docker Compose, còn lịch sử chỉ chủ hội thoại được xem.
 
-Mỗi tin nhắn lưu hai bản: `original_content` (câu người dùng gõ, chưa che) và `masked_content` (đúng như proxy gửi lên provider). Giao diện và API `/api/conversations` chỉ trả bản đã che; bản gốc để dành cho giao diện log sau này. Câu trả lời không được bỏ che nên hai bản của assistant giống nhau.
+Mỗi tin nhắn lưu hai bản: `original_content` (câu người dùng gõ, chưa che) và `masked_content` (đúng như proxy gửi lên provider). Giao diện và API `/api/conversations` trả bản gốc cho chính chủ hội thoại (người dùng thấy lại đúng câu mình gõ, tiêu đề hội thoại cũng lấy từ câu gốc); bản đã che không trả ra ngoài, chỉ để đối chiếu (bản gửi provider cũng có trong trace của proxy). Hội thoại tạo trước thay đổi này giữ tiêu đề đã che. Câu trả lời không được bỏ che nên hai bản của assistant giống nhau.
 
-Mỗi lượt chat, giao diện chỉ gửi câu hỏi mới và id hội thoại. Backend lấy lịch sử (bản gốc) từ `chat.db` rồi gửi cả hội thoại cho proxy; proxy che lại toàn bộ trong một lần nên placeholder của các câu cũ giữ đúng số như bản đã lưu. Với luồng chat của web, proxy gửi trước một event SSE `dept.masked` chứa câu hỏi cuối đã che; backend lưu câu hỏi (hai bản) rồi gửi cho giao diện event `dept.turn` (id hội thoại, tiêu đề, câu hỏi đã che), sau đó chuyển tiếp câu trả lời và lưu khi luồng kết thúc (`status`: `complete`, `stopped` khi người dùng bấm dừng, `error`). Lượt lỗi trước khi có chữ nào thì không lưu. Bị proxy chặn (403) thì không lưu gì.
+Mỗi lượt chat, giao diện chỉ gửi câu hỏi mới và id hội thoại. Backend lấy lịch sử (bản gốc) từ `chat.db` rồi gửi cả hội thoại cho proxy; proxy che lại toàn bộ trong một lần nên placeholder của các câu cũ giữ đúng số như bản đã lưu. Với luồng chat của web, proxy gửi trước một event SSE `dept.masked` chứa câu hỏi cuối đã che; backend lưu câu hỏi (hai bản) rồi gửi cho giao diện event `dept.turn` (id hội thoại, tiêu đề, câu hỏi gốc), sau đó chuyển tiếp câu trả lời và lưu khi luồng kết thúc (`status`: `complete`, `stopped` khi người dùng bấm dừng, `error`). Lượt lỗi trước khi có chữ nào thì không lưu. Bị proxy chặn (403) thì không lưu gì.
 
 ### Tệp đính kèm
 
 Nút kẹp giấy trong ô soạn (hoặc kéo thả, dán) đính kèm tối đa 5 tệp mỗi câu hỏi: 10 MB mỗi tệp, 20 MB tổng. Backend nhận loại tệp theo nội dung, không theo tên:
 
-- **Tệp chữ** (UTF-8: `.txt`, `.csv`, `.md`, `.json`, code…, tối đa 2 MB): gửi lên provider như một khối chữ, proxy che như câu hỏi. Giao diện và link tải chỉ trả bản đã che.
+- **Tệp chữ** (UTF-8: `.txt`, `.csv`, `.md`, `.json`, code…, tối đa 2 MB): gửi lên provider như một khối chữ, proxy che như câu hỏi. Giao diện hiện tên gốc và link tải trả tệp gốc.
 - **Ảnh** (PNG, JPEG, GIF, WebP) và **PDF**: gửi nguyên (base64). Proxy **không** quét được nên dữ liệu trong đó không bị che; ô soạn hiện cảnh báo, và policy `allow_unscanned_files` quyết định phòng nào được gửi.
 - Loại khác (Word, Excel, zip…) bị từ chối (415).
 
@@ -211,12 +222,33 @@ Proxy bỏ credential của client (`x-api-key`, `Authorization`, `OpenAI-Organi
    - Không thêm được gì: DB đã lưu sẵn cả kanji, katakana và romaji của từng khách.
 
    Vì vậy proxy chỉ đổi katakana sang hiragana: mỗi ký tự đổi đúng thành một ký tự, không có cách đọc nào phải đoán. Việc đổi làm trên giá trị trong DB (sinh biến thể) chứ không làm trên prompt, nên vị trí che trên câu gốc không bị lệch. Test (trong `network/`): `uv run python -m unittest proxy.test_detector`.
-2. **Pattern (regex)**: email, SĐT Việt và Nhật, CCCD 12 số, My Number / CCCD đứng sau từ khoá (`マイナンバー`, `個人番号`, `CCCD`), số thẻ (kiểm Luhn), MST / `法人番号`, số tài khoản sau `STK` / `tài khoản` / `口座`, mã bưu điện `〒xxx-xxxx`. Bắt cả dữ liệu không có trong DB/CSV.
-3. **NER**: chưa triển khai. `NerLayer` trong `detector.py` là chỗ gắn mô hình (luôn trả rỗng); kết quả của nó sẽ được che và ghi phương pháp `ner` như hai lớp trên, trang Traces đã có sẵn bộ lọc.
+2. **Pattern (regex)**: email, mã khách hàng (`KH007`, `KH-120`) và mã hợp đồng (`HD2026-001`, `HĐ2025-101`), SĐT Việt và Nhật, CCCD 12 số, My Number / CCCD đứng sau từ khoá (`マイナンバー`, `個人番号`, `CCCD`), số thẻ (kiểm Luhn), MST / `法人番号`, số tài khoản sau `STK` / `tài khoản` / `口座`, mã bưu điện `〒xxx-xxxx`, địa chỉ Việt (`số 25 đường X, P. Y, Q.1`, `56 Lê Lợi, Huế`, `thôn 3, xã X, huyện Y, Z`) và Nhật (`東京都港区六本木6-10-1`, `千代田区丸の内2-7-3`, kể cả 〒 đứng trước: một placeholder). Bắt cả dữ liệu không có trong DB/CSV. Địa chỉ Việt không có từ khoá (đường / phường / quận...) thì tên đường phải có dấu, để không che nhầm `15 Pro Max, Plus`; địa chỉ không dấu, không từ khoá (`78 Bach Dang, Hai Chau`) chỉ được che nhờ dictionary hoặc NER.
+3. **Ứng viên tên người** (`proxy/names.py`, nhãn `PERSON_NAME`): bắt cả tên không có trong data và tên rút gọn ("Hiển" của Nguyễn Chí Hiển). Không chấm điểm: mỗi ứng viên khớp đúng một rule, rule **chắc chắn** thì luôn che, rule **dự phòng** thì chỉ che khi chưa bật NER (fail closed), bật NER thì để NER quyết. Cụm không khớp rule nào thì chỉ NER bắt được.
+   - chữ Latin (1–4 từ viết hoa liền nhau): `name_honorific` (chắc chắn) khi có xưng hô đứng trước (`anh`, `chị`, `khách`, `Mr.`…) hoặc từ đứng sau (`ơi`, `-san`); `name_vn` (chắc chắn) khi từ 2 từ, bắt đầu bằng họ Việt có dấu (`Nguyễn Chí Hiển`); `name_latin` (dự phòng) khi từ 2 từ, có dấu hoặc bắt đầu bằng họ Việt không dấu (`Nguyen Van Binh`). Đứng sau tên đường / số nhà (`đường Lê Lợi`, `56 Trần Hưng Đạo`) thì không phải ứng viên. Bỏ hẳn các cụm như `Hà Nội`, `Hà Lan`, `Trang chủ`.
+   - chữ Nhật (kanji / katakana / hiragana đứng ngay trước kính ngữ `さん`, `様`, `氏`, `くん`… hoặc chức danh `部長`, `社長`…): `name_jp_honorific` (chắc chắn) với từ 2 kanji hoặc katakana + kính ngữ (`中村さん`, `ヤマダ様`); `name_jp_title` (dự phòng, vì `営業部長` cũng khớp) và `name_jp_short` (dự phòng: 1 kanji hoặc hiragana + kính ngữ, `林さん`). Bỏ `お客様`, `皆さん`, `仕様`, `カスタマー様`…
 
-Mỗi lần phát hiện được ghi lại cho trace: nhãn, phương pháp (`dictionary` / `regex` / `ner`), rule (`customers.full_name` hay tên regex như `phone_vn`, `credit_card_luhn`), placeholder, trường JSON chứa nó (`messages[0].content`) và khoá bản ghi với dictionary (`customers:KH001`). Không ghi giá trị gốc.
+   Tên rút gọn trùng đúng một tên đầy đủ trong cùng request dùng chung placeholder (`Nguyễn Chí Hiển … Hiển ơi` → `[PERSON_NAME_1] … [PERSON_NAME_1] ơi`).
+4. **NER** (service `network/ner`, model `fastino/gliner2.5-multi-v1`): bật khi đặt `PROXY_NER_URL`. Chạy trên toàn bộ phần chữ còn lại (đã thay giá trị đã che bằng placeholder, đúng như sẽ gửi đi), che span tên người / địa chỉ có confidence của model `>= ner_min_score`, kể cả tên không có ngữ cảnh (`太郎に送って`). Proxy cắt xưng hô / kính ngữ ở hai đầu span (`anh Hiển` → `Hiển`, `佐藤部長` → `佐藤`), bỏ span chạm vào placeholder, bỏ danh từ chung (`khách hàng`, `お客様`) và tên chữ Latin viết thường toàn bộ (NER hay nhận nhầm `self` trong code). Kết quả được cache theo sha256 của đoạn chữ (chỉ giữ vị trí, nhãn, điểm), nên lịch sử hội thoại gửi lại mỗi lượt không phải chạy model lại. NER lỗi, quá `PROXY_NER_TIMEOUT` hay trả sai định dạng thì request bị chặn (500). Không hỏi model nhãn tổ chức: tên công ty / sản phẩm (`Docker`, `Claude Code`) có khắp nơi trong prompt của IT. Test (không cần model): `uv run python -m unittest proxy.test_names`.
+
+   Đã thử hai model trên câu tiếng Việt / Nhật: `gliner2.5-multi-v1` và `gliner2-privacy-filter-PII-multi` đều bắt được `anh Hiển`, `chị Lan`, `太郎`, `山田太郎`, nhưng bản `2.5-multi` bắt thêm địa chỉ (`25 Lý Thường Kiệt`, `東京都港区六本木1-1`) và không nhận nhầm `Hà Lan`. Model card của bản PII chỉ ghi 7 ngôn ngữ châu Âu. Khoảng 40–60 ms mỗi câu ngắn trên CPU (Apple Silicon). Chữ Nhật được tách thành từng ký tự, chữ Latin / tiếng Việt giữ nguyên từ (splitter `char` có sẵn của gliner2 cắt `Mở` thành `M` + `ở`).
+
+Mỗi lớp chỉ thấy phần chữ chưa được lớp trước xử lý: giá trị đã che hay được `allow_labels` cho gửi nguyên văn không bị lớp sau quét lại (Sale gửi nguyên `Nguyễn Văn An` thì lớp tên không che lại thành `PERSON_NAME`).
+
+Mỗi lần phát hiện được ghi lại cho trace: nhãn, phương pháp (`dictionary` / `regex` / `ner`), rule (`customers.full_name`, tên regex như `phone_vn`, `credit_card_luhn`, `name_latin`, `name_jp_honorific`, `name_honorific`, `name_jp_honorific`, hoặc tên model NER), confidence của model (`score`, chỉ với NER), placeholder, trường JSON chứa nó (`messages[0].content`) và khoá bản ghi với dictionary (`customers:KH001`). Không ghi giá trị gốc.
 
 Mọi cách viết của cùng một bản ghi đều về cùng một placeholder (`山田 太郎`, `Yamada Taro`, `ヤマダ タロウ` → `[CUSTOMER_NAME_1]`), nên model vẫn hiểu dòng nào thuộc khách nào và placeholder giữ nguyên qua các lượt hội thoại. Thinking block (Anthropic) và reasoning item (OpenAI) không bị đụng tới vì có chữ ký / mã hoá. Ảnh, file, id, tên tool cũng được giữ nguyên; `arguments` của tool call và kết quả tool thì vẫn được che. Nếu detector lỗi thì request bị chặn, không gửi đi.
+
+### Tuỳ chỉnh rule
+
+Rule của detector nằm trong `network/proxy/rules/` (Docker mount thư mục này vào proxy, chỉ đọc). Sửa file có hiệu lực ở request kế tiếp, không cần khởi động lại. Mỗi file có `_comment` giải thích các khoá.
+
+| File | Lớp | Thêm / xoá gì |
+|---|---|---|
+| `regex.json` | Pattern | Mỗi mục một regex: `label`, `rule` (tên duy nhất, hiện trong trace), `pattern` (regex Python; trong JSON viết `\\d` thay cho `\d`), tuỳ chọn `ignore_case`, `check: "luhn"`, `canonical: "lower"`, `enabled: false` (tắt mà không xoá), `note`. Chạy theo thứ tự trong file, regex hẹp (có từ khoá) đặt trước regex rộng. Nhóm `(?P<v>...)` thì chỉ che phần đó. |
+| `names.json` | Ứng viên tên | Họ Việt, xưng hô, từ đứng sau tên (`ơi`, `san`), từ chỉ địa danh, cụm không phải tên (`latin_stop`, `jp_stop`, `generic_stop`), kính ngữ / chức danh Nhật, trợ từ. Không có trọng số / điểm. |
+| `dictionary.json` | Dictionary | Từ khoá tự thêm ngoài dữ liệu DB / CSV, ví dụ tên dự án nội bộ: `label`, `rule`, `values`. Mỗi giá trị được sinh biến thể như dữ liệu trong DB (không dấu, hiragana…). Dữ liệu khách hàng / hợp đồng vẫn khai báo trong `backend/data/catalog.json`. |
+
+Nhãn mới (ví dụ `EMPLOYEE_ID`, `PROJECT_NAME`) dùng được ngay trong `allow_labels` / `block_labels` của `policy.json`; không có trong hai danh sách đó thì bị che. File sai (JSON hỏng, regex không biên dịch được, thiếu khoá, `rule` trùng, nhãn không phải CHỮ_HOA, regex khớp chuỗi rỗng) thì mọi request bị chặn (500) cho tới khi sửa lại, lỗi in ra log của proxy. Thử nhanh sau khi sửa: `uv run proxy/detector.py "câu thử"`. Test: `uv run python -m unittest proxy.test_rules`.
 
 ## Policy phòng ban
 
@@ -227,6 +259,8 @@ Mọi cách viết của cùng một bản ghi đều về cùng một placehold
 - `allow_unscanned_files`: `true` thì được gửi ảnh, PDF, tệp (base64 / URL / file id) mà proxy không quét được nên không che. Thiếu hoặc `false` thì request có tệp như vậy bị chặn (403), kể cả tệp nằm trong lịch sử. HR, IT, Sale đang để `true`, `default` để `false`. Tệp chữ đính kèm trên web không tính, vì được gửi như chữ và che như câu hỏi.
 - `allowed_paths`: path phòng đó được gọi tới proxy (`/v1/...` là Anthropic, `/openai/v1/...` là OpenAI). Bỏ hết path của một bên là phòng đó không dùng được bên đó.
 - Nhãn không nằm trong hai danh sách trên thì bị che. Phòng không có trong file dùng bộ `default`.
+- `detection` (dùng chung mọi phòng): `ner_min_score` (0.5), ngưỡng confidence của model NER, xem mục Phát hiện. Giá trị sai hoặc khoá lạ (kể cả `name_mask_score` / `name_review_score` cũ) thì mọi request bị chặn (500). Confidence của từng phát hiện NER, số ứng viên tên che theo rule / che vì chưa bật NER / để NER quyết (`name_candidates`: `masked`, `masked_without_ner`, `left_to_ner`), số đoạn NER đã chạy / lấy từ cache (`ner`) có trong trace, để chỉnh ngưỡng.
+- Tên người không có trong data mang nhãn `PERSON_NAME`, khác `CUSTOMER_NAME`: Sale cho gửi tên khách trong data nhưng `anh Hiển` vẫn bị che. Muốn cho gửi thì thêm `PERSON_NAME` vào `allow_labels`.
 
 | Phòng | Gửi nguyên văn | Chặn cả request | Path |
 |---|---|---|---|
@@ -301,7 +335,7 @@ Admin mở **Trace request** (`/traces`) trên web để xem mọi request đi q
 
 - Bộ lọc ở đầu trang dùng chung cho mọi trang con, lọc trước rồi mới tính biểu đồ / gom phiên: khoảng thời gian (1 giờ / 24 giờ / 7 ngày / 30 ngày / toàn bộ), kết quả, che dữ liệu (có che / bị chặn vì dữ liệu nhạy cảm / không phát hiện gì), phương pháp (từ điển / regex / NER), loại dữ liệu, phòng ban, nguồn, model, path. Ô tìm kiếm tìm theo id, tài khoản, path, model, câu hỏi (đã che); bật nút **tìm toàn văn** bên phải ô để tìm cả trong body request / response, công cụ và header đã lưu. Trang luôn tự tải lại mỗi 5 giây để bắt request mới (tạm dừng khi tab ẩn hoặc sau khi bấm "Tải thêm"; nút **Làm mới** tải lại ngay). Độ rộng mỗi cột thời gian tự chọn theo khoảng (tối đa 36 cột); mỗi biểu đồ có tooltip và nút xem dạng bảng.
 - Token lấy từ `usage` mà provider trả về trong phản hồi (Messages: `message_start` / `message_delta`; Responses: `response.completed`; Chat Completions: `usage` của JSON hoặc chunk cuối khi client bật `stream_options.include_usage`). Token vào luôn gồm cả phần cache; đọc cache lấy từ `cache_read_input_tokens` (Anthropic) hoặc `*_tokens_details.cached_tokens` (OpenAI), ghi cache từ `cache_creation_input_tokens` (chỉ Anthropic). Request bị chặn hay lỗi không có usage thì để trống và không tính vào tổng; dry-run không gọi provider nên ghi 0.
-- Bấm một request mở chi tiết; phím **j / k** chuyển sang request sau / trước trong danh sách đang xem (bảng Request hoặc một phiên), **Esc** đóng. Bên trái: thông tin người gửi, token (kèm cache), các bước xử lý dạng waterfall (xác thực, policy, phát hiện & che, chờ provider, trả phản hồi / dry-run) với thuộc tính của từng bước. Các tab:
+- Bấm một request mở chi tiết; phím **j / k** chuyển sang request sau / trước trong danh sách đang xem (bảng Request hoặc một phiên), **Esc** đóng. Bên trái: thông tin người gửi, token (kèm cache), các bước xử lý dạng graph (xác thực → policy → phát hiện & che → chờ provider → trả phản hồi / dry-run; mũi tên = chạy sau, khung "Song song" = các bước chồng thời gian, bước con nằm trong bước cha) với thuộc tính của từng bước. Bước phát hiện & che có các bước con: nạp rule & từ điển → từ điển → regex → NER (khi bật) → ứng viên tên & gộp kết quả; mỗi lớp chạy lần lượt trên từng đoạn chữ nên thời gian là tổng qua mọi đoạn. Hiện proxy chạy mọi bước nối tiếp nên graph là một chuỗi; nhánh song song chỉ hiện khi hai bước thật sự chồng thời gian. Các tab:
   - **Hội thoại**: system + các lượt + câu trả lời ghép từ SSE, kể cả lời gọi công cụ (`tool_use`, `tool_calls`, `function_call`) và kết quả công cụ; placeholder tô màu theo phương pháp phát hiện. Nút chọn cách hiển thị (trình duyệt nhớ lựa chọn): **Plain** (chữ nguyên văn), **Markdown** (dựng tiêu đề, danh sách, bảng, code; không chạy HTML và không tải ảnh từ ngoài, placeholder vẫn được tô) và **JSON** (đúng phần JSON của từng lượt trong body request; câu trả lời là body JSON của provider, hoặc phần ghép từ luồng SSE).
   - **So sánh**: diff có cấu trúc với request trước của cùng người gửi tới cùng path (như "Structural diff" của claude-tap): tham số đổi (model, `max_tokens`…), system prompt (tô từng từ thêm / bỏ; tiếng Nhật theo từng ký tự), tin nhắn (số tin nhắn giống nhau ở đầu, tin nhắn thêm / bỏ / sửa), công cụ thêm / bỏ / đổi, token vào trước → sau. Nút mở request trước đó.
   - **Công cụ**: các công cụ khai báo trong request (tên, mô tả, schema tham số; công cụ có sẵn như `web_search` được đánh dấu).
@@ -314,9 +348,11 @@ Trace nằm trong `network/logs/traces.db` (`network/proxy/traces.py`), giữ 20
 ## Giới hạn
 
 - Firewall chỉ có trong môi trường Docker Compose (mạng `internal` + service `firewall`). Chạy bằng uv trên máy thật thì laptop vẫn gọi thẳng được `api.anthropic.com` / `claude.ai`; thực tế còn phải chặn ở firewall của công ty / MDM, và proxy phải chạy HTTPS.
-- Dictionary chỉ khớp nguyên chuỗi: "chị Trang", "anh An", chỉ họ hoặc chỉ tên kiểu Nhật (`山田さん`, `ハナコさん`, `やまださん`), hay số tiền viết "1,25 tỷ" sẽ lọt. Pattern chỉ bù được email/SĐT/số giấy tờ. Tên người Nhật không có trong DB/CSV (ví dụ `中村さん`) không bị phát hiện.
+- Tên viết thường không có ngữ cảnh (`gửi cho hiển`) lọt: không phải ứng viên của regex, và NER cũng không bắt (đã thử). Tên tiếng Việt / romaji một từ không có xưng hô (`Hiển gọi chưa?`, `hôm nay Lan gửi`), tên Tây không có xưng hô (`Michael Johnson`) và tên Nhật không có kính ngữ chỉ NER bắt được. Không bật NER thì các trường hợp này lọt. Ngược lại, xưng hô đứng trước một từ viết hoa luôn bị coi là tên, kể cả khi NER bật (`em Google giúp` → che `Google`).
+- Regex tên bắt dư: tên đường mang tên người không có `đường` / số nhà đứng trước (`Trần Hưng Đạo`), tên công ty hai từ có họ Việt, quận / huyện (`Hoàn Kiếm`, khi chưa bật NER) có thể bị che thành `PERSON_NAME`. Tên nhân viên cũng bị che như tên khách.
+- Số tiền viết "1,25 tỷ" lọt.
 - File đính kèm dạng PDF/ảnh (base64) không được quét. Chỉ chặn được theo phòng ban (`allow_unscanned_files`). Word / Excel chưa được đọc thành chữ nên web từ chối.
-- Chưa có lớp NER: tên viết tự do không có trong DB/CSV chỉ được phát hiện khi gắn mô hình vào `NerLayer`.
+- NER chạy trên mọi đoạn chữ mới của request (lịch sử đã có trong cache thì bỏ qua). Context dài (Claude Code gửi cả file, kết quả tool) sẽ chậm; chưa có giới hạn ký tự theo phòng ban hay bộ lọc trước NER. Service NER trả 413 khi một request quá `NER_MAX_CHARS`, và proxy chặn request đó.
 - Câu trả lời trả về vẫn chứa placeholder, proxy không đổi ngược lại thành giá trị thật.
 - Placeholder được đánh số theo thứ tự xuất hiện trong từng request, nên chỉ nhất quán giữa các lượt khi client gửi lại toàn bộ hội thoại (như `client/chat.py` và web backend). Đổi `allow_labels` của phòng ban giữa chừng có thể làm số của câu cũ khác với bản đã che đã lưu trong lịch sử web. Nếu dùng hội thoại lưu phía OpenAI (`previous_response_id`, `conversation`) thì `[CUSTOMER_NAME_1]` ở lượt mới có thể là người khác với lượt trước.
 - Phần tóm tắt trong reasoning item của OpenAI được gửi lại nguyên văn (giống thinking block của Anthropic).

@@ -1,0 +1,18 @@
+{
+  "_comment": [
+    "Từ khoá tự thêm cho lớp dictionary (ngoài dữ liệu khách hàng / hợp đồng lấy từ DB và CSV theo backend/data/catalog.json).",
+    "Mỗi mục: label (nhãn, CHỮ_HOA, dùng trong policy.json allow_labels / block_labels), rule (tên duy nhất, hiện trong trace là dictionary.json:<rule>), values (các giá trị cần che).",
+    "Mỗi giá trị được sinh biến thể như dữ liệu trong DB: không dấu, không phân biệt hoa thường, katakana -> hiragana / half-width. Cùng một giá trị luôn ra cùng một placeholder.",
+    "Tuỳ chọn: enabled (false = tắt mà không xoá), note (ghi chú).",
+    "Sửa file có hiệu lực ở request kế tiếp. File sai thì mọi request bị chặn (500) cho tới khi sửa lại."
+  ],
+  "terms": [
+    {
+      "label": "PROJECT_NAME",
+      "rule": "project_codes",
+      "values": ["Dự án Phượng Hoàng", "Project Phoenix", "フェニックス計画"],
+      "enabled": false,
+      "note": "Ví dụ: tên dự án nội bộ chưa công bố. Đổi enabled thành true để bật."
+    }
+  ]
+}

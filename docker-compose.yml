@@ -70,11 +70,13 @@ services:
       PROXY_PORT: "8080"
       PROXY_DATA_DIR: /srv/data
       PROXY_DEVICES_FILE: /srv/mdm/devices.json
+      PROXY_NER_URL: http://ner:8090  # NER lỗi / không trả lời -> proxy chặn request (fail closed)
     volumes:
       - ./backend/data:/srv/data:ro  # từ điển che + bảng users của backend, proxy chỉ đọc
       - ./network/logs:/app/logs
       - ./network/proxy/policy.json:/app/proxy/policy.json:ro
       - ./network/proxy/models.json:/app/proxy/models.json:ro  # danh sách model của web, sửa là có hiệu lực
+      - ./network/proxy/rules:/app/proxy/rules:ro  # rule regex / tên / dictionary tuỳ chỉnh, sửa là có hiệu lực
       - type: bind  # chỉ inventory (hash), không có token gốc
         source: ./backend/mdm/devices.json
         target: /srv/mdm/devices.json
@@ -83,7 +85,10 @@ services:
           create_host_path: false  # chưa chạy init -> báo lỗi thay vì tạo thư mục rỗng
     ports:
       - "127.0.0.1:8080:8080"  # để gọi thử từ máy host
-    networks: [egress, office]
+    networks: [egress, office, ner]
+    depends_on:
+      ner:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8080/', method='HEAD'), timeout=2)"]
       interval: 2s
@@ -92,6 +97,20 @@ services:
 
   # Lối ra web duy nhất của laptop: egress proxy chặn theo tên miền (network/firewall/forward_proxy.py).
   # Không giữ key hay token nào. Sửa network/firewall/rules.json là có hiệu lực ở kết nối kế tiếp.
+  ner:  # nhận chữ CHƯA che: chỉ proxy thấy được service này, và nó không ra được internet
+    build: ./network/ner
+    image: pii-detection-ner:local
+    environment:
+      NER_HOST: 0.0.0.0
+      NER_PORT: "8090"
+    networks: [ner]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u, json; assert json.load(u.urlopen('http://127.0.0.1:8090/healthz', timeout=2))['ready']"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 120s  # nạp model mất vài chục giây
+
   firewall:
     build: ./network
     image: pii-detection-proxy:local  # cùng image với proxy, chỉ khác command
@@ -236,3 +255,5 @@ networks:
   web:
     internal: true  # frontend <-> backend
   public: {}  # chỉ frontend, để publish cổng 3000
+  ner:
+    internal: true  # proxy <-> service NER

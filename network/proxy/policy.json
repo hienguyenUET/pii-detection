@@ -1,5 +1,9 @@
 {
   "_comment": "Mỗi phòng ban một bộ policy. allow_labels: gửi nguyên văn. block_labels: có là chặn cả request. Nhãn còn lại: che. allow_unscanned_files: true = được gửi ảnh, PDF, tệp (base64 / URL / file id) mà proxy không quét được nên không che; thiếu hoặc false = chặn cả request. allowed_paths: path được gọi tới proxy (/v1/... là Anthropic, /openai/v1/... là OpenAI); bỏ path của bên nào là phòng đó không dùng được bên đó. Phòng không có trong danh sách dùng 'default'. Sửa file có hiệu lực ngay ở request kế tiếp.",
+  "detection": {
+    "_comment": "Dùng chung mọi phòng. ner_min_score: span NER (tên người, địa chỉ) có confidence của model từ mức này thì che. Ứng viên tên người theo rule (proxy/names.py) không có điểm. Confidence của từng phát hiện NER có trong trace (findings[].score).",
+    "ner_min_score": 0.5
+  },
   "departments": {
     "HR": {
       "allow_labels": [],

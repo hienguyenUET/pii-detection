@@ -20,14 +20,14 @@ flowchart LR
     subgraph Proxy["Reverse proxy (network/)"]
         AUTH{"Xác thực<br/>device token / service token"}
         PATH{"Path được phép?"}
-        DET["Detect + mask<br/>dictionary + regex<br/>(ghi phương pháp, rule)"]
-        NER["NER<br/>chưa implement"]
+        DET["Detect + mask<br/>dictionary + regex + rule tên + NER<br/>(ghi phương pháp, rule, điểm NER)"]
         POL["Policy riêng từng phòng<br/>gửi nguyên văn / che / chặn,<br/>path được phép"]
         SWAP["Chọn bên theo path<br/>đổi sang API key<br/>của tổ chức"]
     end
 
     MDM["MDM<br/>danh sách thiết bị,<br/>device token, managed settings"]
     LOG[("Audit log<br/>chỉ ghi bản đã che")]
+    NER["Service NER (network/ner)<br/>mạng nội bộ, không ra internet,<br/>tên người / địa chỉ + điểm"]
     TRACE[("Trace store (logs/traces.db)<br/>header không token, body đã che,<br/>span, phát hiện bằng gì")]
     REJ["Từ chối 401 / 403"]
     WEB["Frontend (frontend/, nginx)<br/>đăng nhập, chat, quản lý người dùng,<br/>trace request (admin)"]
@@ -55,7 +55,7 @@ flowchart LR
     AUTH -->|"hợp lệ"| PATH
     WEB -->|"/api: đăng nhập, chat,<br/>quản lý tài khoản"| WEB_AUTH
     WEB_AUTH <-->|"xác thực và kiểm tra quyền admin"| ACCOUNTS
-    WEB_AUTH <-->|"lịch sử của chính tài khoản;<br/>giao diện chỉ nhận bản đã che"| CHATDB
+    WEB_AUTH <-->|"lịch sử của chính tài khoản;<br/>giao diện nhận bản gốc"| CHATDB
     WEB_AUTH -->|"prompt + service token<br/>+ X-Auth-User"| AUTH
     ACCOUNTS -->|"phòng ban của tài khoản web,<br/>tài khoản của laptop"| AUTH
     PATH -->|"không"| REJ
@@ -80,7 +80,7 @@ flowchart LR
 
     REJ --> LOG
     DET --> LOG
-    NER -.-> DET
+    DET <-->|"chữ chưa che / span + điểm<br/>(lỗi -> chặn)"| NER
     REJ --> TRACE
     SWAP -->|"request + response"| TRACE
     WEB_AUTH -->|"admin: /internal/traces[/id, /sessions, /export]<br/>(service token + X-Auth-User)"| TRACE

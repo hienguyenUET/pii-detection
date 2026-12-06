@@ -1,4 +1,4 @@
-// Ngăn chi tiết một trace: các bước xử lý (waterfall), hội thoại kèm lời gọi công cụ, công cụ khai báo,
+// Ngăn chi tiết một trace: các bước xử lý (graph: trước / sau / song song), hội thoại kèm lời gọi công cụ, công cụ khai báo,
 // so sánh với request trước của cùng người gửi (diff có cấu trúc như claude-tap), phát hiện, header / body.
 // Phím j / k: request sau / trước trong danh sách đang xem.
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -43,20 +43,80 @@ function Section({ title, children, aside }) {
   </Box>;
 }
 
-function Waterfall({ t, spans, selected, onSelect }) {
+// Cây span: span có depth d + 1 đứng ngay sau span depth d (tới span kế tiếp có depth <= d) là bước con của nó.
+function spanTree(spans) {
+  const root = { children: [] };
+  const stack = [];
+  spans.forEach((span, index) => {
+    while (stack.length && stack.at(-1).span.depth >= span.depth) stack.pop();
+    const node = { span, index, children: [] };
+    (stack.at(-1) || root).children.push(node);
+    stack.push(node);
+  });
+  return root.children;
+}
+
+// Các bước cùng cấp xếp thành từng chặng theo thời gian thật: bước bắt đầu trước khi chặng hiện tại kết thúc là chạy
+// song song với chặng đó, còn lại mở chặng kế tiếp (chạy sau). Dung sai cho phần làm tròn 0.1 ms của proxy.
+const OVERLAP_MS = 0.5;
+function stagesOf(nodes) {
+  const stages = [];
+  let end = -Infinity;
+  for (const node of [...nodes].sort((a, b) => a.span.start_ms - b.span.start_ms || a.index - b.index)) {
+    const { start_ms: start, duration_ms: duration } = node.span;
+    if (stages.length && start < end - OVERLAP_MS) {
+      stages.at(-1).push(node);
+      end = Math.max(end, start + duration);
+    } else {
+      stages.push([node]);
+      end = start + duration;
+    }
+  }
+  return stages;
+}
+
+function SpanStages({ nodes, ...props }) {
+  const { t } = props;
+  return <ol className="span-stages">
+    {stagesOf(nodes).map((stage, index) => <li key={stage[0].index} className="span-stage">
+      {index > 0 && <svg className="span-arrow" viewBox="0 0 12 16" aria-hidden="true">
+        <path d="M6 0v13M2 9.5 6 14l4-4.5" /></svg>}
+      {stage.length > 1
+        ? <Box className="span-parallel" role="group" aria-label={t('spanParallel', { count: stage.length })}>
+          <span className="span-parallel-label">{t('spanParallel', { count: stage.length })}</span>
+          <Box className="span-parallel-nodes">{stage.map(node => <SpanNode key={node.index} node={node} {...props} />)}</Box>
+        </Box>
+        : <SpanNode node={stage[0]} {...props} />}
+    </li>)}
+  </ol>;
+}
+
+function SpanNode({ node, ...props }) {
+  const { t, total, selected, onSelect } = props;
+  const { span, index, children } = node;
+  const left = Math.min(span.start_ms / total, 1) * 100;
+  const width = Math.min(Math.max(span.duration_ms / total * 100, 0.6), 100 - left);
+  const aggregated = children.some(child => child.span.attributes?.aggregated);
+  return <Box className={['span-node', children.length && 'span-node--group', span.status === 'error' && 'span-node--error'].filter(Boolean).join(' ')}>
+    <button type="button" className="span-node-head" aria-pressed={selected === index} onClick={() => onSelect(index)}>
+      <span className="span-node-name">{t(`span_${span.name}`)}</span>
+      <span className="span-node-time">{formatDuration(span.duration_ms)}</span>
+      <span className="span-node-track" aria-hidden="true"><span className="span-node-bar" style={{ left: `${left}%`, width: `${width}%` }} /></span>
+    </button>
+    {children.length > 0 && <Box className="span-node-children">
+      <SpanStages nodes={children} {...props} />
+      {aggregated && <Typography variant="caption" color="text.secondary" className="span-note">{t('spanAggregated')}</Typography>}
+    </Box>}
+  </Box>;
+}
+
+// Các bước xử lý dạng graph: chạy trước ở trên, mũi tên = chạy sau, khung "song song" = chồng thời gian,
+// bước con nằm trong bước cha. Vạch nhỏ dưới mỗi bước là vị trí của nó trên toàn bộ thời gian request.
+function SpanGraph({ t, spans, selected, onSelect }) {
+  const tree = useMemo(() => spanTree(spans), [spans]);
   const total = Math.max(spans[0]?.duration_ms || 0, 0.1);
-  return <Box className="waterfall" role="list" aria-label={t('spans')}>
-    {spans.map((span, index) => {
-      const left = Math.min(span.start_ms / total, 1) * 100;
-      const width = Math.max(span.duration_ms / total * 100, 0.6);
-      return <button type="button" role="listitem" key={index} aria-pressed={selected === index}
-        className={['span-row', selected === index && 'span-row--selected', span.status === 'error' && 'span-row--error'].filter(Boolean).join(' ')}
-        onClick={() => onSelect(index)}>
-        <span className="span-name" style={{ paddingLeft: span.depth * 14 }}>{t(`span_${span.name}`)}</span>
-        <span className="span-track"><span className="span-bar" style={{ left: `${left}%`, width: `${Math.min(width, 100 - left)}%` }} /></span>
-        <span className="span-time">{formatDuration(span.duration_ms)}</span>
-      </button>;
-    })}
+  return <Box className="span-graph" role="group" aria-label={t('spans')}>
+    <SpanStages nodes={tree} t={t} total={total} selected={selected} onSelect={onSelect} />
   </Box>;
 }
 
@@ -435,7 +495,7 @@ export default function TraceDetail({ t, id, position, onStep, onNavigate, onClo
         </Box>
         {trace.reason && <Alert severity={trace.action === 'rejected' ? 'error' : 'warning'}>{trace.reason}</Alert>}
         <Section title={t('spans')}>
-          <Waterfall t={t} spans={trace.spans || []} selected={span} onSelect={setSpan} />
+          <SpanGraph t={t} spans={trace.spans || []} selected={span} onSelect={setSpan} />
         </Section>
         {selectedSpan && <Section title={`${t('attributes')} · ${t(`span_${selectedSpan.name}`)}`}>
           {selectedSpan.error && <Alert severity="error" sx={{ mb: 1 }}>{selectedSpan.error}</Alert>}
