@@ -198,9 +198,19 @@ Proxy bỏ credential của client (`x-api-key`, `Authorization`, `OpenAI-Organi
 1. **Dictionary**: mọi giá trị ở cột nhạy cảm trong DB và CSV, kèm biến thể:
    - tiếng Việt: không dấu, không phân biệt hoa thường
    - tiếng Nhật: tên viết liền (`山田太郎`) hoặc cách bằng dấu cách full-width, romaji đảo họ tên (`Taro Yamada`), địa chỉ bỏ `〒`, số full-width (`０９０－…`)
+   - kana: mọi giá trị có katakana thêm bản hiragana (`ヤマダ タロウ` → `やまだ たろう`) và bản katakana half-width (`ﾔﾏﾀﾞ ﾀﾛｳ`)
+   - tên Nhật viết trộn: ghép chéo họ và tên giữa `full_name` (kanji) và `name_kana` (katakana / hiragana), ví dụ `山田たろう`, `やまだ太郎`, `ヤマダ太郎`; rule trong trace là `customers.full_name+name_kana`
    - SĐT dạng `+84…` / `+81…`, số tiền dạng `1.250.000.000` / `1,250,000,000`
 
    Tiếng Nhật viết liền nên `山田太郎さん` vẫn khớp. Sửa DB/CSV là proxy tự nạp lại.
+
+   **Vì sao không đổi mọi chữ Nhật (cả kanji) sang hiragana rồi mới so?** Nghe thì đơn giản, nhưng kém an toàn hơn cách sinh biến thể từ DB:
+   - Đổi kanji ra cách đọc cần bộ phân tích hình thái (MeCab, SudachiPy, pykakasi), và với tên người nó hay đọc sai: `中田` là なかた hay なかだ, `東` là あずま hay ひがし, `幸子` là さちこ hay ゆきこ. Đọc sai là không khớp với `name_kana`, tức là **lọt**, trong khi viết đúng kanji như trong DB thì hiện đã khớp thẳng với `full_name`.
+   - Câu toàn hiragana mất ranh giới từ (tiếng Nhật không có dấu cách), nên tên khách trùng với một đoạn của câu thường và bị **che nhầm**: `この前だけど` → このまえだけど chứa まえだ (前田), `生やしている` → はやしている chứa はやし (林), `下等` → かとう trùng `加藤`.
+   - Một chữ kanji thành 2–3 chữ hiragana nên phải ánh xạ ngược vị trí để che đúng chỗ trên câu gốc; proxy còn phải mang thêm thư viện và từ điển (hàng chục MB), trong khi hiện chỉ dùng thư viện chuẩn.
+   - Không thêm được gì: DB đã lưu sẵn cả kanji, katakana và romaji của từng khách.
+
+   Vì vậy proxy chỉ đổi katakana sang hiragana: mỗi ký tự đổi đúng thành một ký tự, không có cách đọc nào phải đoán. Việc đổi làm trên giá trị trong DB (sinh biến thể) chứ không làm trên prompt, nên vị trí che trên câu gốc không bị lệch. Test (trong `network/`): `uv run python -m unittest proxy.test_detector`.
 2. **Pattern (regex)**: email, SĐT Việt và Nhật, CCCD 12 số, My Number / CCCD đứng sau từ khoá (`マイナンバー`, `個人番号`, `CCCD`), số thẻ (kiểm Luhn), MST / `法人番号`, số tài khoản sau `STK` / `tài khoản` / `口座`, mã bưu điện `〒xxx-xxxx`. Bắt cả dữ liệu không có trong DB/CSV.
 3. **NER**: chưa triển khai. `NerLayer` trong `detector.py` là chỗ gắn mô hình (luôn trả rỗng); kết quả của nó sẽ được che và ghi phương pháp `ner` như hai lớp trên, trang Traces đã có sẵn bộ lọc.
 
@@ -304,7 +314,7 @@ Trace nằm trong `network/logs/traces.db` (`network/proxy/traces.py`), giữ 20
 ## Giới hạn
 
 - Firewall chỉ có trong môi trường Docker Compose (mạng `internal` + service `firewall`). Chạy bằng uv trên máy thật thì laptop vẫn gọi thẳng được `api.anthropic.com` / `claude.ai`; thực tế còn phải chặn ở firewall của công ty / MDM, và proxy phải chạy HTTPS.
-- Dictionary chỉ khớp nguyên chuỗi: "chị Trang", "anh An", chỉ họ hoặc chỉ tên kiểu Nhật (`山田さん`, `ハナコさん`), hiragana (`やまだ たろう`), hay số tiền viết "1,25 tỷ" sẽ lọt. Pattern chỉ bù được email/SĐT/số giấy tờ. Tên người Nhật không có trong DB/CSV (ví dụ `中村さん`) không bị phát hiện.
+- Dictionary chỉ khớp nguyên chuỗi: "chị Trang", "anh An", chỉ họ hoặc chỉ tên kiểu Nhật (`山田さん`, `ハナコさん`, `やまださん`), hay số tiền viết "1,25 tỷ" sẽ lọt. Pattern chỉ bù được email/SĐT/số giấy tờ. Tên người Nhật không có trong DB/CSV (ví dụ `中村さん`) không bị phát hiện.
 - File đính kèm dạng PDF/ảnh (base64) không được quét. Chỉ chặn được theo phòng ban (`allow_unscanned_files`). Word / Excel chưa được đọc thành chữ nên web từ chối.
 - Chưa có lớp NER: tên viết tự do không có trong DB/CSV chỉ được phát hiện khi gắn mô hình vào `NerLayer`.
 - Câu trả lời trả về vẫn chứa placeholder, proxy không đổi ngược lại thành giá trị thật.

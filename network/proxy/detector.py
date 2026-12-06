@@ -6,6 +6,8 @@ Hai lớp phát hiện:
      và các file CSV, kèm các biến thể:
        - tiếng Việt không dấu, không phân biệt hoa thường
        - tên Nhật viết liền / cách bằng dấu cách full-width, romaji đảo họ tên
+       - katakana viết bằng hiragana / katakana half-width, tên viết trộn kanji + kana (山田たろう);
+         không đổi kanji ra hiragana (xem to_hiragana)
        - số dạng full-width (０９０－…), SĐT dạng quốc tế (+84 / +81), địa chỉ bỏ 〒
        - số tiền 1.250.000.000 / 1,250,000,000
   2. Pattern (regex): email, SĐT Việt + Nhật, CCCD, My Number / CCCD sau từ khoá, số thẻ (Luhn),
@@ -59,6 +61,51 @@ PATTERNS = [
 ]
 
 
+KATAKANA = re.compile(r"[ァ-ヶｦ-ﾝ]")
+# Katakana -> hiragana: lệch đúng 0x60 code point, một ký tự đổi ra một ký tự (ァ..ヶ -> ぁ..ゖ).
+TO_HIRAGANA = {c: c - 0x60 for c in range(ord("ァ"), ord("ヶ") + 1)}
+
+
+def _halfwidth_table() -> dict[int, str]:
+    """Katakana full-width -> half-width (ガ -> ｶﾞ). Dựng ngược từ NFKC vì stdlib không có chiều này."""
+    table = {ord("　"): " "}
+    for code in range(0xFF66, 0xFF9E):  # ｦ..ﾝ, kể cả ｰ và kana nhỏ ｧ..ｯ
+        half = chr(code)
+        table.setdefault(ord(unicodedata.normalize("NFKC", half)), half)
+        for mark in "ﾞﾟ":  # ｶﾞ -> ガ, ﾊﾟ -> パ, ｳﾞ -> ヴ
+            full = unicodedata.normalize("NFKC", half + mark)
+            if len(full) == 1:
+                table.setdefault(ord(full), half + mark)
+    return table
+
+
+TO_HALFWIDTH = _halfwidth_table()
+
+
+def to_hiragana(s: str) -> str:
+    """ヤマダ タロウ -> やまだ たろう. Chỉ đổi katakana; kanji giữ nguyên.
+
+    Cố ý KHÔNG đổi kanji ra hiragana (cần bộ phân tích hình thái): tên có nhiều cách đọc (中田 なかた/なかだ)
+    nên sẽ sót, và câu toàn hiragana mất ranh giới từ nên che nhầm (この前だけど chứa まえだ). Xem README."""
+    return s.translate(TO_HIRAGANA)
+
+
+def mixed_names(values: list[str]) -> set[str]:
+    """Tên Nhật viết trộn kanji / katakana / hiragana: 山田たろう, やまだ太郎, ヤマダ太郎...
+
+    `values` là các cách viết của cùng một tên trong một bản ghi (full_name 山田 太郎, name_kana ヤマダ タロウ),
+    họ và tên cách nhau bằng dấu cách theo cùng thứ tự. Ghép chéo từng phần giữa các dạng."""
+    split = [v.split() for v in values if CJK.search(v)]
+    split = [parts for parts in split if len(parts) == 2]
+    if len(split) < 2:
+        return set()
+    family, given = set(), set()
+    for f, g in split:
+        family |= {f, to_hiragana(f)}
+        given |= {g, to_hiragana(g)}
+    return {f + sep + g for f in family for g in given for sep in ("", " ", "　")}
+
+
 def unaccent(s: str) -> str:
     """Bỏ dấu tiếng Việt. Không dùng cho chữ Nhật (NFD sẽ biến ダ thành タ)."""
     s = unicodedata.normalize("NFD", s.replace("đ", "d").replace("Đ", "D"))
@@ -82,6 +129,9 @@ def variants(value: str, label: str) -> set[str]:
             out |= {value.replace(" ", ""), value.replace(" ", "　")}
         if value.startswith("〒"):  # địa chỉ không kèm mã bưu điện
             out.add(re.sub(r"^〒\s?\d{3}-\d{4}\s*", "", value))
+        if KATAKANA.search(value):
+            out |= {v.translate(TO_HALFWIDTH) for v in out}  # ﾔﾏﾀﾞ ﾀﾛｳ
+            out |= {to_hiragana(v) for v in out}  # やまだ たろう
     else:
         out.add(unaccent(value))
         if label == "CUSTOMER_NAME" and value.count(" ") == 1:  # Yamada Taro <-> Taro Yamada
@@ -139,12 +189,21 @@ class Detector:
             key_col, cols = spec["key"], spec["columns"]
             for row in self._rows(table, [key_col, *cols]):
                 rec = f"{table}:{row.get(key_col)}"
+                names, seen = {}, set()  # cột tên Nhật của bản ghi, để ghép kanji + kana
                 for col, label in cols.items():
                     value = str(row.get(col) or "").strip()
                     if len(value) < (2 if CJK.search(value) else 4):
                         continue
                     for v in variants(value, label):
                         lookup[v.lower()] = (rec, label, f"{table}.{col}")
+                        seen.add(v.lower())
+                    if label == "CUSTOMER_NAME" and CJK.search(value):
+                        names[col] = value
+                if len(names) > 1:
+                    rule = f"{table}.{'+'.join(names)}"  # customers.full_name+name_kana
+                    for v in mixed_names(list(names.values())):
+                        if v.lower() not in seen:
+                            lookup[v.lower()] = (rec, "CUSTOMER_NAME", rule)
         alts = sorted(lookup, key=len, reverse=True)  # dài trước để không khớp chuỗi con
         self._regex = re.compile(rf"(?<![{EDGE}])(?:" + "|".join(map(re.escape, alts)) + rf")(?![{EDGE}])",
                                  re.IGNORECASE) if alts else None
