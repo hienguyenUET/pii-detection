@@ -1,9 +1,10 @@
 %% Tổng quan (high level): mỗi khung là một service, kèm model tương ứng.
 %% Câu trả lời stream về theo đường ngược lại. Chi tiết: xem flow.mmd.
 flowchart LR
-    subgraph Clients["Người dùng"]
-        UI["UI"]
-        LAPTOP["Laptop MDM"]
+    subgraph LAPTOP["Laptop MDM"]
+        UI["UI web<br/>trình duyệt"]
+        CLI["CLI<br/>chat.py · Claude Code"]
+        APP["App<br/>tool dùng SDK"]
     end
 
     BE["Backend"]
@@ -32,7 +33,8 @@ flowchart LR
 
     UI --> BE
     BE --> AUTH
-    LAPTOP --> AUTH
+    CLI --> AUTH
+    APP --> AUTH
     AUTH --> DICT
     DATA --> DICT
     DICT --> RGX
