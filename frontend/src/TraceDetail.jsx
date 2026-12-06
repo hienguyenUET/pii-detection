@@ -1,11 +1,11 @@
-// Ngăn chi tiết một trace: các bước xử lý (graph: trước / sau / song song), hội thoại kèm lời gọi công cụ, công cụ khai báo,
+// Ngăn chi tiết một trace: các bước xử lý (danh sách hoặc graph có zoom: trước / sau / song song), hội thoại kèm lời gọi công cụ, công cụ khai báo,
 // so sánh với request trước của cùng người gửi (diff có cấu trúc như claude-tap), phát hiện, header / body.
 // Phím j / k: request sau / trước trong danh sách đang xem.
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Box, Button, Chip, CircularProgress, FormControlLabel, IconButton, Stack, Switch, Tab, Table, TableBody,
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Alert, Box, Button, Chip, CircularProgress, Dialog, DialogContent, DialogTitle, FormControlLabel, IconButton, Stack, Switch, Tab, Table, TableBody,
   TableCell, TableContainer, TableHead, TableRow, Tabs, ToggleButton, ToggleButtonGroup, Tooltip, Typography } from '@mui/material';
-import { CloseRounded, DataObjectRounded, DownloadRounded, KeyboardArrowDownRounded, KeyboardArrowUpRounded,
-  TerminalRounded } from '@mui/icons-material';
+import { AddRounded, CloseRounded, DataObjectRounded, DownloadRounded, KeyboardArrowDownRounded, KeyboardArrowUpRounded,
+  FitScreenRounded, OpenInFullRounded, RemoveRounded, TerminalRounded } from '@mui/icons-material';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { api } from './api.js';
@@ -110,14 +110,267 @@ function SpanNode({ node, ...props }) {
   </Box>;
 }
 
-// Các bước xử lý dạng graph: chạy trước ở trên, mũi tên = chạy sau, khung "song song" = chồng thời gian,
+// Dạng danh sách: chạy trước ở trên, mũi tên = chạy sau, khung "song song" = chồng thời gian,
 // bước con nằm trong bước cha. Vạch nhỏ dưới mỗi bước là vị trí của nó trên toàn bộ thời gian request.
-function SpanGraph({ t, spans, selected, onSelect }) {
-  const tree = useMemo(() => spanTree(spans), [spans]);
-  const total = Math.max(spans[0]?.duration_ms || 0, 0.1);
+function SpanList({ t, tree, total, selected, onSelect }) {
   return <Box className="span-graph" role="group" aria-label={t('spans')}>
     <SpanStages nodes={tree} t={t} total={total} selected={selected} onSelect={onSelect} />
   </Box>;
+}
+
+// Dạng graph: cùng cây và cùng cách chia chặng như danh sách nhưng xếp từ trái sang phải, bước con nằm trong khung
+// của bước cha. Toạ độ tính theo px của canvas (zoom = 1).
+const FLOW = { nodeW: 176, nodeH: 50, pad: 12, gapX: 40, gapY: 10, parallelPad: 8, parallelLabel: 18, margin: 16 };
+
+function flowSize(node) {
+  if (!node.children.length) return { node, w: FLOW.nodeW, h: FLOW.nodeH };
+  const inner = flowStages(node.children);
+  return { node, inner, w: Math.max(FLOW.nodeW, inner.w + 2 * FLOW.pad), h: FLOW.nodeH + inner.h + FLOW.pad };
+}
+
+function flowStages(nodes) {
+  const stages = stagesOf(nodes).map(stage => {
+    const items = stage.map(flowSize);
+    if (items.length === 1) return { items, w: items[0].w, h: items[0].h };
+    const h = items.reduce((sum, item) => sum + item.h, 0) + FLOW.gapY * (items.length - 1);
+    return { items, parallel: true, w: Math.max(...items.map(item => item.w)) + 2 * FLOW.parallelPad,
+      h: h + FLOW.parallelLabel + 2 * FLOW.parallelPad };
+  });
+  return { stages, w: stages.reduce((sum, stage) => sum + stage.w, 0) + FLOW.gapX * Math.max(stages.length - 1, 0),
+    h: Math.max(0, ...stages.map(stage => stage.h)) };
+}
+
+function flowPlace(sized, x, y, out) {
+  out.nodes.push({ ...sized, x, y });
+  if (sized.inner) flowPlaceStages(sized.inner, x + (sized.w - sized.inner.w) / 2, y + FLOW.nodeH, out);
+}
+
+// Các chặng cùng cấp căn giữa theo một đường ngang, mũi tên nối chặng trước với chặng sau trên đường đó.
+function flowPlaceStages(inner, x, y, out) {
+  const mid = y + inner.h / 2;
+  inner.stages.forEach((stage, index) => {
+    if (index > 0) out.edges.push({ x1: x - FLOW.gapX, x2: x, y: mid });
+    const top = mid - stage.h / 2;
+    if (!stage.parallel) flowPlace(stage.items[0], x, top, out);
+    else {
+      out.boxes.push({ x, y: top, w: stage.w, h: stage.h, count: stage.items.length });
+      let itemY = top + FLOW.parallelLabel + FLOW.parallelPad;
+      for (const item of stage.items) {
+        flowPlace(item, x + (stage.w - item.w) / 2, itemY, out);
+        itemY += item.h + FLOW.gapY;
+      }
+    }
+    x += stage.w + FLOW.gapX;
+  });
+}
+
+function flowLayout(tree) {
+  const out = { nodes: [], edges: [], boxes: [] };
+  const inner = flowStages(tree);
+  flowPlaceStages(inner, FLOW.margin, FLOW.margin, out);
+  return { ...out, w: inner.w + 2 * FLOW.margin, h: inner.h + 2 * FLOW.margin };
+}
+
+const ZOOM_MIN = 0.1;
+const ZOOM_MAX = 3;
+const ZOOM_STEP = 1.25;
+const clampZoom = k => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, k));
+
+// Graph có zoom: nút +/−, Ctrl/⌘ + cuộn (hoặc chụm 2 ngón trên trackpad), phím + − 0 và mũi tên; kéo để di chuyển.
+// Luôn mở ở 100% (chữ cỡ thật) và căn giữa khung; "Vừa khung" mới thu cả graph vào khung.
+// Trong cửa sổ phóng to (expanded) cuộn chuột thường cũng zoom; ở cột bên, cuộn thường vẫn cuộn trang.
+function SpanFlow({ t, tree, total, selected, onSelect, expanded, onExpand }) {
+  const layout = useMemo(() => flowLayout(tree), [tree]);
+  const viewport = useRef(null);
+  const [view, setView] = useState({ k: 1, x: 0, y: 0 });
+  const touched = useRef(false);
+  const drag = useRef(null);
+  const [dragging, setDragging] = useState(false);
+  const arrow = `span-flow-arrow-${useId().replace(/:/g, '')}`;
+
+  // Đặt graph ở mức zoom k, tâm graph trùng tâm khung (graph to hơn khung thì tràn đều hai bên).
+  const place = k => {
+    const box = viewport.current;
+    if (!box) return;
+    setView({ k, x: (box.clientWidth - layout.w * k) / 2, y: (box.clientHeight - layout.h * k) / 2 });
+  };
+  const home = () => { touched.current = false; place(1); };
+  const fit = () => {
+    const box = viewport.current;
+    if (!box) return;
+    touched.current = true;
+    place(clampZoom(Math.min(box.clientWidth / layout.w, box.clientHeight / layout.h, 1)));
+  };
+  const homeRef = useRef(home);
+  homeRef.current = home;
+
+  useLayoutEffect(() => { homeRef.current(); }, [layout]);
+
+  useEffect(() => {
+    const box = viewport.current;
+    const observer = new ResizeObserver(() => { if (!touched.current) homeRef.current(); });
+    observer.observe(box);
+    const onWheel = event => {
+      if (!expanded && !event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      const rect = box.getBoundingClientRect();
+      // Chụm trackpad = ctrlKey với delta nhỏ; con lăn chuột cho delta ~100 mỗi nấc (Firefox tính theo dòng).
+      const delta = event.deltaY * (event.deltaMode === 1 ? 16 : 1);
+      const step = event.ctrlKey ? Math.max(-25, Math.min(25, delta)) * 0.01 : Math.max(-100, Math.min(100, delta)) * 0.002;
+      zoomAt(Math.exp(-step), event.clientX - rect.left, event.clientY - rect.top);
+    };
+    box.addEventListener('wheel', onWheel, { passive: false });
+    return () => { observer.disconnect(); box.removeEventListener('wheel', onWheel); };
+  }, [expanded]);
+
+  function zoomAt(factor, px, py) {
+    touched.current = true;
+    setView(({ k, x, y }) => {
+      const next = clampZoom(k * factor);
+      return { k: next, x: px - (px - x) * next / k, y: py - (py - y) * next / k };
+    });
+  }
+  const zoomCenter = factor => {
+    const box = viewport.current;
+    zoomAt(factor, box.clientWidth / 2, box.clientHeight / 2);
+  };
+  const pan = (dx, dy) => {
+    touched.current = true;
+    setView(({ k, x, y }) => ({ k, x: x + dx, y: y + dy }));
+  };
+
+  const onPointerDown = event => {
+    if (event.button !== 0 || event.target.closest('button')) return;
+    drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setDragging(true);
+  };
+  const onPointerMove = event => {
+    const start = drag.current;
+    if (!start || start.id !== event.pointerId) return;
+    pan(event.clientX - start.x, event.clientY - start.y);
+    drag.current = { ...start, x: event.clientX, y: event.clientY };
+  };
+  const onPointerUp = event => {
+    if (drag.current?.id !== event.pointerId) return;
+    drag.current = null;
+    setDragging(false);
+  };
+  const onKeyDown = event => {
+    if (event.target !== event.currentTarget || event.ctrlKey || event.metaKey || event.altKey) return;
+    const actions = {
+      '+': () => zoomCenter(ZOOM_STEP), '=': () => zoomCenter(ZOOM_STEP), '-': () => zoomCenter(1 / ZOOM_STEP),
+      '0': home,
+      ArrowLeft: () => pan(40, 0), ArrowRight: () => pan(-40, 0), ArrowUp: () => pan(0, 40), ArrowDown: () => pan(0, -40),
+    };
+    if (!actions[event.key]) return;
+    event.preventDefault();
+    actions[event.key]();
+  };
+
+  const aggregated = layout.nodes.some(({ node }) => node.span.attributes?.aggregated);
+  return <Box className={`span-flow${expanded ? ' span-flow--expanded' : ''}`}>
+    <Box ref={viewport} className={`span-flow-viewport${dragging ? ' is-dragging' : ''}`} tabIndex={0} role="group"
+      aria-label={`${t('spans')} · ${t('spanFlowHint')}`} onPointerDown={onPointerDown} onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp} onPointerCancel={onPointerUp} onKeyDown={onKeyDown}>
+      <Box className="span-flow-canvas" style={{ width: layout.w, height: layout.h,
+        transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})` }}>
+        <svg className="span-flow-edges" width={layout.w} height={layout.h} aria-hidden="true">
+          <defs><marker id={arrow} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M1 1 9 5 1 9" /></marker></defs>
+          {layout.boxes.map((box, index) => <rect key={index} className="span-flow-parallel" x={box.x} y={box.y}
+            width={box.w} height={box.h} rx="12" />)}
+          {layout.edges.map((edge, index) => <path key={index} d={`M${edge.x1 + 3} ${edge.y}H${edge.x2 - 3}`}
+            markerEnd={`url(#${arrow})`} />)}
+        </svg>
+        {layout.boxes.map((box, index) => <span key={index} className="span-parallel-label span-flow-parallel-label"
+          style={{ left: box.x + FLOW.parallelPad, top: box.y + 4 }}>{t('spanParallel', { count: box.count })}</span>)}
+        {layout.nodes.map(({ node, x, y, w, h }) => {
+          const { span, index, children } = node;
+          const left = Math.min(span.start_ms / total, 1) * 100;
+          const width = Math.min(Math.max(span.duration_ms / total * 100, 0.6), 100 - left);
+          return <Box key={index} className={['span-node', 'span-flow-node', children.length && 'span-node--group',
+            span.status === 'error' && 'span-node--error'].filter(Boolean).join(' ')} style={{ left: x, top: y, width: w, height: h }}>
+            <button type="button" className="span-node-head" aria-pressed={selected === index} onClick={() => onSelect(index)}
+              title={`${t(`span_${span.name}`)} · ${formatDuration(span.duration_ms)}`}>
+              <span className="span-node-name">{t(`span_${span.name}`)}</span>
+              <span className="span-node-time">{formatDuration(span.duration_ms)}</span>
+              <span className="span-node-track" aria-hidden="true"><span className="span-node-bar" style={{ left: `${left}%`, width: `${width}%` }} /></span>
+            </button>
+          </Box>;
+        })}
+      </Box>
+      <Box className="span-flow-toolbar" onPointerDown={event => event.stopPropagation()}>
+        <Tooltip title={t('zoomOut')}><IconButton size="small" aria-label={t('zoomOut')} onClick={() => zoomCenter(1 / ZOOM_STEP)}
+          disabled={view.k <= ZOOM_MIN}><RemoveRounded fontSize="small" /></IconButton></Tooltip>
+        <Tooltip title={t('zoomReset')}><Button size="small" className="span-flow-zoom" onClick={home}>
+          {Math.round(view.k * 100)}%</Button></Tooltip>
+        <Tooltip title={t('zoomIn')}><IconButton size="small" aria-label={t('zoomIn')} onClick={() => zoomCenter(ZOOM_STEP)}
+          disabled={view.k >= ZOOM_MAX}><AddRounded fontSize="small" /></IconButton></Tooltip>
+        <Tooltip title={t('zoomFit')}><IconButton size="small" aria-label={t('zoomFit')}
+          onClick={fit}><FitScreenRounded fontSize="small" /></IconButton></Tooltip>
+        {onExpand && <Tooltip title={t('spanExpand')}><IconButton size="small" aria-label={t('spanExpand')} onClick={onExpand}>
+          <OpenInFullRounded fontSize="small" /></IconButton></Tooltip>}
+      </Box>
+    </Box>
+    <Typography variant="caption" color="text.secondary" className="span-note">
+      {expanded ? t('spanFlowHintExpanded') : t('spanFlowHint')}{aggregated && ` ${t('spanAggregated')}`}
+    </Typography>
+  </Box>;
+}
+
+function SpanAttributes({ span }) {
+  return <>
+    {span.error && <Alert severity="error" sx={{ mb: 1 }}>{span.error}</Alert>}
+    <pre className="span-attributes">{JSON.stringify({ start_ms: span.start_ms, duration_ms: span.duration_ms,
+      ...span.attributes }, null, 2)}</pre>
+  </>;
+}
+
+const SPAN_VIEWS = ['list', 'graph'];
+const SPAN_VIEW_KEY = 'traceSpanView';
+
+function savedSpanView() {
+  try {
+    const view = localStorage.getItem(SPAN_VIEW_KEY);
+    return SPAN_VIEWS.includes(view) ? view : 'list';
+  } catch {
+    return 'list';
+  }
+}
+
+// Các bước xử lý của request: chọn xem dạng danh sách hoặc graph (có zoom và cửa sổ phóng to).
+function SpanBreakdown({ t, spans, selected, onSelect }) {
+  const [view, setView] = useState(savedSpanView);
+  const [expanded, setExpanded] = useState(false);
+  const tree = useMemo(() => spanTree(spans), [spans]);
+  const total = Math.max(spans[0]?.duration_ms || 0, 0.1);
+  const choose = (event, next) => {
+    if (!next) return;
+    setView(next);
+    try { localStorage.setItem(SPAN_VIEW_KEY, next); } catch { /* trình duyệt chặn lưu: chỉ đổi trong phiên này */ }
+  };
+  const props = { t, tree, total, selected, onSelect };
+  const span = spans[selected];
+  return <Section title={t('spans')} aside={<ToggleButtonGroup size="small" exclusive value={view} onChange={choose}
+    aria-label={t('spanView')}>
+    {SPAN_VIEWS.map(option => <ToggleButton key={option} value={option}>{t(`spanView_${option}`)}</ToggleButton>)}
+  </ToggleButtonGroup>}>
+    {view === 'list' ? <SpanList {...props} /> : <SpanFlow {...props} onExpand={() => setExpanded(true)} />}
+    <Dialog open={expanded && view === 'graph'} onClose={() => setExpanded(false)} fullWidth maxWidth="xl"
+      slotProps={{ paper: { className: 'span-flow-dialog' } }}>
+      <DialogTitle className="span-flow-dialog-title">{t('spans')}
+        <IconButton aria-label={t('closeTrace')} onClick={() => setExpanded(false)}><CloseRounded /></IconButton>
+      </DialogTitle>
+      <DialogContent className="span-flow-dialog-body">
+        <SpanFlow {...props} expanded />
+        {span && <Box className="span-flow-dialog-attributes">
+          <Typography className="span-flow-dialog-attributes-title">{`${t('attributes')} · ${t(`span_${span.name}`)}`}</Typography>
+          <SpanAttributes span={span} />
+        </Box>}
+      </DialogContent>
+    </Dialog>
+  </Section>;
 }
 
 function ToolBlock({ t, kind, name, text, error, methods }) {
@@ -494,13 +747,9 @@ export default function TraceDetail({ t, id, position, onStep, onNavigate, onClo
           {meta.map(([name, value]) => <Box key={name}><dt>{name}</dt><dd>{value}</dd></Box>)}
         </Box>
         {trace.reason && <Alert severity={trace.action === 'rejected' ? 'error' : 'warning'}>{trace.reason}</Alert>}
-        <Section title={t('spans')}>
-          <SpanGraph t={t} spans={trace.spans || []} selected={span} onSelect={setSpan} />
-        </Section>
+        <SpanBreakdown t={t} spans={trace.spans || []} selected={span} onSelect={setSpan} />
         {selectedSpan && <Section title={`${t('attributes')} · ${t(`span_${selectedSpan.name}`)}`}>
-          {selectedSpan.error && <Alert severity="error" sx={{ mb: 1 }}>{selectedSpan.error}</Alert>}
-          <pre className="span-attributes">{JSON.stringify({ start_ms: selectedSpan.start_ms, duration_ms: selectedSpan.duration_ms,
-            ...selectedSpan.attributes }, null, 2)}</pre>
+          <SpanAttributes span={selectedSpan} />
         </Section>}
         <Typography variant="caption" color="text.secondary" className="kbd-hint">{t('keyboardHint')}</Typography>
       </Box>

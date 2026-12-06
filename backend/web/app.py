@@ -79,7 +79,7 @@ BOOKMARK_ROUTE = re.compile(r'/api/messages/([0-9]{1,18})/bookmark')
 ATTACHMENT_ROUTE = re.compile(r'/api/attachments/([0-9]{1,18})')
 TRACE_ROUTE = re.compile(r'/api/traces(?:/([0-9a-f]{12}|sessions|export))?')
 TRACE_FILTERS = ('q', 'deep', 'action', 'method', 'label', 'department', 'source', 'provider', 'path', 'model',
-                 'outcome', 'range', 'cursor', 'limit')
+                 'conversation', 'outcome', 'range', 'from', 'to', 'cursor', 'limit')
 USERNAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 DUMMY_HASH = f'pbkdf2_sha256${ITERATIONS}${"0" * 32}${"0" * 64}'
 
@@ -593,9 +593,10 @@ class WebApp:
             payload = dict(model=model, messages=messages, system=SYSTEM, max_tokens=16000, stream=True,
                            thinking={'type': 'adaptive', 'display': 'summarized'}, output_config={'effort': effort})
             headers['Anthropic-Version'] = '2023-06-01'
+        turn = history.Turn(self.chat_db, user['username'], conversation_id, content, model, effort, attachments)
+        headers['X-Conversation-Id'] = turn.conversation_id  # trace của proxy gom phiên theo hội thoại
         # Proxy áp policy theo phòng ban của tài khoản, che dữ liệu, ghi audit rồi mới gửi lên provider.
         request = proxy_request('POST', path, json.dumps(payload).encode(), user['username'], headers)
-        turn = history.Turn(self.chat_db, user['username'], conversation_id, content, model, effort, attachments)
         self.http.stream_chat(request, turn)
 
 

@@ -56,7 +56,7 @@ flowchart LR
     WEB -->|"/api: đăng nhập, chat,<br/>quản lý tài khoản"| WEB_AUTH
     WEB_AUTH <-->|"xác thực và kiểm tra quyền admin"| ACCOUNTS
     WEB_AUTH <-->|"lịch sử của chính tài khoản;<br/>giao diện nhận bản gốc"| CHATDB
-    WEB_AUTH -->|"prompt + service token<br/>+ X-Auth-User"| AUTH
+    WEB_AUTH -->|"prompt + service token<br/>+ X-Auth-User + X-Conversation-Id"| AUTH
     ACCOUNTS -->|"phòng ban của tài khoản web,<br/>tài khoản của laptop"| AUTH
     PATH -->|"không"| REJ
     PATH -->|"có"| DET

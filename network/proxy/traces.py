@@ -4,7 +4,8 @@ Mỗi request tới provider (kể cả bị chặn) là một trace trong logs/
 header + body của request và response, các span (xác thực, policy, che, upstream, stream),
 các lần phát hiện dữ liệu nhạy cảm (nhãn, phương pháp dictionary / regex / ner, rule, placeholder)
 và số token vào / ra / cache đọc từ usage trong phản hồi của provider (JSON hoặc SSE).
-Phiên (sessions) là các request liên tiếp của cùng một người gửi, cách nhau không quá SESSION_GAP.
+Phiên (sessions): request của web gom theo hội thoại (conversation_id, id trong lịch sử chat của backend);
+request không có hội thoại (laptop) là các request liên tiếp của cùng người gửi, cách nhau không quá SESSION_GAP.
 
 Không bao giờ lưu:
   - token, key, cookie: header nhạy cảm thay bằng "***" (redact_headers);
@@ -44,7 +45,7 @@ TOP_GROUPS = 8  # biểu đồ token theo nhóm: còn lại gộp vào "khác"
 SESSION_GAP = timedelta(minutes=30)
 MAX_SESSIONS = 200
 EXPORT_MAX = 200
-VERSION = 2  # PRAGMA user_version: tăng khi cột tính từ detail đổi cách tính (migrate điền lại)
+VERSION = 3  # PRAGMA user_version: tăng khi thêm cột (ADDED_COLUMNS) hoặc cột tính từ detail đổi cách tính
 TOKEN_KEYS = ("input", "output", "cache_read", "cache_write")
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS traces (
@@ -53,6 +54,7 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS traces (
     ts          TEXT NOT NULL,
     method      TEXT, path TEXT, provider TEXT, source TEXT, username TEXT, device_id TEXT,
     user        TEXT, department TEXT, model TEXT,
+    conversation_id TEXT,                   -- hội thoại web (X-Conversation-Id); NULL với laptop
     action      TEXT, status INTEGER, reason TEXT, duration_ms REAL,
     masked      INTEGER NOT NULL DEFAULT 0, -- số giá trị đã che
     allowed     INTEGER NOT NULL DEFAULT 0, -- số giá trị phát hiện nhưng policy cho gửi nguyên văn
@@ -67,11 +69,13 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS traces (
     detections  TEXT NOT NULL DEFAULT '{}', -- JSON {"phương pháp:NHÃN:rule": số lần} cho biểu đồ
     detail      TEXT NOT NULL               -- JSON: request, response, spans, findings, policy
 )"""
-SUMMARY = ("id, ts, method, path, provider, source, username, device_id, user, department, model, action, status, "
+SUMMARY = ("id, ts, method, path, provider, source, username, device_id, user, department, model, conversation_id, "
+           "action, status, "
            "reason, duration_ms, masked, allowed, blocked, methods, labels, preview, input_tokens, output_tokens, "
            "cache_read_tokens, cache_write_tokens")
 ADDED_COLUMNS = {"input_tokens": "INTEGER", "output_tokens": "INTEGER", "cache_read_tokens": "INTEGER",
-                 "cache_write_tokens": "INTEGER", "detections": "TEXT NOT NULL DEFAULT '{}'"}
+                 "cache_write_tokens": "INTEGER", "detections": "TEXT NOT NULL DEFAULT '{}'",
+                 "conversation_id": "TEXT"}
 TOKEN_COLUMNS = dict(zip(TOKEN_KEYS, ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")))
 
 
@@ -248,7 +252,7 @@ def record(trace: dict, path: Path | None = None) -> None:
     usage = trace.get("usage") or no_usage()
     row = {
         **{k: entry.get(k) for k in ("ts", "method", "path", "provider", "source", "username", "device_id", "user",
-                                     "department", "model", "action", "status", "reason")},
+                                     "department", "model", "conversation_id", "action", "status", "reason")},
         "id": entry["request_id"],
         "duration_ms": trace["duration_ms"],
         "masked": sum(f["count"] for f in findings if f["action"] == "masked"),
@@ -275,13 +279,25 @@ def summary(row: sqlite3.Row) -> dict:
     return out
 
 
-def filters(params: dict, now: datetime) -> tuple[list[str], list, datetime | None]:
-    """Điều kiện WHERE dùng chung cho bảng và biểu đồ (bộ lọc áp cho mọi thứ bên dưới nó)."""
-    where, args, since = [], [], None
+def instant(value: str) -> datetime:
+    """Mốc thời gian của bộ lọc from / to: ISO 8601 có múi giờ (vd. 2026-12-06T02:00:00+00:00 hoặc ...Z)."""
+    text = value.strip()
+    if text[-1:] in ("Z", "z"):  # Python 3.10 chưa đọc được hậu tố Z
+        text = text[:-1] + "+00:00"
+    stamp = datetime.fromisoformat(text)
+    if stamp.tzinfo is None:
+        raise ValueError("thiếu múi giờ")
+    return stamp.astimezone(timezone.utc)
+
+
+def filters(params: dict, now: datetime) -> tuple[list[str], list, tuple[datetime | None, datetime | None]]:
+    """Điều kiện WHERE dùng chung cho bảng và biểu đồ (bộ lọc áp cho mọi thứ bên dưới nó), kèm khung thời gian
+    (start, end) cho trục biểu đồ: None = lấy theo trace đầu / cuối của tập đã lọc."""
+    where, args = [], []
     if q := params.get("q", "").strip():
         like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         # deep=1: tìm cả trong toàn bộ nội dung đã lưu (body request / response đã che, tool, header đã ẩn key).
-        columns = ("id", "username", "user", "device_id", "path", "model", "preview", "reason")
+        columns = ("id", "username", "user", "device_id", "conversation_id", "path", "model", "preview", "reason")
         columns += ("detail",) if params.get("deep") == "1" else ()
         where.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in columns) + ")")
         args += [like] * len(columns)
@@ -289,6 +305,9 @@ def filters(params: dict, now: datetime) -> tuple[list[str], list, datetime | No
         if value := params.get(key):
             where.append(f"{key} = ?")
             args.append(value)
+    if value := params.get("conversation"):
+        where.append("conversation_id = ?")
+        args.append(value)
     if value := params.get("method"):
         where.append("methods LIKE ?")
         args.append(f"%,{value},%")
@@ -302,11 +321,21 @@ def filters(params: dict, now: datetime) -> tuple[list[str], list, datetime | No
         where.append("blocked != ''")
     elif outcome == "clean":
         where.append("masked = 0 AND allowed = 0")
-    if span := RANGES.get(params.get("range", "")):
+    # Khoảng tự chọn (from / to, được bỏ trống một đầu) thay cho range có sẵn; range có sẵn tính tới hiện tại.
+    since = instant(params["from"]) if params.get("from") else None
+    until = instant(params["to"]) if params.get("to") else None
+    if since and until and since > until:
+        raise ValueError("from sau to")
+    if until:
+        where.append("ts <= ?")
+        args.append(until.isoformat(timespec="seconds"))
+    elif since is None and (span := RANGES.get(params.get("range", ""))):
         since = now - span
+        until = now  # chỉ để vẽ trục biểu đồ tới hiện tại, không lọc
+    if since:
         where.append("ts >= ?")
         args.append(since.isoformat(timespec="seconds"))
-    return where, args, since
+    return where, args, (since, until)
 
 
 def outcome_of(row) -> str:
@@ -354,7 +383,7 @@ def by_method(counter_rows) -> list[dict]:
                    for key, counts in counter_rows.items()), key=lambda item: item["total"], reverse=True)
 
 
-def analytics(rows, since: datetime | None, now: datetime) -> dict:
+def analytics(rows, window: tuple[datetime | None, datetime | None]) -> dict:
     """Số liệu cho các biểu đồ, tính trên đúng tập trace đang lọc."""
     stamps = [datetime.fromisoformat(row["ts"]) for row in rows]
     totals = {"requests": len(rows), "detected_requests": 0, "blocked_requests": 0, "rejected": 0,
@@ -364,8 +393,9 @@ def analytics(rows, since: datetime | None, now: datetime) -> dict:
     rules = {}
     timeline = None
     if rows:
+        since, until = window
         start = (since or min(stamps)).timestamp()
-        end = (now if since else max(stamps)).timestamp()
+        end = (until or max(stamps)).timestamp()
         step = next((s for s in BUCKETS if (end - start) / s <= MAX_BUCKETS), BUCKETS[-1])
         first = int(start // step) * step
         size = int(end // step) - int(start // step) + 1
@@ -418,11 +448,10 @@ def clause(conditions) -> str:
 
 
 def facets(con) -> dict:
-    rows = con.execute("SELECT DISTINCT department, labels, path, model FROM traces").fetchall()
+    rows = con.execute("SELECT DISTINCT department, labels, model FROM traces").fetchall()
     return {
         "departments": sorted({r["department"] for r in rows if r["department"]}),
         "labels": sorted({v for r in rows for v in (r["labels"] or "").split(",") if v}),
-        "paths": sorted({r["path"] for r in rows if r["path"]}),
         "models": sorted({r["model"] for r in rows if r["model"]}),
         "methods": list(METHODS), "actions": list(ACTIONS), "ranges": list(RANGES),
     }
@@ -430,10 +459,10 @@ def facets(con) -> dict:
 
 def search(params: dict, path: Path | None = None, now: datetime | None = None) -> dict:
     """Danh sách trace mới nhất trước, lọc theo params (q [+ deep=1], action, method, label, department,
-    source, provider, path, model, outcome = masked / blocked / clean, range = 1h / 24h / 7d / 30d),
+    source, provider, path, model, outcome = masked / blocked / clean, range = 1h / 24h / 7d / 30d hoặc from / to),
     phân trang bằng cursor; kèm số liệu biểu đồ (analytics) trên cùng tập đã lọc."""
     now = now or datetime.now(timezone.utc)
-    where, args, since = filters(params, now)
+    where, args, window = filters(params, now)
     page_where, page_args = list(where), list(args)
     if cursor := params.get("cursor"):
         page_where.append("seq < ?")
@@ -445,7 +474,7 @@ def search(params: dict, path: Path | None = None, now: datetime | None = None) 
         stats = None
         if not params.get("cursor"):  # trang sau chỉ cần thêm dòng, biểu đồ không đổi
             stats = analytics(con.execute(f"SELECT {ANALYTICS_COLUMNS} FROM traces{clause(where)} ORDER BY seq",
-                                          args).fetchall(), since, now)
+                                          args).fetchall(), window)
         found = facets(con)
     more = len(rows) > limit
     rows = rows[:limit]
@@ -457,8 +486,14 @@ def sender_key(row) -> tuple:
     return row["source"], row["username"], row["device_id"]
 
 
+def session_key(row) -> tuple:
+    """Hội thoại web nếu có, còn lại theo người gửi (tách phiên theo SESSION_GAP)."""
+    return ("conversation", row["conversation_id"]) if row["conversation_id"] else ("sender", *sender_key(row))
+
+
 def sessions(params: dict, path: Path | None = None, now: datetime | None = None) -> dict:
-    """Phiên: các request liên tiếp (theo thời gian) của cùng người gửi (nguồn + tài khoản + thiết bị),
+    """Phiên: mọi request của một hội thoại web (conversation_id), dù cách nhau bao lâu; request không có
+    hội thoại thì là các request liên tiếp (theo thời gian) của cùng người gửi (nguồn + tài khoản + thiết bị),
     request sau cách request trước không quá SESSION_GAP. Mới nhất trước, tối đa MAX_SESSIONS phiên,
     mỗi phiên kèm danh sách request theo thứ tự thời gian. Bộ lọc giống search (áp trước khi gom)."""
     now = now or datetime.now(timezone.utc)
@@ -469,9 +504,9 @@ def sessions(params: dict, path: Path | None = None, now: datetime | None = None
     open_sessions, done = {}, []
     for row in rows:
         stamp = datetime.fromisoformat(row["ts"])
-        key = sender_key(row)
+        key = session_key(row)
         current = open_sessions.get(key)
-        if current is None or stamp - current["last"] > SESSION_GAP:
+        if current is None or (key[0] == "sender" and stamp - current["last"] > SESSION_GAP):
             if current is not None:
                 done.append(current)
             current = open_sessions[key] = {"rows": [], "last": stamp}
@@ -484,7 +519,7 @@ def sessions(params: dict, path: Path | None = None, now: datetime | None = None
         members = item["rows"]
         first, last = members[0], members[-1]
         out.append({
-            "id": first["id"], "start": first["ts"], "end": last["ts"],
+            "id": first["id"], "conversation_id": first["conversation_id"], "start": first["ts"], "end": last["ts"],
             "duration_ms": (item["last"] - datetime.fromisoformat(first["ts"])).total_seconds() * 1000,
             **{k: next((m[k] for m in reversed(members) if m[k]), None)
                for k in ("source", "username", "device_id", "user", "department")},
@@ -503,14 +538,15 @@ def sessions(params: dict, path: Path | None = None, now: datetime | None = None
 
 
 def get(trace_id: str, path: Path | None = None) -> dict | None:
-    """Một trace đầy đủ, kèm previous_id / next_id: request trước / sau của cùng người gửi tới cùng path
-    (để so sánh hai request liên tiếp như diff của claude-tap)."""
+    """Một trace đầy đủ, kèm previous_id / next_id: request trước / sau của cùng hội thoại (web) hoặc
+    cùng người gửi (laptop) tới cùng path (để so sánh hai request liên tiếp như diff của claude-tap)."""
     with closing(connect(path or TRACE_DB)) as con:
         row = con.execute(f"SELECT seq, {SUMMARY}, detail FROM traces WHERE id = ?", (trace_id,)).fetchone()
         if row is None:
             return None
-        same = ("path IS ? AND provider IS ? AND source IS ? AND username IS ? AND device_id IS ?",
-                (row["path"], row["provider"], row["source"], row["username"], row["device_id"]))
+        same = ("path IS ? AND provider IS ? AND source IS ? AND username IS ? AND device_id IS ? "
+                "AND conversation_id IS ?", (row["path"], row["provider"], row["source"], row["username"],
+                                             row["device_id"], row["conversation_id"]))
         neighbour = lambda op, order: con.execute(  # noqa: E731
             f"SELECT id FROM traces WHERE seq {op} ? AND {same[0]} ORDER BY seq {order} LIMIT 1",
             (row["seq"], *same[1])).fetchone()

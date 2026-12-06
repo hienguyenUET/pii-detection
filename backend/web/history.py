@@ -192,10 +192,13 @@ class Turn:
     def __init__(self, path: Path, username: str, conversation_id: str | None, question: str, model: str, effort: str,
                  attachments=()):
         """attachments: [{kind, media_type, name, data (bytes gốc)}] theo thứ tự gửi."""
-        self.path, self.username, self.conversation_id = path, username, conversation_id
+        self.path, self.username = path, username
         self.question, self.model, self.effort = question, model, effort
         self.attachments = list(attachments)
         self.created = conversation_id is None
+        # Hội thoại mới có id ngay từ đầu để gửi kèm request lên proxy (trace gom phiên theo id này);
+        # chỉ ghi vào chat.db khi proxy đã nhận và che câu hỏi.
+        self.conversation_id = secrets.token_urlsafe(18) if self.created else conversation_id
         self.question_id = None
 
     def start(self, masked_question: str, masked_files=()) -> dict:
@@ -203,7 +206,6 @@ class Turn:
         now = now_ms()
         with connect(self.path) as db:
             if self.created:
-                self.conversation_id = secrets.token_urlsafe(18)
                 title = title_of(self.question or ' '.join(item['name'] for item in self.attachments))
                 db.execute('INSERT INTO conversations VALUES (?, ?, ?, ?, ?)',
                            (self.conversation_id, self.username, title, now, now))

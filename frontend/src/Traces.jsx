@@ -1,10 +1,11 @@
-// Trang Trace request (chỉ admin), chia thành các trang con: Tổng quan, Request, Phiên, Dữ liệu nhạy cảm, Token.
+// Trang Trace request (chỉ admin), chia thành các trang con: Tổng quan, Request, Dữ liệu nhạy cảm, Token.
+// Trang Request có hai cách xem: gom theo phiên (mặc định), hoặc từng request (?view=list).
 // Bộ lọc ở đầu trang dùng chung cho mọi trang con (lọc trước, rồi mới tính biểu đồ / gom phiên).
 // Bấm một request mở ngăn chi tiết (TraceDetail.jsx); phím j / k chuyển request trong danh sách đang xem.
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { Alert, Box, Button, Chip, CircularProgress, Drawer, IconButton, InputAdornment, MenuItem,
-  Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField,
+  Paper, Popover, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField,
   ToggleButton, ToggleButtonGroup, Tooltip, Typography } from '@mui/material';
 import { ChevronRightRounded, DownloadRounded, ExpandMoreRounded, ManageSearchRounded, RefreshRounded,
   SearchRounded } from '@mui/icons-material';
@@ -15,11 +16,12 @@ import { bucketLabel, bucketRange, download, formatDuration, METHODS } from './t
 import { formatTime, Kpi, locale, MethodChip, numbers, StatusChip, TokenPair, typing } from './traceUi.jsx';
 
 export const TRACE_SECTIONS = [
-  ['overview', '/traces'], ['requests', '/traces/requests'], ['sessions', '/traces/sessions'],
-  ['sensitive', '/traces/sensitive'], ['tokens', '/traces/tokens'],
+  ['overview', '/traces'], ['requests', '/traces/requests'], ['sensitive', '/traces/sensitive'], ['tokens', '/traces/tokens'],
 ];
-const FILTERS = ['range', 'action', 'outcome', 'method', 'label', 'department', 'source', 'model', 'path'];
-const EMPTY_FILTERS = { q: '', deep: '', ...Object.fromEntries(FILTERS.map(key => [key, ''])) };
+const FILTERS = ['range', 'action', 'outcome', 'method', 'label', 'department', 'source', 'model'];
+// range = 'custom': from / to (ISO UTC, được bỏ trống một đầu) chọn trên lịch.
+const EMPTY_FILTERS = { q: '', deep: '', from: '', to: '', ...Object.fromEntries(FILTERS.map(key => [key, ''])) };
+const RANGE_CUSTOM = 'custom';
 const REFRESH_MS = 5000; // trang luôn tự tải lại để bắt request mới
 // Màu mỗi series là biến CSS --c-* (styles.css); thứ tự chồng cột từ dưới lên.
 const OUTCOME_SERIES = [['clean', '--c-clean'], ['detected', '--c-detected'], ['rejected', '--c-rejected'], ['blocked', '--c-blocked']];
@@ -190,21 +192,112 @@ function Tokens({ t, analytics }) {
   </Box>;
 }
 
-function RequestRow({ t, row, selected, onOpen, offset }) {
-  return <TableRow hover selected={selected} className="trace-row" tabIndex={0} onClick={onOpen}
+// inSession: dòng trong một phiên đã mở (bỏ cột người gửi, thời gian ghi đủ ngày giờ).
+// Cột chung của chế độ Từng request và Theo phiên: phiên và request con nằm trong cùng một bảng nên luôn thẳng cột.
+// Kéo mép phải tiêu đề để đổi độ rộng (nhấp đúp: về mặc định; phím ← → khi đang chọn tay kéo), lưu trong localStorage.
+// Cột Request co giãn lấy phần còn lại (width là độ rộng tối thiểu), không kéo.
+const COLUMNS = [
+  { key: 'time', label: 'colTime', width: 250 },
+  { key: 'request', label: 'colRequest', width: 240 },
+  { key: 'user', label: 'fullName', width: 170 },
+  { key: 'username', label: 'username', width: 140 },
+  { key: 'status', label: 'colStatus', width: 170 },
+  { key: 'masking', label: 'colMasking', width: 200 },
+  { key: 'tokens', label: 'colTokens', width: 140, align: 'right' },
+  { key: 'duration', label: 'colDuration', width: 110, align: 'right' },
+];
+const FLEX_COLUMN = 'request';
+const MIN_COLUMN = 72;
+const WIDTHS_KEY = 'dept-trace-columns';
+
+function savedWidths() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(WIDTHS_KEY)) || {}; } catch { /* giá trị hỏng: dùng mặc định */ }
+  return Object.fromEntries(COLUMNS.map(({ key, width }) => [key,
+    key !== FLEX_COLUMN && Number.isFinite(saved[key]) ? Math.max(MIN_COLUMN, saved[key]) : width]));
+}
+
+// j / k (hoặc mũi tên) chuyển focus giữa các dòng (phiên và request) khi ngăn chi tiết đang đóng.
+function moveFocus(event) {
+  if (typing(event) && event.target.tagName !== 'TR') return;
+  const delta = { j: 1, ArrowDown: 1, k: -1, ArrowUp: -1 }[event.key];
+  if (!delta) return;
+  const rows = [...event.currentTarget.querySelectorAll('.trace-row, .session-row')];
+  const index = rows.indexOf(document.activeElement);
+  const next = rows[index < 0 ? 0 : index + delta];
+  if (next) { event.preventDefault(); next.focus(); }
+}
+
+function TraceTable({ t, label, children }) {
+  const [widths, setWidths] = useState(savedWidths);
+  const [resizing, setResizing] = useState(false);
+  useEffect(() => { localStorage.setItem(WIDTHS_KEY, JSON.stringify(widths)); }, [widths]);
+  const resize = (key, width) => setWidths(current => ({ ...current, [key]: Math.max(MIN_COLUMN, Math.round(width)) }));
+
+  function startResize(event, key) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const handle = event.currentTarget;
+    const startX = event.clientX;
+    const startWidth = widths[key];
+    handle.setPointerCapture(event.pointerId);
+    setResizing(true);
+    const move = moveEvent => resize(key, startWidth + moveEvent.clientX - startX);
+    const end = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', end);
+      handle.removeEventListener('pointercancel', end);
+      setResizing(false);
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+  }
+  function resizeByKey(event, key) {
+    const step = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    resize(key, widths[key] + step);
+  }
+
+  const minWidth = COLUMNS.reduce((sum, { key }) => sum + widths[key], 0);
+  return <TableContainer onKeyDown={moveFocus}>
+    <Table aria-label={label} className={`trace-table${resizing ? ' is-resizing' : ''}`} style={{ minWidth }}>
+      <colgroup>{COLUMNS.map(({ key }) => <col key={key} style={key === FLEX_COLUMN ? undefined : { width: widths[key] }} />)}</colgroup>
+      <TableHead><TableRow>{COLUMNS.map(column => <TableCell key={column.key} align={column.align}>
+        {t(column.label)}
+        {column.key !== FLEX_COLUMN && <span className="col-resizer" role="separator" aria-orientation="vertical" tabIndex={0}
+          aria-label={t('resizeColumn', { name: t(column.label) })} aria-valuenow={widths[column.key]} aria-valuemin={MIN_COLUMN}
+          onPointerDown={event => startResize(event, column.key)} onDoubleClick={() => resize(column.key, column.width)}
+          onKeyDown={event => resizeByKey(event, column.key)} />}
+      </TableCell>)}</TableRow></TableHead>
+      <TableBody>{children}</TableBody>
+    </Table>
+  </TableContainer>;
+}
+
+function EmptyRow({ t }) {
+  return <TableRow><TableCell colSpan={COLUMNS.length} align="center" sx={{ py: 5 }}>{t('emptyTraces')}</TableCell></TableRow>;
+}
+
+function senderLine(t, item) {
+  return [item.department, item.source === 'device' ? item.device_id : item.source && t(`source_${item.source}`)].filter(Boolean).join(' · ');
+}
+
+// child: request nằm trong một phiên đang mở (thụt vào; người gửi đã có ở dòng phiên nên để trống).
+function RequestRow({ t, row, selected, onOpen, child = false }) {
+  return <TableRow hover selected={selected} className={`trace-row${child ? ' trace-row--child' : ''}`} tabIndex={0} onClick={onOpen}
     onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpen(); } }}>
-    <TableCell className="trace-time"><Typography variant="body2">{offset ?? formatTime(row.ts)}</Typography>
+    <TableCell className="trace-time"><Typography variant="body2">{formatTime(row.ts, child)}</Typography>
       <Typography variant="caption" color="text.secondary"><code>{row.id}</code></Typography></TableCell>
     <TableCell className="trace-request">
       <Typography variant="body2" noWrap><b>{row.method}</b> {row.path}{row.model && <span className="trace-model"> · {row.model}</span>}</Typography>
       <Typography variant="body2" color="text.secondary" noWrap title={row.preview || row.reason || ''}>
         {row.preview || row.reason || '—'}</Typography>
     </TableCell>
-    {offset === undefined && <>
+    {child ? <><TableCell /><TableCell /></> : <>
       <TableCell><Typography variant="body2" noWrap title={row.user || ''}>{row.user || '—'}</Typography>
-        <Typography variant="caption" color="text.secondary" noWrap component="div">
-          {[row.department, row.source === 'device' ? row.device_id : row.source && t(`source_${row.source}`)].filter(Boolean).join(' · ')}
-        </Typography></TableCell>
+        <Typography variant="caption" color="text.secondary" noWrap component="div">{senderLine(t, row)}</Typography></TableCell>
       <TableCell><Typography variant="body2" noWrap className="trace-username" title={row.username || ''}>
         {row.username || '—'}</Typography></TableCell>
     </>}
@@ -225,45 +318,19 @@ function RequestRow({ t, row, selected, onOpen, offset }) {
   </TableRow>;
 }
 
-// j / k (hoặc mũi tên) chuyển focus giữa các dòng khi ngăn chi tiết đang đóng.
-function moveFocus(event) {
-  if (typing(event) && event.target.tagName !== 'TR') return;
-  const delta = { j: 1, ArrowDown: 1, k: -1, ArrowUp: -1 }[event.key];
-  if (!delta) return;
-  const rows = [...event.currentTarget.querySelectorAll('.trace-row')];
-  const index = rows.indexOf(document.activeElement);
-  const next = rows[index < 0 ? 0 : index + delta];
-  if (next) { event.preventDefault(); next.focus(); }
-}
-
 function Requests({ t, data, open, onOpen, loadMore, more }) {
   return <Paper variant="outlined" className="directory">
-    <TableContainer onKeyDown={moveFocus}>
-      <Table aria-label={t('traces')} className="trace-table">
-        <TableHead><TableRow>
-          <TableCell>{t('colTime')}</TableCell><TableCell>{t('colRequest')}</TableCell>
-          <TableCell>{t('fullName')}</TableCell><TableCell>{t('username')}</TableCell>
-          <TableCell>{t('colStatus')}</TableCell>
-          <TableCell>{t('colMasking')}</TableCell><TableCell align="right">{t('colTokens')}</TableCell>
-          <TableCell align="right">{t('colDuration')}</TableCell>
-        </TableRow></TableHead>
-        <TableBody>
-          {data.traces.map(row => <RequestRow key={row.id} t={t} row={row} selected={open === row.id}
-            onOpen={() => onOpen(row.id, data.traces.map(item => item.id))} />)}
-          {!data.traces.length && <TableRow><TableCell colSpan={8} align="center" sx={{ py: 5 }}>{t('emptyTraces')}</TableCell></TableRow>}
-        </TableBody>
-      </Table>
-    </TableContainer>
+    <TraceTable t={t} label={t('traces')}>
+      {data.traces.map(row => <RequestRow key={row.id} t={t} row={row} selected={open === row.id}
+        onOpen={() => onOpen(row.id, data.traces.map(item => item.id))} />)}
+      {!data.traces.length && <EmptyRow t={t} />}
+    </TraceTable>
     {data.next && <Box className="trace-more"><Button onClick={loadMore} loading={more}>{t('loadMore')}</Button></Box>}
   </Paper>;
 }
 
-function offsetOf(ts, start) {
-  const seconds = Math.max(0, Math.round((new Date(ts) - new Date(start)) / 1000));
-  return `+${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-}
-
-// Phiên: request liên tiếp của cùng người gửi (cách nhau không quá 30 phút); mở ra để xem từng request theo thứ tự.
+// Phiên: một hội thoại web, hoặc request liên tiếp của cùng người gửi (cách nhau không quá 30 phút).
+// Dạng cây trong cùng bảng với chế độ Từng request: mở một phiên, các request của nó hiện ngay bên dưới theo thứ tự.
 function Sessions({ t, data, open, onOpen }) {
   const [expanded, setExpanded] = useState(() => new Set());
   const { full } = numbers();
@@ -278,58 +345,109 @@ function Sessions({ t, data, open, onOpen }) {
         {t(data.total > data.sessions.length ? 'sessionsTruncated' : 'sessionsCount', { count: full.format(data.total), shown: data.sessions.length })}
       </Typography>
     </Box>
-    <TableContainer>
-      <Table aria-label={t('tracesNav_sessions')} className="trace-table session-table">
-        <TableHead><TableRow>
-          <TableCell /><TableCell>{t('sessionStart')}</TableCell><TableCell>{t('fullName')}</TableCell>
-          <TableCell>{t('username')}</TableCell><TableCell align="right">{t('statTotal')}</TableCell>
-          <TableCell>{t('model')}</TableCell><TableCell>{t('colMasking')}</TableCell>
-          <TableCell align="right">{t('colTokens')}</TableCell>
-        </TableRow></TableHead>
-        <TableBody>
-          {data.sessions.map(session => {
-            const isOpen = expanded.has(session.id);
-            const ids = session.traces.map(item => item.id);
-            return <Fragment key={session.id}>
-              <TableRow hover className="session-row" tabIndex={0} aria-expanded={isOpen} onClick={() => toggle(session.id)}
-                onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle(session.id); } }}>
-                <TableCell padding="checkbox"><ExpandMoreRounded fontSize="small" className={`session-chevron${isOpen ? ' is-open' : ''}`} /></TableCell>
-                <TableCell><Typography variant="body2">{formatTime(session.start)}</Typography>
-                  <Typography variant="caption" color="text.secondary">{formatDuration(session.duration_ms)}</Typography></TableCell>
-                <TableCell><Typography variant="body2" noWrap>{session.user || t('unknownSender')}</Typography>
-                  <Typography variant="caption" color="text.secondary" noWrap component="div">
-                    {[session.department, session.source === 'device' ? session.device_id : session.source && t(`source_${session.source}`)].filter(Boolean).join(' · ')}
-                  </Typography></TableCell>
-                <TableCell><Typography variant="body2" noWrap className="trace-username">{session.username || '—'}</Typography></TableCell>
-                <TableCell align="right" className="num">{session.requests}
-                  {(session.blocked > 0 || session.rejected > 0) && <Typography variant="caption" color="error" component="div">
-                    {t('sessionRejected', { count: session.rejected })}</Typography>}</TableCell>
-                <TableCell><Typography variant="body2" noWrap title={session.models.join(', ')}>{session.models.join(', ') || '—'}</Typography></TableCell>
-                <TableCell><Typography variant="body2" color={session.blocked ? 'error' : 'text.secondary'}>
-                  {session.detected ? t('sessionDetected', { count: session.detected, masked: session.masked }) : '—'}</Typography></TableCell>
-                <TableCell align="right" className="num">{session.requests_with_usage ? <TokenPair input={session.input_tokens} output={session.output_tokens} /> : '—'}</TableCell>
-              </TableRow>
-              {isOpen && <TableRow className="session-detail"><TableCell colSpan={8}>
-                <Table size="small" className="trace-table session-requests">
-                  <TableBody onKeyDown={moveFocus}>
-                    {session.traces.map(row => <RequestRow key={row.id} t={t} row={row} selected={open === row.id}
-                      offset={offsetOf(row.ts, session.start)} onOpen={() => onOpen(row.id, ids)} />)}
-                  </TableBody>
-                </Table>
-              </TableCell></TableRow>}
-            </Fragment>;
-          })}
-          {!data.sessions.length && <TableRow><TableCell colSpan={8} align="center" sx={{ py: 5 }}>{t('emptyTraces')}</TableCell></TableRow>}
-        </TableBody>
-      </Table>
-    </TableContainer>
+    <TraceTable t={t} label={t('traceView_sessions')}>
+      {data.sessions.map(session => {
+        const isOpen = expanded.has(session.id);
+        const ids = session.traces.map(item => item.id);
+        return <Fragment key={session.id}>
+          <TableRow hover className="session-row" tabIndex={0} aria-expanded={isOpen} onClick={() => toggle(session.id)}
+            onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle(session.id); } }}>
+            <TableCell className="trace-time"><Box className="tree-cell">
+              <ExpandMoreRounded fontSize="small" className={`session-chevron${isOpen ? ' is-open' : ''}`} />
+              <Box className="tree-text"><Typography variant="body2">{formatTime(session.start, true)}</Typography>
+                <Typography variant="caption" color="text.secondary">{t('sessionRequests', { count: session.requests })}</Typography></Box>
+            </Box></TableCell>
+            <TableCell><Typography variant="body2" noWrap title={session.models.join(', ')}>{session.models.join(', ') || '—'}</Typography></TableCell>
+            <TableCell><Typography variant="body2" noWrap>{session.user || t('unknownSender')}</Typography>
+              <Typography variant="caption" color="text.secondary" noWrap component="div">{senderLine(t, session)}</Typography></TableCell>
+            <TableCell><Typography variant="body2" noWrap className="trace-username">{session.username || '—'}</Typography></TableCell>
+            <TableCell>{session.blocked > 0 || session.rejected > 0
+              ? <Typography variant="body2" color="error">{t('sessionRejected', { count: session.rejected })}</Typography>
+              : <Typography variant="body2" color="text.secondary">—</Typography>}</TableCell>
+            <TableCell><Typography variant="body2" color={session.blocked ? 'error' : 'text.secondary'}>
+              {session.detected ? t('sessionDetected', { count: session.detected, masked: session.masked }) : '—'}</Typography></TableCell>
+            <TableCell align="right" className="num">{session.requests_with_usage ? <TokenPair input={session.input_tokens} output={session.output_tokens} /> : '—'}</TableCell>
+            <TableCell align="right" className="num">{formatDuration(session.duration_ms)}</TableCell>
+          </TableRow>
+          {isOpen && session.traces.map(row => <RequestRow key={row.id} t={t} row={row} child selected={open === row.id}
+            onOpen={() => onOpen(row.id, ids)} />)}
+        </Fragment>;
+      })}
+      {!data.sessions.length && <EmptyRow t={t} />}
+    </TraceTable>
   </Paper>;
+}
+
+// Ô datetime-local dùng giờ máy, dạng YYYY-MM-DDTHH:mm; server nhận ISO UTC.
+function toInput(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  const pad = number => String(number).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+const fromInput = value => value ? new Date(value).toISOString().replace(/\.\d{3}Z$/, 'Z') : '';
+
+function shortTime(value) {
+  const date = new Date(value);
+  return date.toLocaleString(locale(), { ...(date.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}),
+    day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+// Bộ lọc thời gian: các khoảng có sẵn, hoặc "Tuỳ chọn…" mở lịch chọn từ / đến (bỏ trống "đến" = tới hiện tại).
+function RangeFilter({ t, filters, options, label, allLabel, onChange }) {
+  const anchor = useRef(null);
+  const [draft, setDraft] = useState(null); // { from, to } dạng datetime-local khi đang mở lịch
+  const custom = filters.range === RANGE_CUSTOM;
+  const openPicker = () => setDraft({
+    from: toInput(custom ? filters.from : Date.now() - 86400000),
+    to: custom ? toInput(filters.to) : '',
+  });
+  const invalid = Boolean(draft?.from && draft?.to && draft.from > draft.to);
+  const apply = event => {
+    event.preventDefault();
+    if (invalid || (!draft.from && !draft.to)) return;
+    onChange({ range: RANGE_CUSTOM, from: fromInput(draft.from), to: fromInput(draft.to) });
+    setDraft(null);
+  };
+  const customLabel = `${filters.from ? shortTime(filters.from) : '…'} – ${filters.to ? shortTime(filters.to) : t('rangeNow')}`;
+  // Bấm vào ô là mở lịch luôn (Chrome / Edge / Safari mới); trình duyệt không cho thì vẫn gõ hoặc bấm biểu tượng lịch.
+  const showPicker = event => { try { event.currentTarget.showPicker?.(); } catch { /* không phải thao tác người dùng */ } };
+  const field = key => <TextField type="datetime-local" size="small" label={t(key === 'from' ? 'rangeFrom' : 'rangeTo')}
+    value={draft[key]} onChange={event => setDraft(current => ({ ...current, [key]: event.target.value }))}
+    helperText={key === 'to' ? t('rangeToHint') : undefined} error={invalid}
+    slotProps={{ inputLabel: { shrink: true }, htmlInput: { onClick: showPicker,
+      ...(key === 'from' ? { max: draft.to || undefined } : { min: draft.from || undefined }) } }} />;
+  return <>
+    <TextField ref={anchor} select size="small" label={label} value={filters.range} className="trace-filter"
+      onChange={event => event.target.value !== RANGE_CUSTOM && onChange({ range: event.target.value, from: '', to: '' })}
+      slotProps={{ select: { renderValue: value => value === RANGE_CUSTOM ? customLabel
+        : options.find(([option]) => option === value)?.[1] ?? value } }}>
+      <MenuItem value="">{allLabel}</MenuItem>
+      {options.map(([value, text]) => <MenuItem key={value} value={value}>{text}</MenuItem>)}
+      <MenuItem value={RANGE_CUSTOM} onClick={openPicker}>{t('range_custom')}</MenuItem>
+    </TextField>
+    <Popover open={Boolean(draft)} anchorEl={anchor.current} onClose={() => setDraft(null)}
+      anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }} transformOrigin={{ vertical: 'top', horizontal: 'left' }}>
+      {draft && <Box component="form" className="range-picker" onSubmit={apply}>
+        <Typography className="range-picker-title">{t('range_custom')}</Typography>
+        {field('from')}
+        {field('to')}
+        {invalid && <Typography variant="caption" color="error">{t('rangeInvalid')}</Typography>}
+        <Stack direction="row" spacing={1} sx={{ justifyContent: 'flex-end' }}>
+          <Button color="inherit" onClick={() => setDraft(null)}>{t('cancel')}</Button>
+          <Button type="submit" variant="contained" disabled={invalid || (!draft.from && !draft.to)}>{t('applyRange')}</Button>
+        </Stack>
+      </Box>}
+    </Popover>
+  </>;
 }
 
 export default function Traces({ t, onExpired }) {
   const { pathname } = useLocation();
   const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
   const section = TRACE_SECTIONS.find(([, path]) => path === pathname.replace(/\/+$/, ''))?.[0];
+  const sessionView = section === 'requests' && params.get('view') !== 'list';
   const [filters, setFilters] = useState(EMPTY_FILTERS);
   const [search, setSearch] = useState('');
   const [results, setResults] = useState({});
@@ -344,7 +462,7 @@ export default function Traces({ t, onExpired }) {
   const onExpiredRef = useRef(onExpired);
   onExpiredRef.current = onExpired;
   const query = useMemo(() => new URLSearchParams(Object.entries(filters).filter(([, value]) => value)).toString(), [filters]);
-  const endpoint = section === 'sessions' ? '/traces/sessions' : '/traces';
+  const endpoint = sessionView ? '/traces/sessions' : '/traces';
   const data = results[endpoint]?.data; // kết quả của bộ lọc trước vẫn hiện (mờ đi) trong lúc tải bộ lọc mới
 
   useEffect(() => {
@@ -384,6 +502,8 @@ export default function Traces({ t, onExpired }) {
     return () => clearInterval(timer);
   }, [section]);
 
+  // Trang Phiên cũ nay là một cách xem của trang Request.
+  if (pathname.replace(/\/+$/, '') === '/traces/sessions') return <Navigate to="/traces/requests" replace />;
   if (!section) return <Navigate to="/traces" replace />;
 
   async function loadMore() {
@@ -418,7 +538,7 @@ export default function Traces({ t, onExpired }) {
     }
   }
 
-  const facets = data?.facets || { actions: [], methods: METHODS, labels: [], departments: [], ranges: [], paths: [], models: [] };
+  const facets = data?.facets || { actions: [], methods: METHODS, labels: [], departments: [], ranges: [], models: [] };
   const options = {
     range: facets.ranges.map(value => [value, t(`range_${value}`)]),
     action: facets.actions.map(value => [value, t(`action_${value}`)]),
@@ -428,16 +548,16 @@ export default function Traces({ t, onExpired }) {
     department: facets.departments.map(value => [value, value]),
     source: ['web', 'device'].map(value => [value, t(`source_${value}`)]),
     model: (facets.models || []).map(value => [value, value]),
-    path: (facets.paths || []).map(value => [value, value]),
   };
   // Giá trị đang chọn mà không còn trong danh sách (vd. vừa chọn từ trang khác) vẫn phải hiện được.
   for (const key of FILTERS) {
+    if (key === 'range' && filters.range === RANGE_CUSTOM) continue;
     if (filters[key] && !options[key].some(([value]) => value === filters[key])) options[key].push([filters[key], filters[key]]);
   }
   const filterLabels = { range: 'filterRange', action: 'filterAction', outcome: 'filterOutcome', method: 'filterMethod', label: 'filterLabel',
-    department: 'department', source: 'filterSource', model: 'model', path: 'filterPath' };
+    department: 'department', source: 'filterSource', model: 'model' };
   const allLabels = { range: 'allTime', action: 'allResults', outcome: 'allOutcomes', method: 'allMethods', label: 'allLabels',
-    department: 'allDepartments', source: 'allSources', model: 'allModels', path: 'allPaths' };
+    department: 'allDepartments', source: 'allSources', model: 'allModels' };
   const active = FILTERS.filter(key => filters[key]).length + (filters.q ? 1 : 0);
   const openTrace = (id, ids) => setOpen({ id, ids });
   const position = open && open.ids.includes(open.id) ? { index: open.ids.indexOf(open.id), total: open.ids.length } : null;
@@ -452,8 +572,13 @@ export default function Traces({ t, onExpired }) {
     <Box className="traces-content">
       <Box className="users-heading">
         <Box><Typography component="h1" className="section-title">{t('traces')}</Typography>
-          <Typography color="text.secondary">{t(`tracesIntro_${section}`)}</Typography></Box>
+          <Typography color="text.secondary">{t(`tracesIntro_${sessionView ? 'sessions' : section}`)}</Typography></Box>
         <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+          {section === 'requests' && <ToggleButtonGroup size="small" exclusive value={sessionView ? 'sessions' : 'list'}
+            aria-label={t('traceView')} onChange={(event, value) => value && setParams(value === 'list' ? { view: 'list' } : {})}>
+            <ToggleButton value="sessions">{t('traceView_sessions')}</ToggleButton>
+            <ToggleButton value="list">{t('traceView_list')}</ToggleButton>
+          </ToggleButtonGroup>}
           {section === 'requests' && <Button color="inherit" startIcon={<DownloadRounded />} onClick={exportTraces}
             loading={exporting} loadingPosition="start">{t('exportTraces')}</Button>}
           <Button variant="outlined" color="inherit" startIcon={<RefreshRounded />}
@@ -475,7 +600,9 @@ export default function Traces({ t, onExpired }) {
                   onClick={() => setFilters(current => ({ ...current, deep: current.deep ? '' : '1' }))}>
                   <ManageSearchRounded fontSize="small" /></IconButton></Tooltip></InputAdornment>,
             }, htmlInput: { maxLength: 200 } }} />
-          {FILTERS.map(key => <TextField key={key} select size="small" label={t(filterLabels[key])} value={filters[key]}
+          {FILTERS.map(key => key === 'range' ? <RangeFilter key={key} t={t} filters={filters} options={options.range}
+            label={t(filterLabels.range)} allLabel={t(allLabels.range)}
+            onChange={values => setFilters(current => ({ ...current, ...values }))} /> : <TextField key={key} select size="small" label={t(filterLabels[key])} value={filters[key]}
             onChange={event => setFilters(current => ({ ...current, [key]: event.target.value }))} className="trace-filter">
             <MenuItem value="">{t(allLabels[key])}</MenuItem>
             {options[key].map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
@@ -492,9 +619,9 @@ export default function Traces({ t, onExpired }) {
             navigate('/traces/requests');
           }} />}
           {section === 'tokens' && analytics && <Tokens t={t} analytics={analytics} />}
-          {section === 'requests' && data.traces && <Requests t={t} data={data} open={open?.id} onOpen={openTrace}
+          {section === 'requests' && !sessionView && data.traces && <Requests t={t} data={data} open={open?.id} onOpen={openTrace}
             loadMore={loadMore} more={more} />}
-          {section === 'sessions' && data.sessions && <Sessions t={t} data={data} open={open?.id} onOpen={openTrace} />}
+          {sessionView && data.sessions && <Sessions t={t} data={data} open={open?.id} onOpen={openTrace} />}
         </Box>}
     </Box>
     <Drawer anchor="right" open={Boolean(open)} onClose={() => setOpen(null)} className="trace-drawer">

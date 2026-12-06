@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from select import select
 from unittest.mock import patch
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'network'))
 from proxy import reverse_proxy as proxy  # noqa: E402
@@ -66,6 +67,7 @@ class Upstream(BaseHTTPRequestHandler):
             'path': self.path, 'payload': payload, 'cookie': self.headers.get('Cookie'),
             'key': self.headers.get('Authorization') or self.headers.get('X-Api-Key'),
             'auth_user': self.headers.get('X-Auth-User'),
+            'conversation_header': self.headers.get('X-Conversation-Id'),
         }).encode())
 
     def stream(self, payload):
@@ -635,9 +637,11 @@ class WebTests(unittest.TestCase):
         # Gọi provider bằng service token phải kèm tài khoản có thật.
         self.assertEqual(self.proxy_call('POST', '/openai/v1/responses', service, body)[0], 401)
         self.assertEqual(self.proxy_call('POST', '/openai/v1/responses', {**service, 'X-Auth-User': 'ghost'}, body)[0], 403)
-        status, result = self.proxy_call('POST', '/openai/v1/responses', {**service, 'X-Auth-User': 'hr1'}, body)
+        status, result = self.proxy_call('POST', '/openai/v1/responses', {**service, 'X-Auth-User': 'hr1',
+                                                                          'X-Conversation-Id': 'c' * 24}, body)
         self.assertEqual(status, 200, result)
         self.assertIsNone(result['auth_user'])  # không lộ tài khoản lên provider
+        self.assertIsNone(result['conversation_header'])
         self.assertEqual(result['key'], 'Bearer test-org-key')
         self.assertIn('[EMAIL_', result['payload']['input'])
         entry = json.loads((self.tmp / 'audit.jsonl').read_text(encoding='utf-8').splitlines()[-1])
@@ -645,10 +649,14 @@ class WebTests(unittest.TestCase):
 
     def test_traces_show_masking_method_and_are_admin_only(self):
         cookie = self.login('hr1')
-        status, _ = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Email trace.case@example.com'})
+        status, events = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Email trace.case@example.com'})
         self.assertEqual(status, 200)
-        status, _ = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Ghi chú vết, thẻ 4111 1111 1111 1111'})
+        conversation_id = events[0]['conversation']['id']
+        status, _ = self.chat(cookie, {'model': 'gpt-5.5', 'conversation_id': conversation_id,
+                                       'content': 'Ghi chú vết, thẻ 4111 1111 1111 1111'})
         self.assertEqual(status, 403)
+        status, other = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Hội thoại khác'})  # ngay sau, hội thoại mới
+        self.assertEqual(status, 200)
         self.assertEqual(self.request('GET', '/api/traces', cookie=cookie)[0], 403)
         service = {'Authorization': f'Bearer {SERVICE_TOKEN}'}
         self.assertEqual(self.proxy_call('GET', '/internal/traces', {**service, 'X-Auth-User': 'hr1'})[0], 403)
@@ -671,11 +679,13 @@ class WebTests(unittest.TestCase):
         stats = self.request('GET', f"/api/traces?q={blocked['id']}&outcome=blocked&range=24h", cookie=admin)[1]['analytics']
         self.assertEqual(stats['totals']['requests'], 1)
         self.assertEqual(stats['totals']['blocked_requests'], 1)
+        # Request bị chặn mang cả lượt trước của hội thoại (email) làm lịch sử.
         self.assertEqual(stats['detections']['by_label'], [
+            {'label': 'EMAIL', 'dictionary': 0, 'regex': 1, 'ner': 0, 'total': 1},
             {'label': 'CREDIT_CARD', 'dictionary': 0, 'regex': 1, 'ner': 0, 'total': 1}])
         self.assertEqual(sum(bucket['blocked'] for bucket in stats['timeline']['buckets']), 1)
-        self.assertEqual(stats['detections']['by_rule'], [
-            {'rule': 'credit_card_luhn', 'label': 'CREDIT_CARD', 'method': 'regex', 'count': 1, 'requests': 1}])
+        self.assertIn({'rule': 'credit_card_luhn', 'label': 'CREDIT_CARD', 'method': 'regex', 'count': 1, 'requests': 1},
+                      stats['detections']['by_rule'])
         self.assertEqual(stats['detections']['by_department'][0]['key'], 'HR')
         stats = self.request('GET', '/api/traces?method=regex', cookie=admin)[1]['analytics']
         self.assertGreaterEqual(stats['totals']['input_tokens'], 21)
@@ -687,24 +697,44 @@ class WebTests(unittest.TestCase):
         data = self.request('GET', '/api/traces?path=/openai/v1/responses&model=gpt-5.5&limit=200', cookie=admin)[1]
         self.assertTrue(data['traces'])
         self.assertEqual({(t['path'], t['model']) for t in data['traces']}, {('/openai/v1/responses', 'gpt-5.5')})
-        self.assertIn('/openai/v1/responses', data['facets']['paths'])
+        self.assertNotIn('paths', data['facets'])
+        # Phòng ban: luôn đủ các phòng của policy.json, kể cả phòng chưa có request.
+        departments = list(json.loads(proxy.POLICY_FILE.read_text(encoding='utf-8'))['departments'])
+        self.assertEqual(data['facets']['departments'], departments)
+        self.assertEqual(self.request('GET', '/api/traces/sessions', cookie=admin)[1]['facets']['departments'], departments)
+        # Khoảng thời gian tự chọn: from / to (ISO 8601 có múi giờ, được bỏ một đầu); sai định dạng hoặc ngược → 400.
+        newest = data['traces'][0]['ts']
+        window = self.request('GET', f"/api/traces?from={quote(newest)}&to={quote(newest)}&limit=200", cookie=admin)[1]
+        self.assertTrue(window['traces'])
+        self.assertEqual({t['ts'] for t in window['traces']}, {newest})
+        self.assertEqual(self.request('GET', '/api/traces?to=2000-01-01T00:00:00Z', cookie=admin)[1]['traces'], [])
+        self.assertTrue(self.request('GET', '/api/traces?from=2000-01-01T00:00:00Z&range=1h', cookie=admin)[1]['traces'])
+        for bad in ('from=hôm-qua', 'from=2026-12-06T10:00:00', 'from=2026-12-06T10:00:00Z&to=2026-12-05T10:00:00Z'):
+            self.assertEqual(self.request('GET', f'/api/traces?{quote(bad, safe="=&")}', cookie=admin)[0], 400, bad)
         self.assertIn('gpt-5.5', data['facets']['models'])
         self.assertEqual(self.request('GET', f"/api/traces?q=dept.masked&path=/openai/v1/responses", cookie=admin)[1]['traces'], [])
         deep = self.request('GET', '/api/traces?q=dept.masked&deep=1&limit=200', cookie=admin)[1]['traces']
         self.assertIn(sent['id'], [t['id'] for t in deep])
-        # Phiên: hai request liên tiếp của hr1 nằm cùng một phiên, theo thứ tự thời gian.
+        # Phiên web = một hội thoại: hai request của hội thoại đầu, theo thứ tự thời gian; hội thoại mở ngay sau
+        # (cùng người, cách vài giây) là phiên khác.
+        self.assertEqual((sent['conversation_id'], blocked['conversation_id']), (conversation_id, conversation_id))
         status, data, _ = self.request('GET', '/api/traces/sessions?source=web', cookie=admin)
         self.assertEqual(status, 200, data)
         session = next(s for s in data['sessions'] if blocked['id'] in [t['id'] for t in s['traces']])
         ids = [t['id'] for t in session['traces']]
-        self.assertEqual(ids.index(blocked['id']) - ids.index(sent['id']), 1)
-        self.assertEqual((session['username'], session['department'], session['requests']), ('hr1', 'HR', len(ids)))
+        self.assertEqual(ids, [sent['id'], blocked['id']])
+        self.assertEqual((session['conversation_id'], session['username'], session['department'], session['requests']),
+                         (conversation_id, 'hr1', 'HR', 2))
+        newer = next(s for s in data['sessions'] if s['conversation_id'] == other[0]['conversation']['id'])
+        self.assertEqual((newer['requests'], newer['username']), (1, 'hr1'))
+        found = self.request('GET', f'/api/traces?conversation={conversation_id}', cookie=admin)[1]['traces']
+        self.assertEqual({t['id'] for t in found}, {sent['id'], blocked['id']})
         self.assertGreaterEqual(session['blocked'], 1)
         self.assertEqual(session['requests_with_usage'], sum(t['input_tokens'] is not None for t in session['traces']))
         # Export: trace đầy đủ theo bộ lọc.
         status, data, _ = self.request('GET', f"/api/traces/export?q={blocked['id']}", cookie=admin)
         self.assertEqual((status, len(data['traces']), data['truncated']), (200, 1, False))
-        self.assertEqual(data['traces'][0]['findings'][0]['label'], 'CREDIT_CARD')
+        self.assertEqual([f['label'] for f in data['traces'][0]['findings']], ['EMAIL', 'CREDIT_CARD'])
         self.assertEqual(self.request('GET', '/api/traces/sessions', cookie=cookie)[0], 403)
 
         status, data, _ = self.request('GET', f"/api/traces/{sent['id']}", cookie=admin)
@@ -746,7 +776,7 @@ class WebTests(unittest.TestCase):
         # Request trước / sau của cùng người gửi tới cùng path, để so sánh (diff).
         self.assertEqual(trace['previous_id'], sent['id'])
         self.assertEqual(self.request('GET', f"/api/traces/{sent['id']}", cookie=admin)[1]['trace']['next_id'], blocked['id'])
-        self.assertTrue(trace['findings'][0]['blocked'])
+        self.assertEqual({f['label']: f['blocked'] for f in trace['findings']}, {'EMAIL': False, 'CREDIT_CARD': True})
         self.assertEqual(trace['spans'][3]['status'], 'error')
         self.assertEqual(self.request('GET', '/api/traces/000000000000', cookie=admin)[0], 404)
         self.assertEqual(self.request('GET', '/api/traces/not-an-id', cookie=admin)[0], 404)
@@ -772,7 +802,8 @@ class WebTests(unittest.TestCase):
         self.assertEqual(usage('application/json', '{"type": "error"}'), (None, None, None, None))
         # traces.db của bản trước (chưa có cột token / cache): mở là tự thêm cột và điền từ detail.
         old = self.tmp / 'old-traces.db'
-        added = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'detections')
+        added = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'detections',
+                 'conversation_id')
         with closing(sqlite3.connect(old)) as con, con:
             con.execute('\n'.join(line for line in traces.SCHEMA.splitlines()
                                   if not line.strip().startswith(added)))
@@ -783,6 +814,7 @@ class WebTests(unittest.TestCase):
                             'findings': [{'method': 'regex', 'label': 'EMAIL', 'rule': 'email', 'count': 2}]}),))
         found = traces.get('abc', old)
         self.assertEqual((found['input_tokens'], found['output_tokens'], found['cache_read_tokens']), (9, 6, 4))
+        self.assertIsNone(found['conversation_id'])
         self.assertEqual((found['previous_id'], found['next_id']), (None, None))
         stats = traces.search({}, old)['analytics']
         self.assertEqual(stats['detections']['by_method'], {'dictionary': 0, 'regex': 2, 'ner': 0})

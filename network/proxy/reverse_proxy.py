@@ -17,7 +17,8 @@ Luồng xử lý mỗi request:
      - device token (MDM cấp cho laptop): phòng ban lấy từ mdm/devices.json, tài khoản từ
        bảng users theo device_id. Máy bị MDM thu hồi (status != active) bị từ chối.
      - service token của web backend (mdm/devices.json "services") kèm X-Auth-User = tài khoản
-       đã đăng nhập trên web: phòng ban lấy từ bảng users.
+       đã đăng nhập trên web: phòng ban lấy từ bảng users. X-Conversation-Id (id hội thoại trong
+       lịch sử chat web) chỉ được ghi vào audit / trace; cả hai header không gửi lên provider.
      Token OAuth của gói Claude cá nhân (sk-ant-oat...), API key riêng của Anthropic
      (sk-ant-api...) hoặc của OpenAI (sk-...) bị từ chối.
   2. Lấy policy của phòng ban (policy.json). Chỉ cho phép các path của phòng đó.
@@ -162,7 +163,9 @@ def stop_provider_on_disconnect(client, provider_socket):
 
 HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding",
        "accept-encoding", "te", "upgrade", "proxy-connection"}
-CREDS = {"authorization", "x-api-key", "openai-organization", "openai-project", "x-auth-user"}
+CREDS = {"authorization", "x-api-key", "openai-organization", "openai-project", "x-auth-user", "x-conversation-id"}
+# Id hội thoại web (chat.db của backend) trong X-Conversation-Id: trace gom phiên theo id này.
+CONVERSATION_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 # Path chat mà web backend gọi cho từng bên; phòng ban không được gọi path này thì model của bên đó bị tắt.
 WEB_CHAT_PATHS = {"anthropic": "/v1/messages", "openai": "/openai/v1/responses"}
 TRACE_ROUTE = re.compile(r"/internal/traces(?:/([0-9a-f]{12}|sessions|export))?")
@@ -423,7 +426,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def identify(self) -> tuple[dict | None, int, str]:
         """(danh tính, mã lỗi, lý do). Mã lỗi 0 = hợp lệ.
-        Danh tính: source (device / web), username, device_id, user, department."""
+        Danh tính: source (device / web), username, device_id, user, department, conversation_id (chỉ web)."""
         token = self.token()
         if not token:
             return None, 401, "Thiếu device token"
@@ -441,7 +444,7 @@ class Handler(BaseHTTPRequestHandler):
         if dev is None:
             return None, 401, "Device token không hợp lệ hoặc máy chưa đăng ký MDM"
         identity = {"source": "device", "username": account_for(dev["device_id"]), "device_id": dev["device_id"],
-                    "user": dev["user"], "department": dev["department"]}
+                    "user": dev["user"], "department": dev["department"], "conversation_id": None}
         if dev.get("status") != "active" or not dev.get("managed"):
             return identity, 403, f"Thiết bị {dev['device_id']} đã bị thu hồi trên MDM"
         return identity, 0, ""
@@ -454,8 +457,10 @@ class Handler(BaseHTTPRequestHandler):
         row = user_row("username", username)
         if row is None:
             return None, 403, f"Tài khoản {username} không tồn tại"
+        conversation = (self.headers.get("x-conversation-id") or "").strip()
         return {"source": "web", "username": row["username"], "device_id": None,
-                "user": row["full_name"], "department": row["department"]}, 0, ""
+                "user": row["full_name"], "department": row["department"],
+                "conversation_id": conversation if CONVERSATION_ID.fullmatch(conversation) else None}, 0, ""
 
     # ---------- trace ----------
     def begin(self, name: str, **attributes) -> dict:
@@ -566,11 +571,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(403, {"error": "forbidden"})
         target = TRACE_ROUTE.fullmatch(path)[1]
         params = {k: v[-1] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        if target in (None, "sessions"):
+            # Bộ lọc phòng ban luôn có đủ các phòng trong policy.json, kể cả phòng chưa có request nào.
+            try:
+                departments = list(load_json(POLICY_FILE)["departments"])
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                print(f"[proxy] /internal/traces lỗi cấu hình: {error}", flush=True)
+                return self.reply_json(500, {"error": "serviceUnavailable"})
         try:
-            if target is None:
-                return self.reply_json(200, traces.search(params))
-            if target == "sessions":
-                return self.reply_json(200, traces.sessions(params))
+            if target in (None, "sessions"):
+                found = (traces.search if target is None else traces.sessions)(params)
+                found["facets"]["departments"] = departments
+                return self.reply_json(200, found)
             if target == "export":
                 return self.reply_json(200, traces.export(params))
             found = traces.get(target)

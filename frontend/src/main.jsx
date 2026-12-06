@@ -23,8 +23,8 @@ const Traces = lazy(() => import('./Traces.jsx'));
 const ADMIN_PAGES = {
   '/users': { label: 'users', icon: GroupsOutlined },
   '/traces': { label: 'traces', icon: TimelineOutlined, children: [
-    ['/traces', 'tracesNav_overview'], ['/traces/requests', 'tracesNav_requests'], ['/traces/sessions', 'tracesNav_sessions'],
-    ['/traces/sensitive', 'tracesNav_sensitive'], ['/traces/tokens', 'tracesNav_tokens'],
+    ['/traces', 'tracesNav_overview'], ['/traces/requests', 'tracesNav_requests'], ['/traces/sensitive', 'tracesNav_sensitive'],
+    ['/traces/tokens', 'tracesNav_tokens'],
   ] },
 };
 
@@ -275,7 +275,7 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
     if (id === conversationId) startChat();
   }
   const history = <Box component="aside" className="conversation-history">
-    <ListItemButton component={Link} to="/chat" className="new-chat" onClick={startChat}>
+    <ListItemButton component={Link} draggable={false} to="/chat" className="new-chat" onClick={startChat}>
       <ListItemIcon><AddRounded fontSize="small" /></ListItemIcon><ListItemText>{t('newChat')}</ListItemText>
     </ListItemButton>
     <Typography component="h2" id="conversation-history-title" variant="body2" color="text.secondary">
@@ -283,7 +283,7 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
     </Typography>
     {recent.length ? <List component="nav" aria-labelledby="conversation-history-title" disablePadding>
       {recent.map(item => <Box key={item.id} className="history-item">
-        <ListItemButton component={Link} to="/chat"
+        <ListItemButton component={Link} draggable={false} to="/chat"
           selected={item.id === conversationId} aria-current={item.id === conversationId ? 'true' : undefined}
           title={item.title} onClick={() => openConversation(item.id)}>
           <ListItemText primary={item.title} slotProps={{ primary: { noWrap: true } }} />
@@ -305,7 +305,7 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
     }
   }
   const PageIcon = adminPage ? ADMIN_PAGES[adminPage].icon : ChatBubbleOutlineRounded;
-  const childLinks = children => children.map(child => <ListItemButton key={child.path} component={Link} to={child.path}
+  const childLinks = children => children.map(child => <ListItemButton key={child.path} component={Link} draggable={false} to={child.path}
     selected={child.selected} aria-current={child.selected ? 'page' : undefined} onClick={() => setDrawer(false)} className="nav-child">
     <ListItemText>{child.label}</ListItemText>
   </ListItemButton>);
@@ -338,7 +338,7 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
                 <Typography className="nav-flyout-title">{label}</Typography>
                 {childLinks(children)}
               </Box> : label}>
-              <ListItemButton component={Link} to={to} selected={selected && !inline} aria-label={label}
+              <ListItemButton component={Link} draggable={false} to={to} selected={selected && !inline} aria-label={label}
                 aria-current={selected && !children ? 'page' : undefined} onClick={() => setDrawer(false)}>
                 <ListItemIcon><Icon fontSize="small" /></ListItemIcon>
                 {!compact && <ListItemText>{label}</ListItemText>}
