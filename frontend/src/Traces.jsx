@@ -2,9 +2,9 @@
 // Bộ lọc ở đầu trang dùng chung cho mọi trang con (lọc trước, rồi mới tính biểu đồ / gom phiên).
 // Bấm một request mở ngăn chi tiết (TraceDetail.jsx); phím j / k chuyển request trong danh sách đang xem.
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
-import { Alert, Box, Button, Chip, CircularProgress, Drawer, FormControlLabel, IconButton, InputAdornment, MenuItem,
-  Paper, Stack, Switch, Tab, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tabs, TextField,
+import { Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { Alert, Box, Button, Chip, CircularProgress, Drawer, IconButton, InputAdornment, MenuItem,
+  Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField,
   ToggleButton, ToggleButtonGroup, Tooltip, Typography } from '@mui/material';
 import { ChevronRightRounded, DownloadRounded, ExpandMoreRounded, ManageSearchRounded, RefreshRounded,
   SearchRounded } from '@mui/icons-material';
@@ -20,7 +20,7 @@ export const TRACE_SECTIONS = [
 ];
 const FILTERS = ['range', 'action', 'outcome', 'method', 'label', 'department', 'source', 'model', 'path'];
 const EMPTY_FILTERS = { q: '', deep: '', ...Object.fromEntries(FILTERS.map(key => [key, ''])) };
-const REFRESH_MS = 5000;
+const REFRESH_MS = 5000; // trang luôn tự tải lại để bắt request mới
 // Màu mỗi series là biến CSS --c-* (styles.css); thứ tự chồng cột từ dưới lên.
 const OUTCOME_SERIES = [['clean', '--c-clean'], ['detected', '--c-detected'], ['rejected', '--c-rejected'], ['blocked', '--c-blocked']];
 const METHOD_SERIES = METHODS.map(method => [method, `--c-${method}`]);
@@ -339,7 +339,7 @@ export default function Traces({ t, onExpired }) {
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [version, setVersion] = useState(0);
-  const [live, setLive] = useState(false);
+  const polling = useRef(false); // lần tải do hẹn giờ: không làm mờ kết quả đang xem
   const [open, setOpen] = useState(null); // { id, ids }: request đang mở và danh sách để đi j / k
   const onExpiredRef = useRef(onExpired);
   onExpiredRef.current = onExpired;
@@ -354,21 +354,35 @@ export default function Traces({ t, onExpired }) {
   useEffect(() => {
     if (!section) return undefined;
     const request = new AbortController();
-    setError('');
-    setLoading(true); // giữ kết quả cũ (mờ đi) cho tới khi có kết quả mới
+    const quiet = polling.current;
+    polling.current = false;
+    if (!quiet) {
+      setError('');
+      setLoading(true); // giữ kết quả cũ (mờ đi) cho tới khi có kết quả mới
+    }
     api(`${endpoint}${query ? `?${query}` : ''}`, { signal: request.signal })
-      .then(found => setResults(current => ({ ...current, [endpoint]: { query, data: found } }))).catch(failure => {
+      .then(found => {
+        setError('');
+        setResults(current => ({ ...current, [endpoint]: { query, data: found } }));
+      }).catch(failure => {
         if (failure.name === 'AbortError') return;
         if (failure.message === 'signInRequired') onExpiredRef.current();
         else setError(failure.message);
       }).finally(() => { if (!request.signal.aborted) setLoading(false); });
     return () => request.abort();
   }, [endpoint, query, version, section]);
+  // Bỏ qua khi tab ẩn, đang tải, hoặc đã bấm "Tải thêm" (tải lại sẽ mất các trang đã nạp; nút Làm mới vẫn dùng được).
+  const pollState = useRef({});
+  pollState.current = { loading, extended: results[endpoint]?.extended };
   useEffect(() => {
-    if (!live) return undefined;
-    const timer = setInterval(() => setVersion(value => value + 1), REFRESH_MS);
+    if (!section) return undefined;
+    const timer = setInterval(() => {
+      if (document.hidden || pollState.current.loading || pollState.current.extended) return;
+      polling.current = true;
+      setVersion(value => value + 1);
+    }, REFRESH_MS);
     return () => clearInterval(timer);
-  }, [live]);
+  }, [section]);
 
   if (!section) return <Navigate to="/traces" replace />;
 
@@ -378,7 +392,8 @@ export default function Traces({ t, onExpired }) {
       const params = new URLSearchParams(query);
       params.set('cursor', data.next);
       const page = await api(`/traces?${params}`);
-      setResults(current => ({ ...current, '/traces': { query, data: { ...data, traces: [...data.traces, ...page.traces], next: page.next } } }));
+      setResults(current => ({ ...current, '/traces': { query, extended: true,
+        data: { ...data, traces: [...data.traces, ...page.traces], next: page.next } } }));
     } catch (failure) {
       if (failure.message === 'signInRequired') onExpired();
       else setError(failure.message);
@@ -439,18 +454,12 @@ export default function Traces({ t, onExpired }) {
         <Box><Typography component="h1" className="section-title">{t('traces')}</Typography>
           <Typography color="text.secondary">{t(`tracesIntro_${section}`)}</Typography></Box>
         <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-          <FormControlLabel control={<Switch checked={live} onChange={event => setLive(event.target.checked)} />}
-            label={t('autoRefresh')} />
           {section === 'requests' && <Button color="inherit" startIcon={<DownloadRounded />} onClick={exportTraces}
             loading={exporting} loadingPosition="start">{t('exportTraces')}</Button>}
           <Button variant="outlined" color="inherit" startIcon={<RefreshRounded />}
             onClick={() => setVersion(value => value + 1)}>{t('refresh')}</Button>
         </Stack>
       </Box>
-      <Tabs value={section} component="nav" aria-label={t('traces')} variant="scrollable" allowScrollButtonsMobile className="trace-subnav">
-        {TRACE_SECTIONS.map(([name, path]) => <Tab key={name} value={name} label={t(`tracesNav_${name}`)}
-          component={Link} to={path} aria-current={section === name ? 'page' : undefined} />)}
-      </Tabs>
       {error && <Alert severity="error" sx={{ mb: 2 }} action={<Button color="inherit"
         onClick={() => setVersion(value => value + 1)}>{t('retry')}</Button>}>{t(error)}</Alert>}
       {notice && <Alert severity="info" sx={{ mb: 2 }} onClose={() => setNotice('')}>{notice}</Alert>}

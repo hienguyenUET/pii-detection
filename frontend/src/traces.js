@@ -155,33 +155,56 @@ function partsOf(content) {
 // Body request (đã che) -> [{ role, parts }]: system / instructions trước, rồi messages hoặc input.
 export function conversationOf(body) {
   if (!body || typeof body !== 'object') return [];
+  // raw: đúng phần JSON của body mà lượt này đến từ (chế độ xem JSON).
   const turns = [];
-  if (body.system) turns.push({ role: 'system', parts: partsOf(body.system) });
-  if (typeof body.instructions === 'string' && body.instructions) turns.push({ role: 'system', parts: partsOf(body.instructions) });
+  if (body.system) turns.push({ role: 'system', parts: partsOf(body.system), raw: { system: body.system } });
+  if (typeof body.instructions === 'string' && body.instructions) {
+    turns.push({ role: 'system', parts: partsOf(body.instructions), raw: { instructions: body.instructions } });
+  }
   const items = typeof body.input === 'string' ? [{ role: 'user', content: body.input }]
     : Array.isArray(body.messages) ? body.messages : Array.isArray(body.input) ? body.input : [];
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
+    const raw = typeof body.input === 'string' ? { input: body.input } : item;
     if (item.role === 'tool') { // Chat Completions: kết quả công cụ
-      turns.push({ role: 'tool', parts: [{ kind: 'tool_result', name: item.tool_call_id,
+      turns.push({ role: 'tool', raw, parts: [{ kind: 'tool_result', name: item.tool_call_id,
         text: typeof item.content === 'string' ? item.content : textOf(item.content) }] });
     } else if (item.role) {
       const parts = partsOf(item.content);
       for (const call of item.tool_calls || []) {
         parts.push({ kind: 'tool_call', name: call.function?.name, text: prettyArguments(call.function?.arguments) });
       }
-      turns.push({ role: ['developer', 'system'].includes(item.role) ? 'system' : item.role, parts });
+      turns.push({ role: ['developer', 'system'].includes(item.role) ? 'system' : item.role, parts, raw });
     } else if (item.type === 'function_call' || item.type === 'custom_tool_call') { // Responses
-      turns.push({ role: 'assistant', parts: [{ kind: 'tool_call', name: item.name, text: prettyArguments(item.arguments ?? item.input) }] });
+      turns.push({ role: 'assistant', raw, parts: [{ kind: 'tool_call', name: item.name, text: prettyArguments(item.arguments ?? item.input) }] });
     } else if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
-      turns.push({ role: 'tool', parts: [{ kind: 'tool_result', name: item.call_id,
+      turns.push({ role: 'tool', raw, parts: [{ kind: 'tool_result', name: item.call_id,
         text: typeof item.output === 'string' ? item.output : JSON.stringify(item.output, null, 2) }] });
     } else {
-      turns.push({ role: item.type || 'item', parts: THINKING_TYPES.has(item.type) ? [{ kind: 'thinking', text: '' }]
+      turns.push({ role: item.type || 'item', raw, parts: THINKING_TYPES.has(item.type) ? [{ kind: 'thinking', text: '' }]
         : [{ kind: 'other', text: JSON.stringify(item, null, 2) }] });
     }
   }
   return turns;
+}
+
+// Plugin rehype cho react-markdown: tô placeholder trong cây HTML đã dựng từ markdown, giống chế độ plain.
+export function rehypePlaceholders({ methods = {} } = {}) {
+  const mark = part => ({ type: 'element', tagName: 'mark', children: [{ type: 'text', value: part.text }],
+    properties: { className: ['ph', `ph--${methods[part.text] || 'other'}`], title: part.label } });
+  const visit = node => {
+    if (!node.children) return;
+    node.children = node.children.flatMap(child => {
+      if (child.type !== 'text') {
+        visit(child);
+        return [child];
+      }
+      const parts = splitPlaceholders(child.value);
+      if (!parts.some(part => part.label)) return [child];
+      return parts.map(part => part.label ? mark(part) : { type: 'text', value: part.text });
+    });
+  };
+  return tree => visit(tree);
 }
 
 // Placeholder -> phương pháp đã phát hiện ra nó (để tô màu trong body / hội thoại).

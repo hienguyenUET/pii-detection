@@ -2,12 +2,12 @@ import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useM
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Navigate, useLocation } from 'react-router-dom';
 import { Alert, Avatar, Box, Button, CircularProgress, CssBaseline, Drawer, IconButton,
-  InputAdornment, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack,
+  InputAdornment, List, ListItem, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack,
   TextField, Tooltip, Typography, useMediaQuery } from '@mui/material';
 import { AddRounded, AutoAwesomeRounded, CheckRounded, CloseRounded, DarkModeOutlined, DeleteOutlineRounded,
   GroupsOutlined, LightModeOutlined, LockOutlined, LogoutRounded, MenuOpenRounded, MenuRounded, PersonOutlineRounded,
   TimelineOutlined, TranslateRounded, ViewSidebarOutlined, VisibilityOffOutlined, VisibilityOutlined,
-  ChatBubbleOutlineRounded } from '@mui/icons-material';
+  ChatBubbleOutlineRounded, ExpandLessRounded, ExpandMoreRounded } from '@mui/icons-material';
 import { ThemeProvider } from '@mui/material/styles';
 import { api } from './api.js';
 import { languages, translator } from './i18n.js';
@@ -152,11 +152,23 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
   const desktop = useMediaQuery('(min-width: 840px)');
   const [collapsed, setCollapsed] = useState(true);
   const [drawer, setDrawer] = useState(false);
+  // Mục điều hướng đang mở tooltip / submenu (đường dẫn). Tự giữ trạng thái để submenu không đóng khi bấm trang con, xem onClose bên dưới.
+  const [navTip, setNavTip] = useState(null);
+  // Submenu mở / đóng của từng mục khi sidebar mở rộng (mặc định mở). Không phụ thuộc trang đang xem: bấm sang menu khác
+  // (Trò chuyện, Người dùng) thì submenu giữ nguyên. Trình duyệt nhớ lựa chọn.
+  const [navOpen, setNavOpen] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('dept-nav-open')) || {}; } catch { return {}; }
+  });
+  useEffect(() => { localStorage.setItem('dept-nav-open', JSON.stringify(navOpen)); }, [navOpen]);
   const [conversations, setConversations] = useState(() => [blankConversation(0)]);
   const [conversationId, setConversationId] = useState(0);
   const [error, setError] = useState('');
   const [signingOut, setSigningOut] = useState(false);
   const nextChatId = useRef(1);
+  // Trang con xem gần nhất của mỗi trang quản trị: bấm mục cha (vd. Trace request) thì ở lại / quay về trang con đó,
+  // không nhảy về trang con đầu tiên.
+  const lastSubpage = useRef({});
+  if (adminPage && ADMIN_PAGES[adminPage].children?.some(([to]) => to === pathname)) lastSubpage.current[adminPage] = pathname;
   const [historyWidth, setHistoryWidth] = useState(() =>
     historyWidthOf(Number(localStorage.getItem('dept-history-width')) || HISTORY.initial));
   const [historyOpen, setHistoryOpen] = useState(() => localStorage.getItem('dept-history-open') !== 'false');
@@ -288,11 +300,15 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
   const navigation = [{ path: '/chat', label: t('chat'), icon: ChatBubbleOutlineRounded, selected: !adminPage }];
   if (user.role === 'admin') {
     for (const [path, { label, icon, children }] of Object.entries(ADMIN_PAGES)) {
-      navigation.push({ path, label: t(label), icon, selected: adminPage === path,
-        children: adminPage === path ? children?.map(([to, key]) => ({ path: to, label: t(key), selected: pathname === to })) : undefined });
+      navigation.push({ path, to: lastSubpage.current[path] || path, label: t(label), icon, selected: adminPage === path,
+        children: children?.map(([to, key]) => ({ path: to, label: t(key), selected: pathname === to })) });
     }
   }
   const PageIcon = adminPage ? ADMIN_PAGES[adminPage].icon : ChatBubbleOutlineRounded;
+  const childLinks = children => children.map(child => <ListItemButton key={child.path} component={Link} to={child.path}
+    selected={child.selected} aria-current={child.selected ? 'page' : undefined} onClick={() => setDrawer(false)} className="nav-child">
+    <ListItemText>{child.label}</ListItemText>
+  </ListItemButton>);
   function renderSidebar(compact) {
     const toggleLabel = t(desktop ? (compact ? 'expandNav' : 'collapseNav') : (compact ? 'openNav' : 'closeNav'));
     const ToggleIcon = compact ? MenuRounded : desktop ? MenuOpenRounded : CloseRounded;
@@ -306,21 +322,41 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
           }}><ToggleIcon /></IconButton></Tooltip>
       </Box>
       <List component="nav" aria-label={t('workspace')} disablePadding>
-        {navigation.map(({ path, label, icon: Icon, selected, children }) => <Fragment key={path}>
-          <Tooltip title={compact ? label : ''} placement="right">
-            <ListItemButton component={Link} to={path} selected={selected && !children} aria-label={label}
-              aria-current={selected && !children ? 'page' : undefined} onClick={() => setDrawer(false)}>
-              <ListItemIcon><Icon fontSize="small" /></ListItemIcon>
-              {!compact && <ListItemText>{label}</ListItemText>}
-            </ListItemButton>
-          </Tooltip>
-          {!compact && children && <List component="div" disablePadding className="nav-children" aria-label={label}>
-            {children.map(child => <ListItemButton key={child.path} component={Link} to={child.path} selected={child.selected}
-              aria-current={child.selected ? 'page' : undefined} onClick={() => setDrawer(false)} className="nav-child">
-              <ListItemText>{child.label}</ListItemText>
-            </ListItemButton>)}
-          </List>}
-        </Fragment>)}
+        {navigation.map(({ path, to = path, label, icon: Icon, selected, children }) => {
+          // Sidebar mở: trang con hiện ngay dưới mục, mở / đóng bằng nút mũi tên (navOpen). Sidebar thu gọn: hover / focus
+          // vào biểu tượng hiện submenu bên phải thay cho tooltip tên trang.
+          const expanded = navOpen[path] !== false;
+          const inline = !compact && children && expanded;
+          const flyout = compact && children;
+          const link = <Tooltip placement="right" classes={flyout ? { tooltip: 'nav-flyout' } : undefined}
+              enterDelay={flyout ? 100 : undefined} leaveDelay={flyout ? 150 : undefined}
+              // Bấm chuột vào một trang con làm mục vừa bấm trước đó (biểu tượng hoặc trang con khác) mất focus, và MUI
+              // coi đó như rời chuột nên đóng submenu dù chuột vẫn nằm trên nó. Submenu chỉ đóng khi rời chuột hoặc Esc.
+              open={navTip === path} onOpen={() => setNavTip(path)}
+              onClose={event => { if (!(flyout && event?.type === 'blur')) setNavTip(current => current === path ? null : current); }}
+              title={!compact ? '' : flyout ? <Box component="nav" aria-label={label}>
+                <Typography className="nav-flyout-title">{label}</Typography>
+                {childLinks(children)}
+              </Box> : label}>
+              <ListItemButton component={Link} to={to} selected={selected && !inline} aria-label={label}
+                aria-current={selected && !children ? 'page' : undefined} onClick={() => setDrawer(false)}>
+                <ListItemIcon><Icon fontSize="small" /></ListItemIcon>
+                {!compact && <ListItemText>{label}</ListItemText>}
+              </ListItemButton>
+            </Tooltip>;
+          const listId = `nav-children${path.replace(/\//g, '-')}`;
+          return <Fragment key={path}>
+            {!compact && children ? <ListItem component="div" disablePadding className="nav-group" secondaryAction={
+              <IconButton size="small" className="nav-toggle" aria-label={t(expanded ? 'collapseSubnav' : 'expandSubnav')}
+                aria-expanded={expanded} aria-controls={listId}
+                onClick={() => setNavOpen(current => ({ ...current, [path]: !expanded }))}>
+                {expanded ? <ExpandLessRounded fontSize="small" /> : <ExpandMoreRounded fontSize="small" />}
+              </IconButton>}>{link}</ListItem> : link}
+            {inline && <List component="div" disablePadding className="nav-children" id={listId} aria-label={label}>
+              {childLinks(children)}
+            </List>}
+          </Fragment>;
+        })}
       </List>
       {!compact && !desktop && !adminPage && history}
       <Stack component="footer" className="sidebar-user" spacing={1.25}>

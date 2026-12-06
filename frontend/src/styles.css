@@ -82,9 +82,18 @@ button, a, input, textarea { -webkit-tap-highlight-color: transparent; }
 .sidebar .MuiListItemIcon-root { min-width: 30px; color: inherit; }
 .sidebar .MuiListItemText-primary { font-size: .9rem; font-weight: 600; }
 :is(.sidebar, .conversation-history) .MuiListItemButton-root.Mui-selected { color: var(--accent); background: var(--accent-wash); }
-.nav-children { margin: -2px 0 4px 22px; padding-left: 10px; border-left: 1px solid var(--border); }
-.sidebar .nav-child.MuiListItemButton-root { padding: 4px 10px; margin: 1px 0; }
-.sidebar .nav-child .MuiListItemText-primary { font-size: .84rem; font-weight: 500; }
+/* Nút mũi tên mở / đóng trang con khi sidebar mở rộng. */
+.nav-group .MuiListItemSecondaryAction-root { right: 4px; }
+.nav-toggle.MuiIconButton-root { color: var(--muted); }
+.sidebar .nav-children { margin: -2px 0 4px 22px; padding-left: 10px; border-left: 1px solid var(--border); }
+:is(.sidebar, .nav-flyout) .nav-child.MuiListItemButton-root { border-radius: 8px; padding: 4px 10px; margin: 1px 0; color: var(--muted); }
+:is(.sidebar, .nav-flyout) .nav-child .MuiListItemText-primary { font-size: .84rem; font-weight: 500; }
+.nav-flyout .nav-child.MuiListItemButton-root.Mui-selected { color: var(--accent); background: var(--accent-wash); }
+/* Submenu khi hover biểu tượng ở sidebar thu gọn (Tooltip của MUI, tương tác được). */
+.MuiTooltip-tooltip.nav-flyout { min-width: 180px; padding: 6px; border-radius: 12px; color: var(--text); background: var(--raised);
+  border: 1px solid var(--border); box-shadow: 0 12px 36px var(--shadow); }
+.nav-flyout-title.MuiTypography-root { padding: 4px 10px 6px; font-size: .74rem; font-weight: 700; letter-spacing: .04em;
+  text-transform: uppercase; color: var(--muted); }
 .sidebar--compact .MuiListItemButton-root { justify-content: center; min-height: 44px; padding-inline: 0; }
 .sidebar--compact .MuiListItemIcon-root { min-width: 0; }
 .sidebar--compact .MuiListItemButton-root.Mui-selected::before { content: ''; position: absolute;
@@ -300,8 +309,6 @@ a.attachment-body:hover .attachment-name { color: var(--accent); }
 /* Trang Traces: bảng request kiểu MLflow, chi tiết mở trong ngăn bên phải. */
 .traces-content { width: min(100%, 1480px); margin: 0 auto; padding: clamp(24px, 4vw, 44px) clamp(14px, 3vw, 32px); }
 .trace-filters.MuiPaper-root { margin-bottom: 16px; }
-.trace-subnav { margin: -8px 0 16px; min-height: 40px; border-bottom: 1px solid var(--border); }
-.trace-subnav .MuiTab-root { min-height: 40px; text-transform: none; font-weight: 600; padding-inline: 14px; }
 .trace-panel-head { padding: 14px 16px 6px; display: flex; flex-direction: column; gap: 2px; }
 .trace-rules.MuiPaper-root { margin-top: 12px; }
 .chart-card--wide.MuiPaper-root { grid-column: 1 / -1; }
@@ -497,6 +504,11 @@ code.diff-add, code.diff-del { padding: 1px 4px; overflow-wrap: anywhere; }
 .turn--response { border-color: var(--accent); }
 .turn-role.MuiTypography-root { font-size: .72rem; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }
 .turn-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .9rem; line-height: 1.6; }
+.conversation-head { display: flex; justify-content: flex-end; }
+.conversation-head .MuiToggleButton-root { padding: 2px 12px; text-transform: none; font-size: .8rem; }
+.turn-markdown { font-size: .9rem; line-height: 1.6; }
+.turn-markdown pre { font-size: .8rem; }
+.turn-thinking .turn-markdown { font-size: inherit; }
 .turn-thinking { font-size: .82rem; color: var(--muted); white-space: pre-wrap; }
 .turn-thinking summary { cursor: pointer; }
 .findings { border: 1px solid var(--border); border-radius: 12px; }

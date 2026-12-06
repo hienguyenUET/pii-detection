@@ -3,12 +3,14 @@
 // Phím j / k: request sau / trước trong danh sách đang xem.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Box, Button, Chip, CircularProgress, FormControlLabel, IconButton, Stack, Switch, Tab, Table, TableBody,
-  TableCell, TableContainer, TableHead, TableRow, Tabs, Tooltip, Typography } from '@mui/material';
+  TableCell, TableContainer, TableHead, TableRow, Tabs, ToggleButton, ToggleButtonGroup, Tooltip, Typography } from '@mui/material';
 import { CloseRounded, DataObjectRounded, DownloadRounded, KeyboardArrowDownRounded, KeyboardArrowUpRounded,
   TerminalRounded } from '@mui/icons-material';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { api } from './api.js';
 import { conversationOf, curlOf, download, formatDuration, methodByPlaceholder, parseJson, prettyBody, readResponse,
-  splitPlaceholders, structuralDiff, toolsOf } from './traces.js';
+  rehypePlaceholders, splitPlaceholders, structuralDiff, toolsOf } from './traces.js';
 import { CopyButton, formatTime, MethodChip, numbers, StatusChip, tokenText, typing } from './traceUi.jsx';
 
 // Chữ có placeholder [NHÃN_n] được tô theo phương pháp đã phát hiện ra nó.
@@ -68,17 +70,63 @@ function ToolBlock({ t, kind, name, text, error, methods }) {
   </Box>;
 }
 
+// Markdown của model: không chạy HTML, không tải ảnh từ ngoài (chỉ hiện chữ alt), link mở tab mới; placeholder vẫn được tô.
+function TraceMarkdown({ text, methods }) {
+  return <Box className="markdown turn-markdown"><ReactMarkdown skipHtml remarkPlugins={[remarkGfm]}
+    rehypePlugins={[[rehypePlaceholders, { methods }]]} components={{
+      a: ({ node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+      img: ({ alt }) => alt ? <span>{alt}</span> : null,
+    }}>{text}</ReactMarkdown></Box>;
+}
+
+const VIEWS = ['plain', 'markdown', 'json'];
+const VIEW_KEY = 'traceConversationView';
+
+function savedView() {
+  try {
+    const view = localStorage.getItem(VIEW_KEY);
+    return VIEWS.includes(view) ? view : 'plain';
+  } catch {
+    return 'plain';
+  }
+}
+
+// Câu trả lời ở dạng JSON: body JSON của provider, hoặc phần ghép lại từ luồng SSE.
+function responseJson(response) {
+  if (response.kind === 'json') return response.json;
+  const result = { content: response.answer };
+  if (response.thinking) result.thinking = response.thinking;
+  if (response.toolCalls.length) result.tool_calls = response.toolCalls.map(call => ({ name: call.name, arguments: parseJson(call.arguments) ?? call.arguments }));
+  if (response.usage) result.usage = response.usage;
+  if (response.error) result.error = response.error;
+  return result;
+}
+
 function Conversation({ t, trace, response, methods }) {
+  const [view, setView] = useState(savedView);
   const turns = conversationOf(parseJson(trace.request?.body));
   if (!turns.length && !response.answer && !response.toolCalls.length) {
     return <Alert severity="info">{t(trace.request?.body_truncated ? 'truncated' : 'noConversation')}</Alert>;
   }
+  const choose = (event, next) => {
+    if (!next) return;
+    setView(next);
+    try { localStorage.setItem(VIEW_KEY, next); } catch { /* trình duyệt chặn lưu: chỉ đổi trong phiên này */ }
+  };
   const roleName = role => ({ user: t('you'), assistant: t('assistant'), system: t('system'), tool: t('toolRole') }[role] || role);
+  const text = (value, key) => view === 'markdown' ? <TraceMarkdown key={key} text={value} methods={methods} />
+    : <Box key={key} className="turn-text"><Highlighted text={value} methods={methods} /></Box>;
+  const json = value => <CodeBlock t={t} text={JSON.stringify(value, null, 2)} methods={methods} />;
   return <Stack spacing={1.5}>
+    <Box className="conversation-head">
+      <ToggleButtonGroup size="small" exclusive value={view} onChange={choose} aria-label={t('conversationView')}>
+        {VIEWS.map(option => <ToggleButton key={option} value={option}>{t(`view_${option}`)}</ToggleButton>)}
+      </ToggleButtonGroup>
+    </Box>
     {turns.map((turn, index) => <Box key={index} className={`turn turn--${turn.role}`}>
       <Typography className="turn-role">{roleName(turn.role)}</Typography>
-      {turn.parts.map((part, partIndex) => part.kind === 'text'
-        ? <Box key={partIndex} className="turn-text"><Highlighted text={part.text} methods={methods} /></Box>
+      {view === 'json' ? json(turn.raw) : turn.parts.map((part, partIndex) => part.kind === 'text'
+        ? text(part.text, partIndex)
         : part.kind === 'file' ? <Chip key={partIndex} size="small" variant="outlined" label={`${t('fileBlock')} · ${part.text}`} />
           : part.kind === 'thinking' ? <Chip key={partIndex} size="small" variant="outlined" label={t('thinkingBlock')} />
             : part.kind === 'tool_call' || part.kind === 'tool_result'
@@ -87,11 +135,14 @@ function Conversation({ t, trace, response, methods }) {
     </Box>)}
     {(response.answer || response.error || response.toolCalls.length > 0) && <Box className="turn turn--assistant turn--response">
       <Typography className="turn-role">{t('assistant')} · {t('tabResponse')}</Typography>
-      {response.thinking && <details className="turn-thinking"><summary>{t('thinkingBlock')}</summary>{response.thinking}</details>}
-      {response.answer && <Box className="turn-text"><Highlighted text={response.answer} methods={methods} /></Box>}
-      {response.toolCalls.map((call, index) => <ToolBlock key={index} t={t} kind="tool_call" name={call.name}
-        text={call.arguments} methods={methods} />)}
-      {response.error && <Alert severity="error">{response.error}</Alert>}
+      {view === 'json' ? json(responseJson(response)) : <>
+        {response.thinking && <details className="turn-thinking"><summary>{t('thinkingBlock')}</summary>
+          {view === 'markdown' ? <TraceMarkdown text={response.thinking} methods={methods} /> : response.thinking}</details>}
+        {response.answer && text(response.answer)}
+        {response.toolCalls.map((call, index) => <ToolBlock key={index} t={t} kind="tool_call" name={call.name}
+          text={call.arguments} methods={methods} />)}
+        {response.error && <Alert severity="error">{response.error}</Alert>}
+      </>}
     </Box>}
   </Stack>;
 }

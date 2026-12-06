@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { bucketLabel, bucketRange, conversationOf, curlOf, diffText, formatDuration, methodByPlaceholder, niceTicks,
-  parseSse, readResponse, splitPlaceholders, structuralDiff, toolsOf } from './traces.js';
+  parseSse, readResponse, rehypePlaceholders, splitPlaceholders, structuralDiff, toolsOf } from './traces.js';
 
 test('placeholders are split out with their label', () => {
   assert.deepEqual(splitPlaceholders('Gọi [CUSTOMER_NAME_1] qua [PHONE_12].'), [
@@ -41,18 +45,24 @@ test('Anthropic stream, chat completions and JSON errors', () => {
   assert.equal(readResponse(null).kind, 'empty');
 });
 
+const withoutRaw = turns => turns.map(({ raw, ...turn }) => turn);
+
 test('conversation from Anthropic and Responses bodies', () => {
-  assert.deepEqual(conversationOf({ system: 'Hệ thống', messages: [
+  assert.deepEqual(withoutRaw(conversationOf({ system: 'Hệ thống', messages: [
     { role: 'user', content: [{ type: 'text', text: 'Tệp đính kèm: a.png' }, { type: 'image', source: { media_type: 'image/png', data: '<base64>' } }] },
     { role: 'assistant', content: [{ type: 'thinking', thinking: 'x', signature: 's' }, { type: 'text', text: 'Đã xem' }] },
-  ] }), [
+  ] })), [
     { role: 'system', parts: [{ kind: 'text', text: 'Hệ thống' }] },
     { role: 'user', parts: [{ kind: 'text', text: 'Tệp đính kèm: a.png' }, { kind: 'file', text: 'image/png' }] },
     { role: 'assistant', parts: [{ kind: 'thinking', text: '' }, { kind: 'text', text: 'Đã xem' }] },
   ]);
-  assert.deepEqual(conversationOf({ instructions: 'Sys', input: 'Hỏi [EMAIL_1]' }), [
+  const responses = conversationOf({ instructions: 'Sys', input: 'Hỏi [EMAIL_1]' });
+  assert.deepEqual(withoutRaw(responses), [
     { role: 'system', parts: [{ kind: 'text', text: 'Sys' }] }, { role: 'user', parts: [{ kind: 'text', text: 'Hỏi [EMAIL_1]' }] },
   ]);
+  assert.deepEqual(responses.map(turn => turn.raw), [{ instructions: 'Sys' }, { input: 'Hỏi [EMAIL_1]' }]);
+  const message = { role: 'user', content: [{ type: 'text', text: 'Hi' }] };
+  assert.equal(conversationOf({ system: 'S', messages: [message] })[1].raw, message);
   assert.deepEqual(conversationOf(undefined), []);
 });
 
@@ -143,4 +153,13 @@ test('curl of a trace keeps keys out', () => {
   const rejected = curlOf({ provider: 'anthropic', path: '/v1/messages', request: { method: 'POST', url: '/v1/messages', headers: [['x-api-key', '***']] } });
   assert.match(rejected, /"\$PROXY_URL\/v1\/messages"/);
   assert.match(rejected, /-H "x-api-key: \$DEVICE_TOKEN"/);
+});
+
+test('markdown keeps placeholders highlighted', () => {
+  const html = renderToStaticMarkup(createElement(ReactMarkdown, { skipHtml: true, remarkPlugins: [remarkGfm],
+    rehypePlugins: [[rehypePlaceholders, { methods: { '[CUSTOMER_NAME_1]': 'dictionary' } }]] },
+  '**Khách** [CUSTOMER_NAME_1] gọi `[PHONE_2]`\n\n| a |\n|---|\n| [EMAIL_1] |'));
+  assert.match(html, /<strong>Khách<\/strong> <mark class="ph ph--dictionary" title="CUSTOMER_NAME">\[CUSTOMER_NAME_1\]<\/mark> gọi/);
+  assert.match(html, /<code><mark class="ph ph--other" title="PHONE">\[PHONE_2\]<\/mark><\/code>/);
+  assert.match(html, /<td><mark class="ph ph--other" title="EMAIL">\[EMAIL_1\]<\/mark><\/td>/);
 });
