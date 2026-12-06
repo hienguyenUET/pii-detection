@@ -24,20 +24,24 @@ Ba phần khởi tạo riêng: proxy và firewall (`network/`), web backend (`ba
 docker-compose.yml       môi trường cách ly: proxy, firewall, backend, frontend + 11 laptop giả lập
 
 network/                 proxy và firewall, chỉ dùng thư viện chuẩn; là phần duy nhất ra được internet (chỉ proxy giữ key tổ chức)
-  proxy/reverse_proxy.py   reverse proxy: xác thực, policy, che, đổi key, audit log
-  proxy/detector.py        bộ phát hiện + che
+  proxy/reverse_proxy.py   reverse proxy: xác thực, policy, che, đổi key, audit log, trace
+  proxy/detector.py        bộ phát hiện + che (dictionary, regex; NER mới có chỗ gắn)
+  proxy/traces.py          kho trace cho trang Traces của web (logs/traces.db)
   proxy/policy.json        bộ policy riêng cho từng phòng ban
   proxy/models.json        model của giao diện web và các mức effort
   firewall/forward_proxy.py  firewall: lối ra web duy nhất của laptop, chặn trang web theo tên miền
   firewall/rules.json      luật chặn / cho phép trang web
   .env.example             mẫu file .env chứa key tổ chức
   logs/audit.jsonl         audit log
+  logs/traces.db           trace từng request: header, body đã che, span, phát hiện bằng gì
   logs/firewall.jsonl      log của firewall: máy nào mở / bị chặn trang nào
   Dockerfile, pyproject.toml
 
 backend/                 web API, dữ liệu, MDM giả lập, laptop giả lập (proxy chỉ đọc data/ và mdm/devices.json)
   web/app.py               web API: đăng nhập, quản lý người dùng, chat (gọi proxy qua HTTP, không giữ key)
   web/auth.py              schema bảng users, băm / kiểm tra mật khẩu
+  web/history.py           lịch sử hội thoại web: schema và truy vấn của history/chat.db
+  history/chat.db          lịch sử chat web (backend tự tạo; không commit, không mount vào laptop / proxy)
   data/seed.py             tạo mock data: company.db (SQLite) + customers.csv + contracts.csv + bảng users
   data/catalog.json        cột nào nhạy cảm, gắn nhãn gì
   mdm/enroll.py            đăng ký 11 laptop, cấp device token + service token của web -> devices.json (chỉ lưu hash)
@@ -149,11 +153,33 @@ Mạng `office` và `web` là `internal`: không có internet. Laptop chỉ gọ
 
 Thử riêng bộ detector (trong `network/`): `uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"`
 
-Proxy tự đọc `network/.env` khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run proxy`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `PROXY_DATA_DIR` (mặc định `../backend/data`), `PROXY_DEVICES_FILE` (mặc định `../backend/mdm/devices.json`), `PROXY_AUDIT_LOG` (mặc định `network/logs/audit.jsonl`), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run).
+Proxy tự đọc `network/.env` khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run proxy`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `PROXY_DATA_DIR` (mặc định `../backend/data`), `PROXY_DEVICES_FILE` (mặc định `../backend/mdm/devices.json`), `PROXY_AUDIT_LOG` (mặc định `network/logs/audit.jsonl`), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run), `PROXY_TRACE_DB` (mặc định `network/logs/traces.db`), `PROXY_TRACE_KEEP` (số trace giữ lại, mặc định 2000, `0` = tắt trace).
 
 ## Web backend và proxy
 
 Backend không giữ key Anthropic / OpenAI nào. Mỗi lượt chat trên web, backend kiểm tra phiên đăng nhập rồi gọi proxy qua HTTP bằng service token (`backend/mdm/tokens/web.token`, `devices.json` chỉ lưu hash trong `services`) kèm header `X-Auth-User` là tài khoản đang đăng nhập. Proxy tra bảng `users` để lấy phòng ban, áp policy, che, ghi audit, bỏ `X-Auth-User` rồi mới gửi lên provider. Tài khoản không tồn tại → 403, thiếu `X-Auth-User` → 401. Danh sách model do proxy quyết định: backend gọi `GET /internal/models` (chỉ service token, kèm `X-Auth-User`) rồi chuyển nguyên kết quả cho giao diện. Proxy đọc `network/proxy/models.json` và đánh dấu một model là dùng được khi bên đó có key tổ chức, phòng ban của tài khoản được gọi path chat của bên đó trong `policy.json`, và provider xác nhận model còn tồn tại. Key không rời proxy. Sửa `models.json` có hiệu lực ngay ở request kế tiếp. Phiên đăng nhập lưu trong bộ nhớ backend, hết khi backend khởi động lại.
+
+### Lịch sử hội thoại
+
+Lịch sử chat web nằm trong `backend/history/chat.db` (SQLite, schema trong `backend/web/history.py`): mỗi tài khoản (`users.username`) có nhiều `conversations`, mỗi hội thoại có nhiều `messages`. File này tách khỏi `data/company.db` vì hai lý do: proxy dựng lại từ điển nhận diện mỗi khi `company.db` thay đổi, và `data/` được mount vào mọi laptop trong Docker Compose, còn lịch sử chỉ chủ hội thoại được xem.
+
+Mỗi tin nhắn lưu hai bản: `original_content` (câu người dùng gõ, chưa che) và `masked_content` (đúng như proxy gửi lên provider). Giao diện và API `/api/conversations` chỉ trả bản đã che; bản gốc để dành cho giao diện log sau này. Câu trả lời không được bỏ che nên hai bản của assistant giống nhau.
+
+Mỗi lượt chat, giao diện chỉ gửi câu hỏi mới và id hội thoại. Backend lấy lịch sử (bản gốc) từ `chat.db` rồi gửi cả hội thoại cho proxy; proxy che lại toàn bộ trong một lần nên placeholder của các câu cũ giữ đúng số như bản đã lưu. Với luồng chat của web, proxy gửi trước một event SSE `dept.masked` chứa câu hỏi cuối đã che; backend lưu câu hỏi (hai bản) rồi gửi cho giao diện event `dept.turn` (id hội thoại, tiêu đề, câu hỏi đã che), sau đó chuyển tiếp câu trả lời và lưu khi luồng kết thúc (`status`: `complete`, `stopped` khi người dùng bấm dừng, `error`). Lượt lỗi trước khi có chữ nào thì không lưu. Bị proxy chặn (403) thì không lưu gì.
+
+### Tệp đính kèm
+
+Nút kẹp giấy trong ô soạn (hoặc kéo thả, dán) đính kèm tối đa 5 tệp mỗi câu hỏi: 10 MB mỗi tệp, 20 MB tổng. Backend nhận loại tệp theo nội dung, không theo tên:
+
+- **Tệp chữ** (UTF-8: `.txt`, `.csv`, `.md`, `.json`, code…, tối đa 2 MB): gửi lên provider như một khối chữ, proxy che như câu hỏi. Giao diện và link tải chỉ trả bản đã che.
+- **Ảnh** (PNG, JPEG, GIF, WebP) và **PDF**: gửi nguyên (base64). Proxy **không** quét được nên dữ liệu trong đó không bị che; ô soạn hiện cảnh báo, và policy `allow_unscanned_files` quyết định phòng nào được gửi.
+- Loại khác (Word, Excel, zip…) bị từ chối (415).
+
+Mỗi tệp đi kèm một khối chữ `Tệp đính kèm: <tên>` để proxy che cả tên tệp; câu hỏi nằm sau các tệp. Bảng `attachments` lưu tên và tệp gốc cùng tên đã che và nội dung chữ đã che. Ở các lượt sau, backend gửi lại cả tệp của các câu cũ (giống lịch sử chữ), nên hội thoại có nhiều ảnh / PDF sẽ làm request lớn dần và có thể vượt giới hạn của provider. `event: dept.masked` chứa mọi khối chữ đã che của câu hỏi cuối (`texts`) theo đúng thứ tự backend dựng.
+
+API (chỉ hội thoại của chính tài khoản, hội thoại của người khác trả 404): `GET /api/conversations`, `GET /api/conversations/<id>`, `DELETE /api/conversations/<id>`, `PUT /api/messages/<id>/bookmark`, `GET /api/attachments/<id>` (tệp chữ: bản đã che; ảnh / PDF: tệp gốc, đúng thứ đã gửi lên provider). Đổi tên tài khoản thì lịch sử đi theo; xoá tài khoản thì xoá luôn lịch sử. Chạy lại `data/seed.py` làm trống `chat.db`.
+
+`WEB_CHAT_RETENTION_DAYS` (mặc định `0` = giữ mãi): số ngày giữ hội thoại kể từ lần cập nhật cuối; backend xoá hội thoại quá hạn khi khởi động và mỗi giờ. Trong Docker Compose đặt bằng biến cùng tên trên máy host. `WEB_CHAT_DB` đổi đường dẫn file.
 
 ## Anthropic và OpenAI
 
@@ -175,7 +201,10 @@ Proxy bỏ credential của client (`x-api-key`, `Authorization`, `OpenAI-Organi
    - SĐT dạng `+84…` / `+81…`, số tiền dạng `1.250.000.000` / `1,250,000,000`
 
    Tiếng Nhật viết liền nên `山田太郎さん` vẫn khớp. Sửa DB/CSV là proxy tự nạp lại.
-2. **Pattern**: email, SĐT Việt và Nhật, CCCD 12 số, My Number / CCCD đứng sau từ khoá (`マイナンバー`, `個人番号`, `CCCD`), số thẻ (kiểm Luhn), MST / `法人番号`, số tài khoản sau `STK` / `tài khoản` / `口座`, mã bưu điện `〒xxx-xxxx`. Bắt cả dữ liệu không có trong DB/CSV.
+2. **Pattern (regex)**: email, SĐT Việt và Nhật, CCCD 12 số, My Number / CCCD đứng sau từ khoá (`マイナンバー`, `個人番号`, `CCCD`), số thẻ (kiểm Luhn), MST / `法人番号`, số tài khoản sau `STK` / `tài khoản` / `口座`, mã bưu điện `〒xxx-xxxx`. Bắt cả dữ liệu không có trong DB/CSV.
+3. **NER**: chưa triển khai. `NerLayer` trong `detector.py` là chỗ gắn mô hình (luôn trả rỗng); kết quả của nó sẽ được che và ghi phương pháp `ner` như hai lớp trên, trang Traces đã có sẵn bộ lọc.
+
+Mỗi lần phát hiện được ghi lại cho trace: nhãn, phương pháp (`dictionary` / `regex` / `ner`), rule (`customers.full_name` hay tên regex như `phone_vn`, `credit_card_luhn`), placeholder, trường JSON chứa nó (`messages[0].content`) và khoá bản ghi với dictionary (`customers:KH001`). Không ghi giá trị gốc.
 
 Mọi cách viết của cùng một bản ghi đều về cùng một placeholder (`山田 太郎`, `Yamada Taro`, `ヤマダ タロウ` → `[CUSTOMER_NAME_1]`), nên model vẫn hiểu dòng nào thuộc khách nào và placeholder giữ nguyên qua các lượt hội thoại. Thinking block (Anthropic) và reasoning item (OpenAI) không bị đụng tới vì có chữ ký / mã hoá. Ảnh, file, id, tên tool cũng được giữ nguyên; `arguments` của tool call và kết quả tool thì vẫn được che. Nếu detector lỗi thì request bị chặn, không gửi đi.
 
@@ -185,6 +214,7 @@ Mọi cách viết của cùng một bản ghi đều về cùng một placehold
 
 - `allow_labels`: nhãn được gửi nguyên văn.
 - `block_labels`: gặp nhãn này là chặn cả request (403), không gửi gì đi.
+- `allow_unscanned_files`: `true` thì được gửi ảnh, PDF, tệp (base64 / URL / file id) mà proxy không quét được nên không che. Thiếu hoặc `false` thì request có tệp như vậy bị chặn (403), kể cả tệp nằm trong lịch sử. HR, IT, Sale đang để `true`, `default` để `false`. Tệp chữ đính kèm trên web không tính, vì được gửi như chữ và che như câu hỏi.
 - `allowed_paths`: path phòng đó được gọi tới proxy (`/v1/...` là Anthropic, `/openai/v1/...` là OpenAI). Bỏ hết path của một bên là phòng đó không dùng được bên đó.
 - Nhãn không nằm trong hai danh sách trên thì bị che. Phòng không có trong file dùng bộ `default`.
 
@@ -245,14 +275,39 @@ Giới hạn: firewall không giải mã HTTPS, chỉ thấy tên miền trong `
 
 ## Audit log
 
-Mỗi request một dòng JSON trong `network/logs/audit.jsonl`: thời gian, nguồn (`source`: `device` cho laptop, `web` cho giao diện), tài khoản (`username`: với laptop tra bảng `users` theo `device_id` của máy gửi, vì laptop không đăng nhập; với web là tài khoản đang đăng nhập do backend gửi kèm), máy (`device_id`, `null` với web), người, phòng ban, bên (`provider`: `anthropic` / `openai`), model, `masked` (nhãn → số lần che), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected` / `cancelled`) và lý do. Log không chứa token, và không chứa giá trị gốc nào ngoài các nhãn mà policy của phòng đó cho gửi nguyên văn (`allow_labels`, ví dụ tên khách với phòng Sale).
+Mỗi request một dòng JSON trong `network/logs/audit.jsonl`: thời gian, nguồn (`source`: `device` cho laptop, `web` cho giao diện), tài khoản (`username`: với laptop tra bảng `users` theo `device_id` của máy gửi, vì laptop không đăng nhập; với web là tài khoản đang đăng nhập do backend gửi kèm), máy (`device_id`, `null` với web), người, phòng ban, bên (`provider`: `anthropic` / `openai`), model, `masked` (nhãn → số lần che), `unscanned_files` (số ảnh / PDF / tệp gửi nguyên văn, cả trong lịch sử), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected` / `cancelled`) và lý do. Log không chứa token, và không chứa giá trị gốc nào ngoài các nhãn mà policy của phòng đó cho gửi nguyên văn (`allow_labels`, ví dụ tên khách với phòng Sale).
+
+## Trace request (trang Traces)
+
+Admin mở **Trace request** (`/traces`) trên web để xem mọi request đi qua proxy, cả từ web lẫn từ laptop, kiểu MLflow Tracing / [claude-tap](https://github.com/liaohch3/claude-tap). Trang chia thành các trang con (tab trong trang, và mục con dưới "Trace request" khi mở rộng thanh điều hướng):
+
+| Trang con | Đường dẫn | Nội dung |
+|---|---|---|
+| Tổng quan | `/traces` | Ô số liệu kèm sparkline (tổng request, có dữ liệu nhạy cảm, bị chặn, token vào, token ra); **Request theo thời gian** (cột chồng: không phát hiện / có dữ liệu nhạy cảm / bị từ chối / bị chặn), **Token theo thời gian**, **Dữ liệu nhạy cảm theo loại** (chia theo từ điển / regex / NER), **Token theo nhóm** (model, phòng ban hoặc người dùng; 8 nhóm nhiều nhất, còn lại gộp vào "Khác"). |
+| Request | `/traces/requests` | Bảng request mới nhất trước: thời gian, request id (trùng `request_id` trong audit log), họ tên và tên đăng nhập, phòng ban, nguồn, path, model, trạng thái, phương pháp đã phát hiện, số giá trị che / cho phép, nhãn làm request bị chặn, token vào / ra, thời lượng. Nút **Xuất JSONL**: tải trace đầy đủ theo bộ lọc (tối đa 200 trace mới nhất). |
+| Phiên | `/traces/sessions` | Gom các request liên tiếp của cùng người gửi (nguồn + tài khoản + thiết bị), cách nhau không quá 30 phút: thời điểm bắt đầu, thời lượng, số request (bị từ chối), model, số request có dữ liệu nhạy cảm, token. Mở một phiên để xem lần lượt từng request (`+phút:giây` tính từ đầu phiên). |
+| Dữ liệu nhạy cảm | `/traces/sensitive` | Số request có dữ liệu nhạy cảm, số giá trị đã che / policy cho gửi, số request bị chặn; biểu đồ theo loại dữ liệu và theo phòng ban (chia theo phương pháp); bảng **theo rule** (`customers.full_name`, `phone_vn`…: số giá trị, số request), nút **Xem request** mở trang Request đã lọc theo loại + phương pháp đó. |
+| Token | `/traces/tokens` | Token vào, ra, đọc cache, ghi cache, token trung bình mỗi request; **Token vào theo thời gian** (không cache / đọc cache / ghi cache), **Token ra theo thời gian**, **Token theo nhóm** (xem dạng bảng có cả cột cache). |
+
+- Bộ lọc ở đầu trang dùng chung cho mọi trang con, lọc trước rồi mới tính biểu đồ / gom phiên: khoảng thời gian (1 giờ / 24 giờ / 7 ngày / 30 ngày / toàn bộ), kết quả, che dữ liệu (có che / bị chặn vì dữ liệu nhạy cảm / không phát hiện gì), phương pháp (từ điển / regex / NER), loại dữ liệu, phòng ban, nguồn, model, path. Ô tìm kiếm tìm theo id, tài khoản, path, model, câu hỏi (đã che); bật nút **tìm toàn văn** bên phải ô để tìm cả trong body request / response, công cụ và header đã lưu. Tuỳ chọn tự cập nhật 5 giây. Độ rộng mỗi cột thời gian tự chọn theo khoảng (tối đa 36 cột); mỗi biểu đồ có tooltip và nút xem dạng bảng.
+- Token lấy từ `usage` mà provider trả về trong phản hồi (Messages: `message_start` / `message_delta`; Responses: `response.completed`; Chat Completions: `usage` của JSON hoặc chunk cuối khi client bật `stream_options.include_usage`). Token vào luôn gồm cả phần cache; đọc cache lấy từ `cache_read_input_tokens` (Anthropic) hoặc `*_tokens_details.cached_tokens` (OpenAI), ghi cache từ `cache_creation_input_tokens` (chỉ Anthropic). Request bị chặn hay lỗi không có usage thì để trống và không tính vào tổng; dry-run không gọi provider nên ghi 0.
+- Bấm một request mở chi tiết; phím **j / k** chuyển sang request sau / trước trong danh sách đang xem (bảng Request hoặc một phiên), **Esc** đóng. Bên trái: thông tin người gửi, token (kèm cache), các bước xử lý dạng waterfall (xác thực, policy, phát hiện & che, chờ provider, trả phản hồi / dry-run) với thuộc tính của từng bước. Các tab:
+  - **Hội thoại**: system + các lượt + câu trả lời ghép từ SSE, kể cả lời gọi công cụ (`tool_use`, `tool_calls`, `function_call`) và kết quả công cụ; placeholder tô màu theo phương pháp phát hiện.
+  - **So sánh**: diff có cấu trúc với request trước của cùng người gửi tới cùng path (như "Structural diff" của claude-tap): tham số đổi (model, `max_tokens`…), system prompt (tô từng từ thêm / bỏ; tiếng Nhật theo từng ký tự), tin nhắn (số tin nhắn giống nhau ở đầu, tin nhắn thêm / bỏ / sửa), công cụ thêm / bỏ / đổi, token vào trước → sau. Nút mở request trước đó.
+  - **Công cụ**: các công cụ khai báo trong request (tên, mô tả, schema tham số; công cụ có sẵn như `web_search` được đánh dấu).
+  - **Phát hiện**: placeholder, loại, phương pháp, rule, xử lý (đã che / policy cho gửi / bị chặn), số lần, vị trí, policy của phòng.
+  - **Request**: header client gửi tới proxy, header + URL proxy gửi lên provider, body đã che. **Response**: header và body proxy trả cho client, luồng SSE tách thành từng event.
+- Nút trên đầu ngăn chi tiết: sao chép **cURL** (gửi lại đúng request đã lên provider với body đã che; key không có trong trace nên thay bằng `$ANTHROPIC_API_KEY` / `$OPENAI_API_KEY`, request không tới provider thì gửi lại proxy với `$PROXY_URL` + `$DEVICE_TOKEN`; ảnh / tệp base64 đã bị rút gọn nên không gửi lại được nguyên vẹn), sao chép JSON body request, tải trace (JSON).
+
+Trace nằm trong `network/logs/traces.db` (`network/proxy/traces.py`), giữ 2000 request mới nhất. Proxy chỉ trả trace qua `GET /internal/traces` cho service token kèm tài khoản admin; backend chuyển tiếp qua `/api/traces` (cũng chỉ admin). Trace không chứa token, key hay cookie (thay bằng `***`), không chứa body gốc: body request là bản đã che, đúng thứ gửi lên provider; request bị chặn sau khi quét thì lưu bản che hết mọi nhãn (kể cả nhãn policy cho gửi nguyên văn). Base64 của ảnh / tệp được rút gọn, body quá 512 KB bị cắt (proxy vẫn giữ 64 KB cuối của phản hồi để đọc usage). `traces.db` của bản cũ được tự thêm cột token / cache / phát hiện và tính lại từ trace đã lưu ngay lần đầu proxy mới mở nó (`PRAGMA user_version`). Tìm toàn văn quét cả nội dung đã lưu (tối đa 2000 trace, mỗi body tới 512 KB) nên chậm hơn tìm thường; chữ không phải ASCII trong phản hồi mà provider gửi dạng `\uXXXX` sẽ không khớp. Như audit log, trace vẫn chứa những giá trị mà policy của phòng cho gửi nguyên văn trong request đã chuyển tiếp, và câu trả lời của model.
 
 ## Giới hạn
 
 - Firewall chỉ có trong môi trường Docker Compose (mạng `internal` + service `firewall`). Chạy bằng uv trên máy thật thì laptop vẫn gọi thẳng được `api.anthropic.com` / `claude.ai`; thực tế còn phải chặn ở firewall của công ty / MDM, và proxy phải chạy HTTPS.
 - Dictionary chỉ khớp nguyên chuỗi: "chị Trang", "anh An", chỉ họ hoặc chỉ tên kiểu Nhật (`山田さん`, `ハナコさん`), hiragana (`やまだ たろう`), hay số tiền viết "1,25 tỷ" sẽ lọt. Pattern chỉ bù được email/SĐT/số giấy tờ. Tên người Nhật không có trong DB/CSV (ví dụ `中村さん`) không bị phát hiện.
-- File đính kèm dạng PDF/ảnh (base64) không được quét.
+- File đính kèm dạng PDF/ảnh (base64) không được quét. Chỉ chặn được theo phòng ban (`allow_unscanned_files`). Word / Excel chưa được đọc thành chữ nên web từ chối.
+- Chưa có lớp NER: tên viết tự do không có trong DB/CSV chỉ được phát hiện khi gắn mô hình vào `NerLayer`.
 - Câu trả lời trả về vẫn chứa placeholder, proxy không đổi ngược lại thành giá trị thật.
-- Placeholder được đánh số theo thứ tự xuất hiện trong từng request, nên chỉ nhất quán giữa các lượt khi client gửi lại toàn bộ hội thoại (như `client/chat.py`). Nếu dùng hội thoại lưu phía OpenAI (`previous_response_id`, `conversation`) thì `[CUSTOMER_NAME_1]` ở lượt mới có thể là người khác với lượt trước.
+- Placeholder được đánh số theo thứ tự xuất hiện trong từng request, nên chỉ nhất quán giữa các lượt khi client gửi lại toàn bộ hội thoại (như `client/chat.py` và web backend). Đổi `allow_labels` của phòng ban giữa chừng có thể làm số của câu cũ khác với bản đã che đã lưu trong lịch sử web. Nếu dùng hội thoại lưu phía OpenAI (`previous_response_id`, `conversation`) thì `[CUSTOMER_NAME_1]` ở lượt mới có thể là người khác với lượt trước.
 - Phần tóm tắt trong reasoning item của OpenAI được gửi lại nguyên văn (giống thinking block của Anthropic).
 - `mdm/tokens.local.json` chỉ có để demo. Thực tế mỗi máy chỉ giữ token của chính nó.

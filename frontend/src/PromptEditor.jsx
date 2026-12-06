@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { TextField } from '@mui/material';
-import { Editor, defaultValueCtx, editorViewCtx, editorViewOptionsCtx, parserCtx, rootCtx, serializerCtx } from '@milkdown/kit/core';
+import { Editor, defaultValueCtx, editorViewCtx, editorViewOptionsCtx, parserCtx, remarkStringifyOptionsCtx, rootCtx,
+  serializerCtx } from '@milkdown/kit/core';
 import { clipboard } from '@milkdown/kit/plugin/clipboard';
 import { history } from '@milkdown/kit/plugin/history';
 import { commonmark, imageSchema, remarkPreserveEmptyLinePlugin } from '@milkdown/kit/preset/commonmark';
@@ -86,6 +87,19 @@ export default function PromptEditor({ draft, onChange, label, autoFocus, disabl
         editable: () => !latest.current.disabled,
         handleKeyDown: (view, event) => recallQuestion(view, event) || handlePromptKeyDown(event, view),
       });
+
+      // Không escape "@" (an.nguyen\@mail.example): câu hỏi tới proxy đúng như người dùng gõ để email được nhận ra
+      // và che. Email trong câu trả lời Markdown thì thành link mailto, không sao.
+      ctx.update(remarkStringifyOptionsCtx, options => ({ ...options, handlers: { ...options.handlers,
+        text: (node, parent, state, info) => {
+          const unsafe = state.unsafe;
+          state.unsafe = unsafe.filter(pattern => pattern.character !== '@');
+          try {
+            return options.handlers.text(node, parent, state, info);
+          } finally {
+            state.unsafe = unsafe;
+          }
+        } } }));
 
       // Giữ URL ảnh trong Markdown mà không tải ảnh từ máy chủ bên ngoài.
       ctx.update(imageSchema.key, getSchema => schemaCtx => {

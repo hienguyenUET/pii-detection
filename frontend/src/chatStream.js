@@ -32,6 +32,11 @@ export async function* chatDeltas(body) {
           .map(line => line.slice(line.startsWith('data: ') ? 6 : 5)).join('\n');
         if (!data) continue;
         const event = JSON.parse(data);
+        // Backend gửi trước: hội thoại đã lưu và câu hỏi đúng như sau khi proxy che dữ liệu.
+        if (event.type === 'dept.turn') {
+          yield { field: 'turn', turn: event };
+          continue;
+        }
         if (event.type === 'response.completed' || event.type === 'message_stop') return;
         if (event.type === 'error' || event.type === 'response.failed' || event.type === 'response.incomplete') {
           throw new Error('providerError');

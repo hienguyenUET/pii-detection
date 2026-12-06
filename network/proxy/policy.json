@@ -1,5 +1,5 @@
 {
-  "_comment": "Mỗi phòng ban một bộ policy. allow_labels: gửi nguyên văn. block_labels: có là chặn cả request. Nhãn còn lại: che. allowed_paths: path được gọi tới proxy (/v1/... là Anthropic, /openai/v1/... là OpenAI); bỏ path của bên nào là phòng đó không dùng được bên đó. Phòng không có trong danh sách dùng 'default'. Sửa file có hiệu lực ngay ở request kế tiếp.",
+  "_comment": "Mỗi phòng ban một bộ policy. allow_labels: gửi nguyên văn. block_labels: có là chặn cả request. Nhãn còn lại: che. allow_unscanned_files: true = được gửi ảnh, PDF, tệp (base64 / URL / file id) mà proxy không quét được nên không che; thiếu hoặc false = chặn cả request. allowed_paths: path được gọi tới proxy (/v1/... là Anthropic, /openai/v1/... là OpenAI); bỏ path của bên nào là phòng đó không dùng được bên đó. Phòng không có trong danh sách dùng 'default'. Sửa file có hiệu lực ngay ở request kế tiếp.",
   "departments": {
     "HR": {
       "allow_labels": [],
@@ -8,6 +8,7 @@
         "CREDIT_CARD",
         "CONTRACT_VALUE"
       ],
+      "allow_unscanned_files": true,
       "allowed_paths": [
         "/v1/messages",
         "/v1/messages/count_tokens",
@@ -20,6 +21,7 @@
     "IT": {
       "allow_labels": [],
       "block_labels": [],
+      "allow_unscanned_files": true,
       "allowed_paths": [
         "/v1/messages",
         "/v1/messages/count_tokens",
@@ -39,6 +41,7 @@
         "NATIONAL_ID",
         "CREDIT_CARD"
       ],
+      "allow_unscanned_files": true,
       "allowed_paths": [
         "/v1/messages",
         "/v1/messages/count_tokens",
@@ -52,6 +55,7 @@
   "default": {
     "allow_labels": [],
     "block_labels": [],
+    "allow_unscanned_files": false,
     "allowed_paths": [
       "/v1/messages",
       "/v1/messages/count_tokens",

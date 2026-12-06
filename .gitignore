@@ -3,6 +3,9 @@ backend/mdm/tokens.local.json
 backend/mdm/tokens/
 backend/mdm/devices.json
 
+# Lịch sử chat web: chứa câu hỏi gốc chưa che - không bao giờ commit
+backend/history/
+
 # Key / cấu hình local - không bao giờ commit
 .env
 .env.*
@@ -10,6 +13,7 @@ backend/mdm/devices.json
 
 # Sinh ra khi chạy
 network/logs/*.jsonl
+network/logs/traces.db*
 __pycache__/
 *.pyc
 .venv/

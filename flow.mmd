@@ -20,17 +20,20 @@ flowchart LR
     subgraph Proxy["Reverse proxy (network/)"]
         AUTH{"Xác thực<br/>device token / service token"}
         PATH{"Path được phép?"}
-        DET["Detect + mask<br/>dictionary + pattern"]
+        DET["Detect + mask<br/>dictionary + regex<br/>(ghi phương pháp, rule)"]
+        NER["NER<br/>chưa implement"]
         POL["Policy riêng từng phòng<br/>gửi nguyên văn / che / chặn,<br/>path được phép"]
         SWAP["Chọn bên theo path<br/>đổi sang API key<br/>của tổ chức"]
     end
 
     MDM["MDM<br/>danh sách thiết bị,<br/>device token, managed settings"]
     LOG[("Audit log<br/>chỉ ghi bản đã che")]
+    TRACE[("Trace store (logs/traces.db)<br/>header không token, body đã che,<br/>span, phát hiện bằng gì")]
     REJ["Từ chối 401 / 403"]
-    WEB["Frontend (frontend/, nginx)<br/>đăng nhập, chat, quản lý người dùng"]
+    WEB["Frontend (frontend/, nginx)<br/>đăng nhập, chat, quản lý người dùng,<br/>trace request (admin)"]
     WEB_AUTH["Web backend (backend/web/app.py)<br/>phiên đăng nhập, không giữ key"]
     ACCOUNTS[("company.db · users")]
+    CHATDB[("history/chat.db<br/>hội thoại, tin nhắn<br/>bản gốc + bản đã che")]
     ANT["Anthropic API"]
     OAI["OpenAI API"]
     FW["Firewall (network/firewall/)<br/>lối ra web duy nhất của laptop,<br/>chặn theo tên miền (rules.json)"]
@@ -52,6 +55,7 @@ flowchart LR
     AUTH -->|"hợp lệ"| PATH
     WEB -->|"/api: đăng nhập, chat,<br/>quản lý tài khoản"| WEB_AUTH
     WEB_AUTH <-->|"xác thực và kiểm tra quyền admin"| ACCOUNTS
+    WEB_AUTH <-->|"lịch sử của chính tài khoản;<br/>giao diện chỉ nhận bản đã che"| CHATDB
     WEB_AUTH -->|"prompt + service token<br/>+ X-Auth-User"| AUTH
     ACCOUNTS -->|"phòng ban của tài khoản web,<br/>tài khoản của laptop"| AUTH
     PATH -->|"không"| REJ
@@ -68,6 +72,7 @@ flowchart LR
     SWAP -->|"/openai/v1/..."| OAI
     ANT -->|"câu trả lời có placeholder<br/>(stream)"| APP
     OAI -->|"câu trả lời có placeholder<br/>(stream)"| APP
+    SWAP -->|"SSE: dept.masked<br/>(câu hỏi + tệp chữ đã che) trước"| WEB_AUTH
     ANT -->|"SSE qua proxy"| WEB_AUTH
     OAI -->|"SSE qua proxy"| WEB_AUTH
     WEB_AUTH -->|"SSE · câu trả lời và tóm tắt suy nghĩ"| WEB
@@ -75,6 +80,10 @@ flowchart LR
 
     REJ --> LOG
     DET --> LOG
+    NER -.-> DET
+    REJ --> TRACE
+    SWAP -->|"request + response"| TRACE
+    WEB_AUTH -->|"admin: /internal/traces[/id, /sessions, /export]<br/>(service token + X-Auth-User)"| TRACE
 
     APP -->|"web qua HTTP(S)_PROXY"| FW
     FW -->|"trang được phép"| NET

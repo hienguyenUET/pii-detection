@@ -5,6 +5,7 @@
 mdm/tokens.local.json
 mdm/tokens/
 mdm/devices.json
+history/
 
 # Sinh ra khi chạy / môi trường local
 .venv/

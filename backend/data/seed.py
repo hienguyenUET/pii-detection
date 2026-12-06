@@ -9,7 +9,8 @@ dữ liệu nhạy cảm từ cả hai nơi. Cột nào nhạy cảm được kh
 
 Tài khoản web UI: hr1..hr2, it1..it5, sales1..sales4 (theo nhân viên trong mdm/enroll.py),
 mật khẩu mặc định "password" (chỉ lưu hash). it1 là admin, còn lại là user.
-Chạy lại seed sẽ đặt lại toàn bộ mật khẩu về mặc định.
+Chạy lại seed sẽ đặt lại toàn bộ mật khẩu về mặc định và xoá lịch sử chat web (history/chat.db),
+vì lịch sử gắn với tài khoản theo username.
 """
 import csv
 import sqlite3
@@ -19,6 +20,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "web"), str(HERE.parent / "mdm")]
 from auth import USERS_SCHEMA, hash_password  # noqa: E402
+import history  # noqa: E402
 from enroll import STAFF, device_id_for  # noqa: E402
 
 USERNAME_PREFIX = {"HR": "hr", "IT": "it", "Sale": "sales"}
@@ -134,8 +136,12 @@ if __name__ == "__main__":
     write_db(HERE / "company.db")
     write_csv(HERE / "customers.csv", CUSTOMER_COLS, CSV_CUSTOMERS)
     write_csv(HERE / "contracts.csv", CONTRACT_COLS, CSV_CONTRACTS)
+    for suffix in ("", "-wal", "-shm"):
+        history.CHAT_DB.with_name(history.CHAT_DB.name + suffix).unlink(missing_ok=True)
+    history.ensure(history.CHAT_DB)
     print(f"DB : {HERE / 'company.db'} ({len(DB_CUSTOMERS)} khách hàng, {len(DB_CONTRACTS)} hợp đồng)")
     print(f"CSV: {HERE / 'customers.csv'} ({len(CSV_CUSTOMERS)} khách hàng)")
     print(f"CSV: {HERE / 'contracts.csv'} ({len(CSV_CONTRACTS)} hợp đồng)")
     print(f"Users: {sum(map(len, STAFF.values()))} tài khoản trong bảng users, admin: {', '.join(sorted(ADMINS))}, "
           f"mật khẩu mặc định \"{DEFAULT_PASSWORD}\"")
+    print(f"Chat: {history.CHAT_DB} (lịch sử hội thoại web, đã làm trống)")

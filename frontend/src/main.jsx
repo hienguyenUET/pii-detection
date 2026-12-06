@@ -1,12 +1,13 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Navigate, useLocation } from 'react-router-dom';
 import { Alert, Avatar, Box, Button, CircularProgress, CssBaseline, Drawer, IconButton,
   InputAdornment, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack,
   TextField, Tooltip, Typography, useMediaQuery } from '@mui/material';
-import { AddRounded, AutoAwesomeRounded, CheckRounded, CloseRounded, DarkModeOutlined,
+import { AddRounded, AutoAwesomeRounded, CheckRounded, CloseRounded, DarkModeOutlined, DeleteOutlineRounded,
   GroupsOutlined, LightModeOutlined, LockOutlined, LogoutRounded, MenuOpenRounded, MenuRounded, PersonOutlineRounded,
-  TranslateRounded, ViewSidebarOutlined, VisibilityOffOutlined, VisibilityOutlined, ChatBubbleOutlineRounded } from '@mui/icons-material';
+  TimelineOutlined, TranslateRounded, ViewSidebarOutlined, VisibilityOffOutlined, VisibilityOutlined,
+  ChatBubbleOutlineRounded } from '@mui/icons-material';
 import { ThemeProvider } from '@mui/material/styles';
 import { api } from './api.js';
 import { languages, translator } from './i18n.js';
@@ -15,6 +16,22 @@ import './styles.css';
 
 const Chat = lazy(() => import('./Chat.jsx'));
 const Users = lazy(() => import('./Users.jsx'));
+const Traces = lazy(() => import('./Traces.jsx'));
+
+// Trang quản trị (chỉ admin): đường dẫn -> tiêu đề, biểu tượng và trang con (submenu) trong điều hướng.
+// Trace request có các trang con /traces/<mục>; danh sách phải khớp TRACE_SECTIONS trong Traces.jsx.
+const ADMIN_PAGES = {
+  '/users': { label: 'users', icon: GroupsOutlined },
+  '/traces': { label: 'traces', icon: TimelineOutlined, children: [
+    ['/traces', 'tracesNav_overview'], ['/traces/requests', 'tracesNav_requests'], ['/traces/sessions', 'tracesNav_sessions'],
+    ['/traces/sensitive', 'tracesNav_sensitive'], ['/traces/tokens', 'tracesNav_tokens'],
+  ] },
+};
+
+// '/traces/requests' -> '/traces'; trang không phải trang quản trị -> null.
+function adminPageOf(pathname) {
+  return Object.keys(ADMIN_PAGES).find(page => pathname === page || pathname.startsWith(`${page}/`)) || null;
+}
 
 function Brand({ t }) {
   return <Box className="brand"><Box className="brand-mark"><AutoAwesomeRounded /></Box>
@@ -99,8 +116,14 @@ function Login({ t, preferences, onLogin }) {
   </Box>;
 }
 
+// serverId: id hội thoại trong lịch sử ở backend (null khi chưa gửi câu nào).
+// messages: null = hội thoại có trên server nhưng chưa tải tin nhắn.
 function blankConversation(id) {
-  return { id, title: '', lastSentAt: 0, messages: [], draft: '', pending: null, error: '' };
+  return { id, serverId: null, title: '', lastSentAt: 0, messages: [], draft: '', attachments: [], pending: null, error: '' };
+}
+
+function savedConversation({ id, title, updated_at: lastSentAt }) {
+  return { ...blankConversation(id), serverId: id, title, lastSentAt, messages: null };
 }
 
 // Độ rộng khung "Hội thoại gần đây". Hẹp nhất là vừa đủ cho nút "Cuộc trò chuyện mới", tiêu đề và dòng "Chưa có hội thoại" trên một dòng
@@ -124,7 +147,8 @@ function historyMinWidth(pane) {
 
 function Workspace({ t, preferences, user, onUser, onExpired }) {
   const { pathname } = useLocation();
-  const showUsers = pathname === '/users' && user.role === 'admin';
+  // Trang quản trị đang mở (null = trang chat). Chat vẫn được giữ trong DOM để không mất hội thoại đang chạy.
+  const adminPage = user.role === 'admin' ? adminPageOf(pathname) : null;
   const desktop = useMediaQuery('(min-width: 840px)');
   const [collapsed, setCollapsed] = useState(true);
   const [drawer, setDrawer] = useState(false);
@@ -143,7 +167,7 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
     if (!historyOpen || !historyPane.current) return;
     const min = historyMinWidth(historyPane.current);
     setHistoryWidth(width => Math.max(width, min));
-  }, [historyOpen, t, desktop, showUsers]);
+  }, [historyOpen, t, desktop, adminPage]);
   useEffect(() => { localStorage.setItem('dept-history-width', historyWidth); }, [historyWidth]);
   useEffect(() => { localStorage.setItem('dept-history-open', historyOpen); }, [historyOpen]);
   useEffect(() => {
@@ -210,8 +234,33 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
     setConversationId(id);
     setDrawer(false);
   }
-  function updateConversation(id, changes) {
+  const updateConversation = useCallback((id, changes) => {
     setConversations(items => items.map(item => item.id === id ? { ...item, ...changes } : item));
+  }, []);
+  const onExpiredRef = useRef(onExpired);
+  onExpiredRef.current = onExpired;
+  useEffect(() => {
+    const request = new AbortController();
+    api('/conversations', { signal: request.signal }).then(({ conversations: saved }) => {
+      setConversations(items => [...items, ...saved.filter(item => !items.some(local => local.serverId === item.id))
+        .map(savedConversation)]);
+    }).catch(failure => {
+      if (failure.name === 'AbortError') return;
+      if (failure.message === 'signInRequired') onExpiredRef.current();
+      else setError(failure.message);
+    });
+    return () => request.abort();
+  }, []);
+  async function deleteConversation({ id, serverId }) {
+    if (!window.confirm(t('deleteConversationConfirm'))) return;
+    try {
+      await api(`/conversations/${serverId}`, { method: 'DELETE' });
+    } catch (failure) {
+      if (failure.message === 'signInRequired') return onExpired();
+      if (failure.message !== 'notFound') return setError(failure.message);
+    }
+    setConversations(items => items.filter(item => item.id !== id));
+    if (id === conversationId) startChat();
   }
   const history = <Box component="aside" className="conversation-history">
     <ListItemButton component={Link} to="/chat" className="new-chat" onClick={startChat}>
@@ -221,19 +270,29 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
       {t('conversationHistory')}
     </Typography>
     {recent.length ? <List component="nav" aria-labelledby="conversation-history-title" disablePadding>
-      {recent.map(({ id, title }) => <ListItemButton key={id} component={Link} to="/chat"
-        selected={id === conversationId} aria-current={id === conversationId ? 'true' : undefined}
-        title={title} onClick={() => openConversation(id)}>
-        <ListItemText primary={title} slotProps={{ primary: { noWrap: true } }} />
-      </ListItemButton>)}
+      {recent.map(item => <Box key={item.id} className="history-item">
+        <ListItemButton component={Link} to="/chat"
+          selected={item.id === conversationId} aria-current={item.id === conversationId ? 'true' : undefined}
+          title={item.title} onClick={() => openConversation(item.id)}>
+          <ListItemText primary={item.title} slotProps={{ primary: { noWrap: true } }} />
+        </ListItemButton>
+        {item.serverId && !item.pending && <Tooltip title={t('deleteConversation')} placement="right">
+          <IconButton size="small" className="history-delete" aria-label={`${t('deleteConversation')}: ${item.title}`}
+            onClick={() => deleteConversation(item)}><DeleteOutlineRounded fontSize="small" /></IconButton>
+        </Tooltip>}
+      </Box>)}
     </List> : <Typography className="history-empty" variant="body2" color="text.secondary">
       {t('noConversations')}
     </Typography>}
   </Box>;
-  const navigation = [{ path: '/chat', label: t('chat'), icon: ChatBubbleOutlineRounded, selected: !showUsers }];
+  const navigation = [{ path: '/chat', label: t('chat'), icon: ChatBubbleOutlineRounded, selected: !adminPage }];
   if (user.role === 'admin') {
-    navigation.push({ path: '/users', label: t('users'), icon: GroupsOutlined, selected: showUsers });
+    for (const [path, { label, icon, children }] of Object.entries(ADMIN_PAGES)) {
+      navigation.push({ path, label: t(label), icon, selected: adminPage === path,
+        children: adminPage === path ? children?.map(([to, key]) => ({ path: to, label: t(key), selected: pathname === to })) : undefined });
+    }
   }
+  const PageIcon = adminPage ? ADMIN_PAGES[adminPage].icon : ChatBubbleOutlineRounded;
   function renderSidebar(compact) {
     const toggleLabel = t(desktop ? (compact ? 'expandNav' : 'collapseNav') : (compact ? 'openNav' : 'closeNav'));
     const ToggleIcon = compact ? MenuRounded : desktop ? MenuOpenRounded : CloseRounded;
@@ -247,16 +306,23 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
           }}><ToggleIcon /></IconButton></Tooltip>
       </Box>
       <List component="nav" aria-label={t('workspace')} disablePadding>
-        {navigation.map(({ path, label, icon: Icon, selected }) =>
-          <Tooltip key={path} title={compact ? label : ''} placement="right">
-            <ListItemButton component={Link} to={path} selected={selected} aria-label={label}
-              aria-current={selected ? 'page' : undefined} onClick={() => setDrawer(false)}>
+        {navigation.map(({ path, label, icon: Icon, selected, children }) => <Fragment key={path}>
+          <Tooltip title={compact ? label : ''} placement="right">
+            <ListItemButton component={Link} to={path} selected={selected && !children} aria-label={label}
+              aria-current={selected && !children ? 'page' : undefined} onClick={() => setDrawer(false)}>
               <ListItemIcon><Icon fontSize="small" /></ListItemIcon>
               {!compact && <ListItemText>{label}</ListItemText>}
             </ListItemButton>
-          </Tooltip>)}
+          </Tooltip>
+          {!compact && children && <List component="div" disablePadding className="nav-children" aria-label={label}>
+            {children.map(child => <ListItemButton key={child.path} component={Link} to={child.path} selected={child.selected}
+              aria-current={child.selected ? 'page' : undefined} onClick={() => setDrawer(false)} className="nav-child">
+              <ListItemText>{child.label}</ListItemText>
+            </ListItemButton>)}
+          </List>}
+        </Fragment>)}
       </List>
-      {!compact && !desktop && !showUsers && history}
+      {!compact && !desktop && !adminPage && history}
       <Stack component="footer" className="sidebar-user" spacing={1.25}>
         {compact ? <Tooltip title={signingOut ? '' : t('signOut')} placement="right">
           <IconButton aria-label={t('signOut')} onClick={signOut} loading={signingOut}>
@@ -275,10 +341,10 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
     </Box>;
   }
   return <Box className="workspace">
-    {!showUsers && pathname !== '/chat' && <Navigate to="/chat" replace />}
+    {!adminPage && pathname !== '/chat' && <Navigate to="/chat" replace />}
     {renderSidebar(!desktop || collapsed)}
     {!desktop && <Drawer open={drawer} onClose={() => setDrawer(false)}>{renderSidebar(false)}</Drawer>}
-    {desktop && !showUsers && <>
+    {desktop && !adminPage && <>
       <Box id="history-pane" ref={historyPane} style={{ width: historyOpen ? historyWidth : 0, '--history-width': `${historyWidth}px` }}
         className={['history-pane', !historyOpen && 'history-pane--closed', resizing && 'history-pane--resizing'].filter(Boolean).join(' ')}
         inert={!historyOpen}>{history}</Box>
@@ -289,26 +355,27 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
     </>}
     <Box className="workarea">
       <Box component="header" className="topbar">
-        {/* Tiêu đề trang: tên cuộc trò chuyện đang mở, hoặc tên trang quản lý người dùng. */}
+        {/* Tiêu đề trang: tên cuộc trò chuyện đang mở, hoặc tên trang quản trị. */}
         <Box className="topbar-title">
-          {desktop && !showUsers && <Tooltip title={t(historyOpen ? 'hideHistory' : 'showHistory')}>
+          {desktop && !adminPage && <Tooltip title={t(historyOpen ? 'hideHistory' : 'showHistory')}>
             <IconButton size="small" aria-label={t(historyOpen ? 'hideHistory' : 'showHistory')}
               aria-expanded={historyOpen} aria-controls="history-pane" onClick={() => setHistoryOpen(open => !open)}>
               <ViewSidebarOutlined fontSize="small" className="history-toggle-icon" />
             </IconButton>
           </Tooltip>}
-          {showUsers ? <GroupsOutlined fontSize="small" /> : <ChatBubbleOutlineRounded fontSize="small" />}
-          <Typography component="div" noWrap title={showUsers ? undefined : conversation.title || undefined}>
-            {showUsers ? t('users') : conversation.title || t('newChat')}
+          <PageIcon fontSize="small" />
+          <Typography component="div" noWrap title={adminPage ? undefined : conversation.title || undefined}>
+            {adminPage ? t(ADMIN_PAGES[adminPage].label) : conversation.title || t('newChat')}
           </Typography>
         </Box>
         {preferences}
       </Box>
       {error && <Alert severity="error" onClose={() => setError('')}>{t(error)}</Alert>}
       <Suspense fallback={<Box className="page-loading"><CircularProgress aria-label={t('load')} /></Box>}>
-        <Chat t={t} hidden={showUsers} onExpired={onExpired}
+        <Chat t={t} hidden={Boolean(adminPage)} onExpired={onExpired}
           conversation={conversation} updateConversation={updateConversation} />
-        {showUsers && <Users t={t} user={user} onUser={onUser} onExpired={onExpired} />}
+        {adminPage === '/users' && <Users t={t} user={user} onUser={onUser} onExpired={onExpired} />}
+        {adminPage === '/traces' && <Traces t={t} onExpired={onExpired} />}
       </Suspense>
     </Box>
   </Box>;
@@ -333,7 +400,7 @@ function App() {
     {user === undefined ? <Box className="loading-screen"><CircularProgress aria-label={t('load')} /></Box>
       : !user ? (location.pathname === '/login' ? <Login {...{ t, preferences }} onLogin={setUser} />
         : <Navigate to="/login" replace state={{ from: location.pathname }} />)
-        : location.pathname === '/login' ? <Navigate to={location.state?.from === '/users' && user.role === 'admin' ? '/users' : '/chat'} replace />
+        : location.pathname === '/login' ? <Navigate to={adminPageOf(location.state?.from || '') && user.role === 'admin' ? location.state.from : '/chat'} replace />
           : <Workspace {...{ t, preferences, user }} onUser={setUser} onExpired={() => setUser(null)} />}
   </ThemeProvider>;
 }

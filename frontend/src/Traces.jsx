@@ -1,0 +1,496 @@
+// Trang Trace request (chỉ admin), chia thành các trang con: Tổng quan, Request, Phiên, Dữ liệu nhạy cảm, Token.
+// Bộ lọc ở đầu trang dùng chung cho mọi trang con (lọc trước, rồi mới tính biểu đồ / gom phiên).
+// Bấm một request mở ngăn chi tiết (TraceDetail.jsx); phím j / k chuyển request trong danh sách đang xem.
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { Alert, Box, Button, Chip, CircularProgress, Drawer, FormControlLabel, IconButton, InputAdornment, MenuItem,
+  Paper, Stack, Switch, Tab, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tabs, TextField,
+  ToggleButton, ToggleButtonGroup, Tooltip, Typography } from '@mui/material';
+import { ChevronRightRounded, DownloadRounded, ExpandMoreRounded, ManageSearchRounded, RefreshRounded,
+  SearchRounded } from '@mui/icons-material';
+import { api } from './api.js';
+import { ChartCard, DataTable, Legend, StackedBars, StackedColumns } from './charts.jsx';
+import TraceDetail from './TraceDetail.jsx';
+import { bucketLabel, bucketRange, download, formatDuration, METHODS } from './traces.js';
+import { formatTime, Kpi, locale, MethodChip, numbers, StatusChip, TokenPair, typing } from './traceUi.jsx';
+
+export const TRACE_SECTIONS = [
+  ['overview', '/traces'], ['requests', '/traces/requests'], ['sessions', '/traces/sessions'],
+  ['sensitive', '/traces/sensitive'], ['tokens', '/traces/tokens'],
+];
+const FILTERS = ['range', 'action', 'outcome', 'method', 'label', 'department', 'source', 'model', 'path'];
+const EMPTY_FILTERS = { q: '', deep: '', ...Object.fromEntries(FILTERS.map(key => [key, ''])) };
+const REFRESH_MS = 5000;
+// Màu mỗi series là biến CSS --c-* (styles.css); thứ tự chồng cột từ dưới lên.
+const OUTCOME_SERIES = [['clean', '--c-clean'], ['detected', '--c-detected'], ['rejected', '--c-rejected'], ['blocked', '--c-blocked']];
+const METHOD_SERIES = METHODS.map(method => [method, `--c-${method}`]);
+const TOKEN_SERIES = [['input_tokens', '--c-input'], ['output_tokens', '--c-output']];
+const INPUT_SERIES = [['uncached', '--c-input'], ['cache_read_tokens', '--c-cache-read'], ['cache_write_tokens', '--c-cache-write']];
+const GROUPS = ['model', 'department', 'user'];
+
+// Các hàm định dạng / series dùng chung của phần biểu đồ.
+function chartKit(t, timeline) {
+  const { full, compact } = numbers();
+  const buckets = timeline?.buckets || [];
+  const seconds = timeline?.bucket_seconds || 3600;
+  const spansDays = buckets.length > 1 && buckets[buckets.length - 1].t - buckets[0].t >= 86400 * 1000;
+  const tooltipTitle = item => bucketRange(item.t, seconds, locale());
+  return {
+    buckets,
+    format: value => full.format(value),
+    short: value => compact.format(value),
+    xLabel: item => bucketLabel(item.t, seconds, spansDays, locale()),
+    tooltipTitle,
+    timeColumn: { key: 't', label: t('colTime'), render: tooltipTitle },
+    series: (pairs, label) => pairs.map(([key, color]) => ({ key, color, label: t(label(key)) })),
+    numeric: items => items.map(item => ({ key: item.key, label: item.label, numeric: true, render: row => full.format(row[item.key] || 0) })),
+    sum: key => buckets.reduce((total, item) => total + (item[key] || 0), 0),
+  };
+}
+
+function TimeChart({ t, kit, title, subtitle, series, data, totals, wide }) {
+  return <ChartCard t={t} title={title} subtitle={subtitle} wide={wide}
+    legend={<Legend series={series} totals={totals} format={kit.format} />}
+    table={<DataTable columns={[kit.timeColumn, ...kit.numeric(series)]} rows={data || kit.buckets} />}>
+    <StackedColumns data={data || kit.buckets} series={series} title={title} xLabel={kit.xLabel} tooltipTitle={kit.tooltipTitle}
+      format={kit.format} compact={kit.short} totalLabel={t('totalLabel')} emptyText={t('emptyChart')} />
+  </ChartCard>;
+}
+
+function DetectionsByLabel({ t, kit, detections }) {
+  const methods = kit.series(METHOD_SERIES, key => `method_${key}`);
+  return <ChartCard t={t} title={t('chartDetections')} subtitle={t('chartDetectionsHint')}
+    legend={<Legend series={methods} totals={detections.by_method} format={kit.format} />}
+    table={<DataTable columns={[{ key: 'label', label: t('colLabel') }, ...kit.numeric(methods),
+      { key: 'total', label: t('totalLabel'), numeric: true, render: row => kit.format(row.total) }]} rows={detections.by_label} />}>
+    <StackedBars rows={detections.by_label} series={methods} title={t('chartDetections')} rowLabel={row => row.label}
+      format={kit.format} totalLabel={t('totalLabel')} emptyText={t('noDetectionsYet')} />
+  </ChartCard>;
+}
+
+function TokensByGroup({ t, kit, tokensBy, wide }) {
+  const [group, setGroup] = useState('model');
+  const tokens = kit.series([['input', '--c-input'], ['output', '--c-output']], key => key === 'input' ? 'tokensIn' : 'tokensOut');
+  const cache = kit.series([['cache_read', '--c-cache-read'], ['cache_write', '--c-cache-write']], key => key === 'cache_read' ? 'cacheRead' : 'cacheWrite');
+  const groupName = row => row.key === '__other__' ? t('otherGroup') : row.key;
+  return <ChartCard t={t} title={t('chartTokensBy')} subtitle={t('chartTokensByHint')} wide={wide}
+    actions={<ToggleButtonGroup size="small" exclusive value={group} aria-label={t('groupBy')}
+      onChange={(event, value) => value && setGroup(value)}>
+      {GROUPS.map(key => <ToggleButton key={key} value={key}>{t(`groupBy_${key}`)}</ToggleButton>)}
+    </ToggleButtonGroup>}
+    legend={<Legend series={tokens} />}
+    table={<DataTable columns={[{ key: 'key', label: t(`groupBy_${group}`), render: groupName }, ...kit.numeric(tokens),
+      ...kit.numeric(cache), { key: 'requests', label: t('statTotal'), numeric: true, render: row => kit.format(row.requests) }]}
+    rows={tokensBy[group]} />}>
+    <StackedBars rows={tokensBy[group]} series={tokens} title={t('chartTokensBy')} rowLabel={groupName}
+      format={kit.format} totalLabel={t('totalLabel')} emptyText={t('emptyChart')} />
+  </ChartCard>;
+}
+
+function requestTrend(buckets) {
+  return buckets.map(item => OUTCOME_SERIES.reduce((sum, [key]) => sum + item[key], 0));
+}
+
+function Overview({ t, analytics }) {
+  const kit = chartKit(t, analytics.timeline);
+  const { totals } = analytics;
+  const outcomes = kit.series(OUTCOME_SERIES, key => `series_${key}`);
+  const tokens = kit.series(TOKEN_SERIES, key => key === 'input_tokens' ? 'tokensIn' : 'tokensOut');
+  return <Box className="trace-analytics">
+    <Box className="trace-stats">
+      <Kpi label={t('statTotal')} value={totals.requests} trend={requestTrend(kit.buckets)} />
+      <Kpi label={t('statMasked')} value={totals.detected_requests} trend={kit.buckets.map(item => item.detected)} />
+      <Kpi label={t('statBlocked')} value={totals.blocked_requests} trend={kit.buckets.map(item => item.blocked)} />
+      <Kpi label={t('tokensIn')} value={totals.input_tokens} trend={kit.buckets.map(item => item.input_tokens)} />
+      <Kpi label={t('tokensOut')} value={totals.output_tokens} trend={kit.buckets.map(item => item.output_tokens)} />
+    </Box>
+    <Box className="trace-charts">
+      <TimeChart t={t} kit={kit} title={t('chartRequests')} subtitle={t('chartRequestsHint')} series={outcomes}
+        totals={Object.fromEntries(OUTCOME_SERIES.map(([key]) => [key, kit.sum(key)]))} />
+      <TimeChart t={t} kit={kit} title={t('chartTokens')} series={tokens}
+        subtitle={t('chartTokensHint', { count: kit.format(totals.requests_with_usage), total: kit.format(totals.requests) })}
+        totals={{ input_tokens: totals.input_tokens, output_tokens: totals.output_tokens }} />
+      <DetectionsByLabel t={t} kit={kit} detections={analytics.detections} />
+      <TokensByGroup t={t} kit={kit} tokensBy={analytics.tokens_by} />
+    </Box>
+  </Box>;
+}
+
+function Sensitive({ t, analytics, onShowRequests }) {
+  const kit = chartKit(t, analytics.timeline);
+  const { totals, detections } = analytics;
+  const methods = kit.series(METHOD_SERIES, key => `method_${key}`);
+  return <Box className="trace-analytics">
+    <Box className="trace-stats trace-stats--4">
+      <Kpi label={t('statMasked')} value={totals.detected_requests} trend={kit.buckets.map(item => item.detected)} />
+      <Kpi label={t('statMaskedValues')} value={totals.masked_values} />
+      <Kpi label={t('statAllowedValues')} value={totals.allowed_values} />
+      <Kpi label={t('statBlocked')} value={totals.blocked_requests} trend={kit.buckets.map(item => item.blocked)} />
+    </Box>
+    <Box className="trace-charts">
+      <DetectionsByLabel t={t} kit={kit} detections={detections} />
+      <ChartCard t={t} title={t('chartByDepartment')} subtitle={t('chartDetectionsHint')}
+        legend={<Legend series={methods} totals={detections.by_method} format={kit.format} />}
+        table={<DataTable columns={[{ key: 'key', label: t('department') }, ...kit.numeric(methods),
+          { key: 'total', label: t('totalLabel'), numeric: true, render: row => kit.format(row.total) }]} rows={detections.by_department} />}>
+        <StackedBars rows={detections.by_department} series={methods} title={t('chartByDepartment')} rowLabel={row => row.key}
+          format={kit.format} totalLabel={t('totalLabel')} emptyText={t('noDetectionsYet')} />
+      </ChartCard>
+    </Box>
+    <Paper variant="outlined" className="directory trace-rules">
+      <Box className="trace-panel-head">
+        <Typography className="chart-title">{t('byRuleTitle')}</Typography>
+        <Typography variant="body2" color="text.secondary">{t('byRuleHint')}</Typography>
+      </Box>
+      {detections.by_rule.length ? <TableContainer><Table size="small" aria-label={t('byRuleTitle')}>
+        <TableHead><TableRow>
+          <TableCell>{t('rule')}</TableCell><TableCell>{t('colLabel')}</TableCell><TableCell>{t('colMethod')}</TableCell>
+          <TableCell align="right">{t('colValues')}</TableCell><TableCell align="right">{t('statTotal')}</TableCell><TableCell />
+        </TableRow></TableHead>
+        <TableBody>{detections.by_rule.map(rule => <TableRow key={`${rule.method}:${rule.label}:${rule.rule}`} hover>
+          <TableCell>{rule.rule ? <code>{rule.rule}</code> : <Typography variant="body2" color="text.secondary">—</Typography>}</TableCell>
+          <TableCell><code>{rule.label}</code></TableCell>
+          <TableCell><MethodChip t={t} method={rule.method} /></TableCell>
+          <TableCell align="right" className="num">{kit.format(rule.count)}</TableCell>
+          <TableCell align="right" className="num">{kit.format(rule.requests)}</TableCell>
+          <TableCell align="right"><Button size="small" endIcon={<ChevronRightRounded />}
+            onClick={() => onShowRequests({ label: rule.label, method: rule.method })}>{t('viewRequests')}</Button></TableCell>
+        </TableRow>)}</TableBody>
+      </Table></TableContainer> : <Typography color="text.secondary" sx={{ p: 3 }}>{t('noDetectionsYet')}</Typography>}
+    </Paper>
+    <Alert severity="info" variant="outlined" sx={{ mt: 2 }}>{t('nerPending')}</Alert>
+  </Box>;
+}
+
+function Tokens({ t, analytics }) {
+  const kit = chartKit(t, analytics.timeline);
+  const { totals } = analytics;
+  const input = kit.series(INPUT_SERIES, key => ({ uncached: 'uncachedInput', cache_read_tokens: 'cacheRead', cache_write_tokens: 'cacheWrite' }[key]));
+  const output = kit.series([['output_tokens', '--c-output']], () => 'tokensOut');
+  const inputBuckets = kit.buckets.map(item => ({ ...item,
+    uncached: Math.max(item.input_tokens - item.cache_read_tokens - item.cache_write_tokens, 0) }));
+  const average = totals.requests_with_usage ? (totals.input_tokens + totals.output_tokens) / totals.requests_with_usage : 0;
+  return <Box className="trace-analytics">
+    <Box className="trace-stats">
+      <Kpi label={t('tokensIn')} value={totals.input_tokens} trend={kit.buckets.map(item => item.input_tokens)} />
+      <Kpi label={t('tokensOut')} value={totals.output_tokens} trend={kit.buckets.map(item => item.output_tokens)} />
+      <Kpi label={t('cacheRead')} value={totals.cache_read_tokens} trend={kit.buckets.map(item => item.cache_read_tokens)} />
+      <Kpi label={t('cacheWrite')} value={totals.cache_write_tokens} trend={kit.buckets.map(item => item.cache_write_tokens)} />
+      <Kpi label={t('avgTokens')} value={Math.round(average)} />
+    </Box>
+    <Box className="trace-charts">
+      <TimeChart t={t} kit={kit} title={t('chartInputTokens')} subtitle={t('chartInputHint')} series={input} data={inputBuckets}
+        totals={{ uncached: Math.max(totals.input_tokens - totals.cache_read_tokens - totals.cache_write_tokens, 0),
+          cache_read_tokens: totals.cache_read_tokens, cache_write_tokens: totals.cache_write_tokens }} />
+      <TimeChart t={t} kit={kit} title={t('chartOutputTokens')} series={output}
+        subtitle={t('chartTokensHint', { count: kit.format(totals.requests_with_usage), total: kit.format(totals.requests) })}
+        totals={{ output_tokens: totals.output_tokens }} />
+      <TokensByGroup t={t} kit={kit} tokensBy={analytics.tokens_by} wide />
+    </Box>
+  </Box>;
+}
+
+function RequestRow({ t, row, selected, onOpen, offset }) {
+  return <TableRow hover selected={selected} className="trace-row" tabIndex={0} onClick={onOpen}
+    onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpen(); } }}>
+    <TableCell className="trace-time"><Typography variant="body2">{offset ?? formatTime(row.ts)}</Typography>
+      <Typography variant="caption" color="text.secondary"><code>{row.id}</code></Typography></TableCell>
+    <TableCell className="trace-request">
+      <Typography variant="body2" noWrap><b>{row.method}</b> {row.path}{row.model && <span className="trace-model"> · {row.model}</span>}</Typography>
+      <Typography variant="body2" color="text.secondary" noWrap title={row.preview || row.reason || ''}>
+        {row.preview || row.reason || '—'}</Typography>
+    </TableCell>
+    {offset === undefined && <>
+      <TableCell><Typography variant="body2" noWrap title={row.user || ''}>{row.user || '—'}</Typography>
+        <Typography variant="caption" color="text.secondary" noWrap component="div">
+          {[row.department, row.source === 'device' ? row.device_id : row.source && t(`source_${row.source}`)].filter(Boolean).join(' · ')}
+        </Typography></TableCell>
+      <TableCell><Typography variant="body2" noWrap className="trace-username" title={row.username || ''}>
+        {row.username || '—'}</Typography></TableCell>
+    </>}
+    <TableCell><StatusChip t={t} row={row} /></TableCell>
+    <TableCell>
+      {row.masked || row.allowed || row.blocked.length ? <Stack spacing={0.5}>
+        <Stack direction="row" spacing={0.5} sx={{ flexWrap: 'wrap', rowGap: 0.5 }}>
+          {row.methods.map(method => <MethodChip key={method} t={t} method={method} />)}
+        </Stack>
+        <Typography variant="caption" color={row.blocked.length ? 'error' : 'text.secondary'}>
+          {row.blocked.length ? `${t('finding_blocked')}: ${row.blocked.join(', ')}`
+            : t('maskedCount', { masked: row.masked, allowed: row.allowed })}
+        </Typography>
+      </Stack> : <Typography variant="body2" color="text.secondary">—</Typography>}
+    </TableCell>
+    <TableCell align="right" className="num"><TokenPair input={row.input_tokens} output={row.output_tokens} /></TableCell>
+    <TableCell align="right" className="num">{formatDuration(row.duration_ms)}</TableCell>
+  </TableRow>;
+}
+
+// j / k (hoặc mũi tên) chuyển focus giữa các dòng khi ngăn chi tiết đang đóng.
+function moveFocus(event) {
+  if (typing(event) && event.target.tagName !== 'TR') return;
+  const delta = { j: 1, ArrowDown: 1, k: -1, ArrowUp: -1 }[event.key];
+  if (!delta) return;
+  const rows = [...event.currentTarget.querySelectorAll('.trace-row')];
+  const index = rows.indexOf(document.activeElement);
+  const next = rows[index < 0 ? 0 : index + delta];
+  if (next) { event.preventDefault(); next.focus(); }
+}
+
+function Requests({ t, data, open, onOpen, loadMore, more }) {
+  return <Paper variant="outlined" className="directory">
+    <TableContainer onKeyDown={moveFocus}>
+      <Table aria-label={t('traces')} className="trace-table">
+        <TableHead><TableRow>
+          <TableCell>{t('colTime')}</TableCell><TableCell>{t('colRequest')}</TableCell>
+          <TableCell>{t('fullName')}</TableCell><TableCell>{t('username')}</TableCell>
+          <TableCell>{t('colStatus')}</TableCell>
+          <TableCell>{t('colMasking')}</TableCell><TableCell align="right">{t('colTokens')}</TableCell>
+          <TableCell align="right">{t('colDuration')}</TableCell>
+        </TableRow></TableHead>
+        <TableBody>
+          {data.traces.map(row => <RequestRow key={row.id} t={t} row={row} selected={open === row.id}
+            onOpen={() => onOpen(row.id, data.traces.map(item => item.id))} />)}
+          {!data.traces.length && <TableRow><TableCell colSpan={8} align="center" sx={{ py: 5 }}>{t('emptyTraces')}</TableCell></TableRow>}
+        </TableBody>
+      </Table>
+    </TableContainer>
+    {data.next && <Box className="trace-more"><Button onClick={loadMore} loading={more}>{t('loadMore')}</Button></Box>}
+  </Paper>;
+}
+
+function offsetOf(ts, start) {
+  const seconds = Math.max(0, Math.round((new Date(ts) - new Date(start)) / 1000));
+  return `+${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+// Phiên: request liên tiếp của cùng người gửi (cách nhau không quá 30 phút); mở ra để xem từng request theo thứ tự.
+function Sessions({ t, data, open, onOpen }) {
+  const [expanded, setExpanded] = useState(() => new Set());
+  const { full } = numbers();
+  const toggle = id => setExpanded(current => {
+    const next = new Set(current);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+  return <Paper variant="outlined" className="directory">
+    <Box className="trace-panel-head">
+      <Typography variant="body2" color="text.secondary">
+        {t(data.total > data.sessions.length ? 'sessionsTruncated' : 'sessionsCount', { count: full.format(data.total), shown: data.sessions.length })}
+      </Typography>
+    </Box>
+    <TableContainer>
+      <Table aria-label={t('tracesNav_sessions')} className="trace-table session-table">
+        <TableHead><TableRow>
+          <TableCell /><TableCell>{t('sessionStart')}</TableCell><TableCell>{t('fullName')}</TableCell>
+          <TableCell>{t('username')}</TableCell><TableCell align="right">{t('statTotal')}</TableCell>
+          <TableCell>{t('model')}</TableCell><TableCell>{t('colMasking')}</TableCell>
+          <TableCell align="right">{t('colTokens')}</TableCell>
+        </TableRow></TableHead>
+        <TableBody>
+          {data.sessions.map(session => {
+            const isOpen = expanded.has(session.id);
+            const ids = session.traces.map(item => item.id);
+            return <Fragment key={session.id}>
+              <TableRow hover className="session-row" tabIndex={0} aria-expanded={isOpen} onClick={() => toggle(session.id)}
+                onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle(session.id); } }}>
+                <TableCell padding="checkbox"><ExpandMoreRounded fontSize="small" className={`session-chevron${isOpen ? ' is-open' : ''}`} /></TableCell>
+                <TableCell><Typography variant="body2">{formatTime(session.start)}</Typography>
+                  <Typography variant="caption" color="text.secondary">{formatDuration(session.duration_ms)}</Typography></TableCell>
+                <TableCell><Typography variant="body2" noWrap>{session.user || t('unknownSender')}</Typography>
+                  <Typography variant="caption" color="text.secondary" noWrap component="div">
+                    {[session.department, session.source === 'device' ? session.device_id : session.source && t(`source_${session.source}`)].filter(Boolean).join(' · ')}
+                  </Typography></TableCell>
+                <TableCell><Typography variant="body2" noWrap className="trace-username">{session.username || '—'}</Typography></TableCell>
+                <TableCell align="right" className="num">{session.requests}
+                  {(session.blocked > 0 || session.rejected > 0) && <Typography variant="caption" color="error" component="div">
+                    {t('sessionRejected', { count: session.rejected })}</Typography>}</TableCell>
+                <TableCell><Typography variant="body2" noWrap title={session.models.join(', ')}>{session.models.join(', ') || '—'}</Typography></TableCell>
+                <TableCell><Typography variant="body2" color={session.blocked ? 'error' : 'text.secondary'}>
+                  {session.detected ? t('sessionDetected', { count: session.detected, masked: session.masked }) : '—'}</Typography></TableCell>
+                <TableCell align="right" className="num">{session.requests_with_usage ? <TokenPair input={session.input_tokens} output={session.output_tokens} /> : '—'}</TableCell>
+              </TableRow>
+              {isOpen && <TableRow className="session-detail"><TableCell colSpan={8}>
+                <Table size="small" className="trace-table session-requests">
+                  <TableBody onKeyDown={moveFocus}>
+                    {session.traces.map(row => <RequestRow key={row.id} t={t} row={row} selected={open === row.id}
+                      offset={offsetOf(row.ts, session.start)} onOpen={() => onOpen(row.id, ids)} />)}
+                  </TableBody>
+                </Table>
+              </TableCell></TableRow>}
+            </Fragment>;
+          })}
+          {!data.sessions.length && <TableRow><TableCell colSpan={8} align="center" sx={{ py: 5 }}>{t('emptyTraces')}</TableCell></TableRow>}
+        </TableBody>
+      </Table>
+    </TableContainer>
+  </Paper>;
+}
+
+export default function Traces({ t, onExpired }) {
+  const { pathname } = useLocation();
+  const navigate = useNavigate();
+  const section = TRACE_SECTIONS.find(([, path]) => path === pathname.replace(/\/+$/, ''))?.[0];
+  const [filters, setFilters] = useState(EMPTY_FILTERS);
+  const [search, setSearch] = useState('');
+  const [results, setResults] = useState({});
+  const [loading, setLoading] = useState(false);
+  const [more, setMore] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const [version, setVersion] = useState(0);
+  const [live, setLive] = useState(false);
+  const [open, setOpen] = useState(null); // { id, ids }: request đang mở và danh sách để đi j / k
+  const onExpiredRef = useRef(onExpired);
+  onExpiredRef.current = onExpired;
+  const query = useMemo(() => new URLSearchParams(Object.entries(filters).filter(([, value]) => value)).toString(), [filters]);
+  const endpoint = section === 'sessions' ? '/traces/sessions' : '/traces';
+  const data = results[endpoint]?.data; // kết quả của bộ lọc trước vẫn hiện (mờ đi) trong lúc tải bộ lọc mới
+
+  useEffect(() => {
+    const timer = setTimeout(() => setFilters(current => current.q === search.trim() ? current : { ...current, q: search.trim() }), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+  useEffect(() => {
+    if (!section) return undefined;
+    const request = new AbortController();
+    setError('');
+    setLoading(true); // giữ kết quả cũ (mờ đi) cho tới khi có kết quả mới
+    api(`${endpoint}${query ? `?${query}` : ''}`, { signal: request.signal })
+      .then(found => setResults(current => ({ ...current, [endpoint]: { query, data: found } }))).catch(failure => {
+        if (failure.name === 'AbortError') return;
+        if (failure.message === 'signInRequired') onExpiredRef.current();
+        else setError(failure.message);
+      }).finally(() => { if (!request.signal.aborted) setLoading(false); });
+    return () => request.abort();
+  }, [endpoint, query, version, section]);
+  useEffect(() => {
+    if (!live) return undefined;
+    const timer = setInterval(() => setVersion(value => value + 1), REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [live]);
+
+  if (!section) return <Navigate to="/traces" replace />;
+
+  async function loadMore() {
+    setMore(true);
+    try {
+      const params = new URLSearchParams(query);
+      params.set('cursor', data.next);
+      const page = await api(`/traces?${params}`);
+      setResults(current => ({ ...current, '/traces': { query, data: { ...data, traces: [...data.traces, ...page.traces], next: page.next } } }));
+    } catch (failure) {
+      if (failure.message === 'signInRequired') onExpired();
+      else setError(failure.message);
+    } finally {
+      setMore(false);
+    }
+  }
+
+  async function exportTraces() {
+    setExporting(true);
+    setNotice('');
+    try {
+      const found = await api(`/traces/export${query ? `?${query}` : ''}`);
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+      download(`traces-${stamp}.jsonl`, found.traces.map(item => JSON.stringify(item)).join('\n') + '\n', 'application/x-ndjson');
+      setNotice(found.truncated ? t('exportTruncated', { count: found.limit }) : t('exported', { count: found.traces.length }));
+    } catch (failure) {
+      if (failure.message === 'signInRequired') onExpired();
+      else setError(failure.message);
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  const facets = data?.facets || { actions: [], methods: METHODS, labels: [], departments: [], ranges: [], paths: [], models: [] };
+  const options = {
+    range: facets.ranges.map(value => [value, t(`range_${value}`)]),
+    action: facets.actions.map(value => [value, t(`action_${value}`)]),
+    outcome: ['masked', 'blocked', 'clean'].map(value => [value, t(`outcome_${value}`)]),
+    method: facets.methods.map(value => [value, t(`method_${value}`)]),
+    label: facets.labels.map(value => [value, value]),
+    department: facets.departments.map(value => [value, value]),
+    source: ['web', 'device'].map(value => [value, t(`source_${value}`)]),
+    model: (facets.models || []).map(value => [value, value]),
+    path: (facets.paths || []).map(value => [value, value]),
+  };
+  // Giá trị đang chọn mà không còn trong danh sách (vd. vừa chọn từ trang khác) vẫn phải hiện được.
+  for (const key of FILTERS) {
+    if (filters[key] && !options[key].some(([value]) => value === filters[key])) options[key].push([filters[key], filters[key]]);
+  }
+  const filterLabels = { range: 'filterRange', action: 'filterAction', outcome: 'filterOutcome', method: 'filterMethod', label: 'filterLabel',
+    department: 'department', source: 'filterSource', model: 'model', path: 'filterPath' };
+  const allLabels = { range: 'allTime', action: 'allResults', outcome: 'allOutcomes', method: 'allMethods', label: 'allLabels',
+    department: 'allDepartments', source: 'allSources', model: 'allModels', path: 'allPaths' };
+  const active = FILTERS.filter(key => filters[key]).length + (filters.q ? 1 : 0);
+  const openTrace = (id, ids) => setOpen({ id, ids });
+  const position = open && open.ids.includes(open.id) ? { index: open.ids.indexOf(open.id), total: open.ids.length } : null;
+  const step = delta => setOpen(current => {
+    const index = current?.ids.indexOf(current.id) ?? -1;
+    const next = index < 0 ? undefined : current.ids[index + delta];
+    return next ? { ...current, id: next } : current;
+  });
+  const analytics = data?.analytics;
+
+  return <Box component="main" className="users-page traces-page animate-page">
+    <Box className="traces-content">
+      <Box className="users-heading">
+        <Box><Typography component="h1" className="section-title">{t('traces')}</Typography>
+          <Typography color="text.secondary">{t(`tracesIntro_${section}`)}</Typography></Box>
+        <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+          <FormControlLabel control={<Switch checked={live} onChange={event => setLive(event.target.checked)} />}
+            label={t('autoRefresh')} />
+          {section === 'requests' && <Button color="inherit" startIcon={<DownloadRounded />} onClick={exportTraces}
+            loading={exporting} loadingPosition="start">{t('exportTraces')}</Button>}
+          <Button variant="outlined" color="inherit" startIcon={<RefreshRounded />}
+            onClick={() => setVersion(value => value + 1)}>{t('refresh')}</Button>
+        </Stack>
+      </Box>
+      <Tabs value={section} component="nav" aria-label={t('traces')} variant="scrollable" allowScrollButtonsMobile className="trace-subnav">
+        {TRACE_SECTIONS.map(([name, path]) => <Tab key={name} value={name} label={t(`tracesNav_${name}`)}
+          component={Link} to={path} aria-current={section === name ? 'page' : undefined} />)}
+      </Tabs>
+      {error && <Alert severity="error" sx={{ mb: 2 }} action={<Button color="inherit"
+        onClick={() => setVersion(value => value + 1)}>{t('retry')}</Button>}>{t(error)}</Alert>}
+      {notice && <Alert severity="info" sx={{ mb: 2 }} onClose={() => setNotice('')}>{notice}</Alert>}
+      <Paper variant="outlined" className="directory trace-filters">
+        <Box className="directory-toolbar trace-toolbar">
+          <TextField size="small" value={search} onChange={event => setSearch(event.target.value)}
+            placeholder={t(filters.deep ? 'searchTracesDeep' : 'searchTraces')} aria-label={t('searchTraces')} className="trace-search"
+            slotProps={{ input: {
+              startAdornment: <InputAdornment position="start"><SearchRounded fontSize="small" /></InputAdornment>,
+              endAdornment: <InputAdornment position="end"><Tooltip title={t(filters.deep ? 'deepSearchOn' : 'deepSearchOff')}>
+                <IconButton size="small" edge="end" aria-label={t('deepSearch')} aria-pressed={Boolean(filters.deep)}
+                  color={filters.deep ? 'primary' : 'default'}
+                  onClick={() => setFilters(current => ({ ...current, deep: current.deep ? '' : '1' }))}>
+                  <ManageSearchRounded fontSize="small" /></IconButton></Tooltip></InputAdornment>,
+            }, htmlInput: { maxLength: 200 } }} />
+          {FILTERS.map(key => <TextField key={key} select size="small" label={t(filterLabels[key])} value={filters[key]}
+            onChange={event => setFilters(current => ({ ...current, [key]: event.target.value }))} className="trace-filter">
+            <MenuItem value="">{t(allLabels[key])}</MenuItem>
+            {options[key].map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
+          </TextField>)}
+          {active > 0 && <Button color="inherit" size="small" onClick={() => { setSearch(''); setFilters(EMPTY_FILTERS); }}>
+            {t('clearFilters', { count: active })}</Button>}
+        </Box>
+      </Paper>
+      {!data ? !error && <Box className="directory-loading"><CircularProgress size={24} aria-label={t('load')} /></Box>
+        : <Box className={loading ? 'is-refetching' : undefined}>
+          {section === 'overview' && analytics && <Overview t={t} analytics={analytics} />}
+          {section === 'sensitive' && analytics && <Sensitive t={t} analytics={analytics} onShowRequests={values => {
+            setFilters(current => ({ ...current, ...values }));
+            navigate('/traces/requests');
+          }} />}
+          {section === 'tokens' && analytics && <Tokens t={t} analytics={analytics} />}
+          {section === 'requests' && data.traces && <Requests t={t} data={data} open={open?.id} onOpen={openTrace}
+            loadMore={loadMore} more={more} />}
+          {section === 'sessions' && data.sessions && <Sessions t={t} data={data} open={open?.id} onOpen={openTrace} />}
+        </Box>}
+    </Box>
+    <Drawer anchor="right" open={Boolean(open)} onClose={() => setOpen(null)} className="trace-drawer">
+      {open && <TraceDetail t={t} id={open.id} position={position} onStep={step} onClose={() => setOpen(null)}
+        onNavigate={id => setOpen(current => ({ ...current, id }))} onExpired={onExpired} />}
+    </Drawer>
+  </Box>;
+}

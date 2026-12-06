@@ -57,6 +57,7 @@ services:
     volumes:
       - ./backend/data:/app/data
       - ./backend/mdm:/app/mdm
+      - ./backend/history:/app/history  # seed làm trống lịch sử chat cùng lúc đặt lại tài khoản
 
   proxy:
     build: ./network
@@ -118,8 +119,11 @@ services:
       WEB_SERVICE_TOKEN_FILE: /run/secrets/web_token
       POLICY_FILE: /srv/policy.json
       WEB_TRUST_FORWARDED: "1"
+      WEB_CHAT_RETENTION_DAYS: ${WEB_CHAT_RETENTION_DAYS:-0}  # 0 = giữ lịch sử chat mãi
     volumes:
       - ./backend/data:/app/data  # ghi được: quản lý tài khoản trong bảng users
+      # Lịch sử chat (câu hỏi gốc chưa che): chỉ backend thấy, không mount vào laptop hay proxy.
+      - ./backend/history:/app/history
       - ./network/proxy/policy.json:/srv/policy.json:ro  # danh sách phòng ban
       - type: bind
         source: ./backend/mdm/tokens/web.token

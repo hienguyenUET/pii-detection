@@ -2,6 +2,7 @@
 
 Chạy proxy (network/) và web backend thành hai server riêng nói chuyện qua HTTP, đúng như khi triển khai.
 """
+import base64
 import hashlib
 import http.client
 import json
@@ -19,9 +20,15 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'network'))
 from proxy import reverse_proxy as proxy  # noqa: E402
 from web import app as web  # noqa: E402
+from web import history  # noqa: E402
 from web.auth import USERS_SCHEMA, hash_password  # noqa: E402
 
 SERVICE_TOKEN = 'svc-web-test'
+PNG = b'\x89PNG\r\n\x1a\n' + b'\x00fake-image'
+
+
+def b64(data):
+    return base64.b64encode(data.encode() if isinstance(data, str) else data).decode()
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -67,6 +74,12 @@ class Upstream(BaseHTTPRequestHandler):
             self.send_header('Set-Cookie', 'should-not-reach-browser=1')
             self.end_headers()
             self.event({'path': self.path, 'payload': payload})
+            if getattr(self.server, 'fail_stream', False):
+                return self.event({'type': 'error'})
+            if not probe:
+                self.event({'type': 'response.output_text.delta', 'output_index': 0, 'content_index': 0,
+                            'delta': 'Trả lời'} if self.path == '/v1/responses' else
+                           {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'Trả lời'}})
         if probe:
             _, started, disconnected = probe
             started.set()
@@ -74,7 +87,8 @@ class Upstream(BaseHTTPRequestHandler):
                 disconnected.set()
             return
         self.server.finish_stream.wait(4)
-        self.event({'type': 'response.completed' if self.path == '/v1/responses' else 'message_stop'})
+        self.event({'type': 'response.completed', 'response': {'usage': {'input_tokens': 21, 'output_tokens': 4}}}
+                   if self.path == '/v1/responses' else {'type': 'message_stop'})
 
     def event(self, data):
         self.wfile.write(f'data: {json.dumps(data)}\n\n'.encode())
@@ -98,9 +112,12 @@ class WebTests(unittest.TestCase):
         token_file.write_text(SERVICE_TOKEN + '\n')
         resources.enter_context(patch.multiple(proxy, DB_FILE=cls.db, AUDIT_LOG=cls.tmp / 'audit.jsonl',
                                                DEVICES_FILE=cls.inventory))
+        resources.enter_context(patch.object(proxy.traces, 'TRACE_DB', cls.tmp / 'traces.db'))
         cls.proxy_server = cls.start_server(resources, proxy.Handler)
         resources.enter_context(patch.multiple(web, DB_FILE=cls.db, SERVICE_TOKEN_FILE=token_file,
                                                PROXY_URL=f'http://127.0.0.1:{cls.proxy_server.server_port}'))
+        cls.chat_db = cls.tmp / 'chat.db'
+        resources.enter_context(patch.object(history, 'CHAT_DB', cls.chat_db))
         cls.server = cls.start_server(resources, web.Handler)
         upstream = cls.upstream = cls.start_server(resources, Upstream)
         upstream.finish_stream = threading.Event()
@@ -128,6 +145,10 @@ class WebTests(unittest.TestCase):
                 ('it1', self.password_hash, 'admin', 'IT', 'Quản trị', None),
                 ('hr1', self.password_hash, 'user', 'HR', 'Nhân viên', None),
             ])
+        self.chat_db.unlink(missing_ok=True)
+        history.ensure(self.chat_db)
+        self.upstream.fail_stream = False
+        web._attempts.clear()  # giới hạn 20 lần đăng nhập / phút / IP dùng chung cho cả bộ test
 
     def request(self, method, path, body=None, cookie='', *, csrf=True):
         headers = {'Cookie': cookie}
@@ -149,6 +170,33 @@ class WebTests(unittest.TestCase):
         self.assertNotIn('password_hash', data['user'])
         self.assertIn('HttpOnly', cookie)
         return cookie.split(';')[0]
+
+    def chat(self, cookie, body):
+        """POST /api/chat rồi đọc hết luồng: (status, danh sách event) hoặc (status, JSON lỗi)."""
+        self.upstream.finish_stream.set()
+        with closing(http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=5)) as conn:
+            conn.request('POST', '/api/chat', json.dumps(body), {
+                'Cookie': cookie, 'X-Dept-Web': '1', 'Content-Type': 'application/json', 'Accept': 'text/event-stream'})
+            with conn.getresponse() as response:
+                data = response.read()
+                if response.headers.get_content_type() != 'text/event-stream':
+                    return response.status, json.loads(data)
+                return response.status, [json.loads(line[5:]) for line in data.decode().splitlines()
+                                         if line.startswith('data:')]
+
+    def download(self, path, cookie):
+        with closing(http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=5)) as conn:
+            conn.request('GET', path, headers={'Cookie': cookie})
+            response = conn.getresponse()
+            return response.status, response.read(), response.headers
+
+    @staticmethod
+    def payload(events):
+        return next(event['payload'] for event in events if 'payload' in event)
+
+    def stored(self, query, *args):
+        with closing(sqlite3.connect(self.chat_db)) as db:
+            return db.execute(query, args).fetchall()
 
     def test_admin_guard_and_csrf(self):
         self.assertEqual(self.request('GET', '/api/users')[0], 401)
@@ -187,35 +235,29 @@ class WebTests(unittest.TestCase):
 
     def test_model_effort_and_masking_before_forwarding(self):
         cookie = self.login('hr1')
-        payload = {'messages': [{'role': 'user', 'content': 'Email test@example.com'}]}
-        status, result, response_cookie = self.request('POST', '/api/chat', {
-            **payload, 'model': 'gpt-5.5', 'effort': 'xhigh',
-        }, cookie)
-        self.assertEqual(status, 200, result)
-        self.assertEqual(result['path'], '/v1/responses')
-        self.assertEqual(result['payload']['reasoning'], {'effort': 'xhigh'})
-        self.assertIn('[EMAIL_', result['payload']['input'][0]['content'])
-        self.assertIsNone(result['cookie'])
-        self.assertEqual(result['key'], 'Bearer test-org-key')
-        self.assertEqual(response_cookie, '')
-        self.assertEqual(self.request('POST', '/api/chat', {
-            **payload, 'model': 'claude-sonnet-4-6', 'effort': 'xhigh',
-        }, cookie)[0], 400)
-        status, result, _ = self.request('POST', '/api/chat', {
-            **payload, 'model': 'claude-sonnet-4-6', 'effort': 'max',
-        }, cookie)
-        self.assertEqual(status, 200, result)
-        self.assertEqual(result['path'], '/v1/messages')
-        self.assertEqual(result['payload']['output_config'], {'effort': 'max'})
-        self.assertEqual(result['payload']['thinking'], {'type': 'adaptive'})
-        self.assertEqual(self.request('POST', '/api/chat', {
-            'model': 'gpt-5.5', 'effort': 'low',
-            'messages': [{'role': 'user', 'content': 'Thẻ 4111 1111 1111 1111'}],
-        }, cookie)[0], 403)
+        question = {'content': 'Email test@example.com'}
+        status, events = self.chat(cookie, {**question, 'model': 'gpt-5.5', 'effort': 'xhigh'})
+        self.assertEqual(status, 200, events)
+        self.assertEqual(events[1]['path'], '/v1/responses')
+        payload = self.payload(events)
+        self.assertEqual(payload['reasoning'], {'effort': 'xhigh', 'summary': 'auto'})
+        self.assertIn('[EMAIL_', payload['input'][0]['content'])
+        self.assertEqual(self.chat(cookie, {**question, 'model': 'claude-sonnet-4-6', 'effort': 'xhigh'})[0], 400)
+        status, events = self.chat(cookie, {**question, 'model': 'claude-sonnet-4-6', 'effort': 'max'})
+        self.assertEqual(status, 200, events)
+        self.assertEqual(events[1]['path'], '/v1/messages')
+        self.assertEqual(self.payload(events)['output_config'], {'effort': 'max'})
+        self.assertEqual(self.payload(events)['thinking'], {'type': 'adaptive', 'display': 'summarized'})
+        status, result = self.chat(cookie, {'model': 'gpt-5.5', 'effort': 'low', 'content': 'Thẻ 4111 1111 1111 1111'})
+        self.assertEqual(status, 403)
+        self.assertIn('Phòng HR', result['error']['message'])
+        # Bị chặn thì không có gì được lưu; hai lượt hợp lệ ở trên là hai hội thoại mới.
+        self.assertEqual(len(self.stored('SELECT 1 FROM conversations')), 2)
+        self.assertFalse(self.stored("SELECT 1 FROM messages WHERE original_content LIKE '%4111%'"))
 
     def open_chat_stream(self, conn, cookie, model):
         conn.request('POST', '/api/chat', json.dumps({
-            'model': model, 'messages': [{'role': 'user', 'content': 'Email test@example.com'}],
+            'model': model, 'content': 'Email test@example.com',
         }), {'Cookie': cookie, 'X-Dept-Web': '1', 'Content-Type': 'application/json',
              'Accept': 'text/event-stream'})
 
@@ -232,6 +274,10 @@ class WebTests(unittest.TestCase):
                         self.assertEqual(response.headers.get_content_type(), 'text/event-stream')
                         self.assertEqual(response.getheader('X-Accel-Buffering'), 'no')
                         self.assertIsNone(response.getheader('Set-Cookie'))
+                        self.assertEqual(response.readline(), b'event: dept.turn\n')
+                        turn = json.loads(response.readline().removeprefix(b'data: '))
+                        self.assertIn('[EMAIL_', turn['question']['content'])
+                        self.assertEqual(response.readline(), b'\n')
                         event = json.loads(response.readline().removeprefix(b'data: '))
                         payload = event['payload']
                         self.assertIs(payload['stream'], True)
@@ -250,7 +296,7 @@ class WebTests(unittest.TestCase):
         cookie = self.login('hr1')
         with closing(http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=2)) as conn:
             conn.request('POST', '/api/chat', json.dumps({
-                'model': 'gpt-5.5', 'messages': [{'role': 'user', 'content': 'Thẻ 4111 1111 1111 1111'}],
+                'model': 'gpt-5.5', 'content': 'Thẻ 4111 1111 1111 1111',
             }), {'Cookie': cookie, 'X-Dept-Web': '1', 'Content-Type': 'application/json',
                  'Accept': 'text/event-stream'})
             with conn.getresponse() as response:
@@ -269,10 +315,17 @@ class WebTests(unittest.TestCase):
                         self.assertTrue(started.wait(2), 'Yêu cầu chưa tới nhà cung cấp')
                         if not before_headers:
                             with conn.getresponse() as response:
-                                self.assertTrue(response.readline().startswith(b'data: '))
+                                self.assertEqual(response.readline(), b'event: dept.turn\n')
                     self.assertTrue(disconnected.wait(2), 'Nhà cung cấp vẫn chờ trên kết nối đã huỷ')
                 finally:
                     self.upstream.disconnect_probe = None
+        # Dừng sau khi proxy đã nhận câu hỏi thì vẫn giữ câu hỏi, câu trả lời đánh dấu stopped.
+        for _ in range(20):
+            if self.stored("SELECT 1 FROM messages WHERE role = 'assistant'"):
+                break
+            threading.Event().wait(0.1)
+        self.assertEqual(self.stored('SELECT role, status FROM messages ORDER BY id'),
+                         [('user', 'complete'), ('assistant', 'stopped')])
 
     def test_web_models_default_to_high_without_an_off_effort(self):
         cookie = self.login('hr1')
@@ -286,11 +339,11 @@ class WebTests(unittest.TestCase):
 
         for model, field in [('gpt-5.4-mini', 'reasoning'), ('claude-sonnet-4-6', 'output_config')]:
             with self.subTest(model=model):
-                payload = {'model': model, 'messages': [{'role': 'user', 'content': 'Câu hỏi'}]}
-                status, result, _ = self.request('POST', '/api/chat', payload, cookie)
-                self.assertEqual(status, 200, result)
-                self.assertEqual(result['payload'][field], {'effort': 'high'})
-                status, result, _ = self.request('POST', '/api/chat', {**payload, 'effort': 'none'}, cookie)
+                payload = {'model': model, 'content': 'Câu hỏi'}
+                status, events = self.chat(cookie, payload)
+                self.assertEqual(status, 200, events)
+                self.assertEqual(self.payload(events)[field]['effort'], 'high')
+                status, result = self.chat(cookie, {**payload, 'effort': 'none'})
                 self.assertEqual((status, result), (400, {'error': 'invalidEffort'}))
 
     def test_model_availability_depends_on_configured_provider_key(self):
@@ -303,7 +356,7 @@ class WebTests(unittest.TestCase):
             })
             self.assertNotIn('test-org-key', json.dumps(result))
             status, result, _ = self.request('POST', '/api/chat', {
-                'model': 'claude-opus-5-5', 'messages': [{'role': 'user', 'content': 'Câu hỏi'}],
+                'model': 'claude-opus-5-5', 'content': 'Câu hỏi',
             }, cookie)
             self.assertEqual((status, result), (503, {'error': 'providerUnavailable'}))
 
@@ -330,7 +383,7 @@ class WebTests(unittest.TestCase):
             models = self.request('GET', '/api/models', cookie=cookie)[1]['models']
             self.assertEqual([model['id'] for model in models if model['available']], ['gpt-5.5', 'gpt-5.4-mini'])
             status, result, _ = self.request('POST', '/api/chat', {
-                'model': 'claude-sonnet-4-6', 'messages': [{'role': 'user', 'content': 'Câu hỏi'}],
+                'model': 'claude-sonnet-4-6', 'content': 'Câu hỏi',
             }, cookie)
             self.assertEqual((status, result), (503, {'error': 'providerUnavailable'}))
         admin = self.login('it1')  # phòng IT vẫn theo policy gốc
@@ -350,6 +403,180 @@ class WebTests(unittest.TestCase):
         with patch.dict(proxy.PROVIDERS, {'anthropic': {**proxy.PROVIDERS['anthropic'], 'dry_run': True}}):
             models = self.request('GET', '/api/models', cookie=cookie)[1]['models']
             self.assertTrue(all(model['available'] for model in models))
+
+    def test_history_stores_original_and_shows_masked(self):
+        cookie = self.login('hr1')
+        status, events = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Email test@example.com'})
+        self.assertEqual(status, 200, events)
+        turn = events[0]
+        self.assertEqual(turn['type'], 'dept.turn')
+        first_masked = turn['question']['content']
+        self.assertNotIn('test@example.com', first_masked)
+        conversation_id = turn['conversation']['id']
+        self.assertEqual(turn['conversation']['title'], first_masked)
+
+        status, events = self.chat(cookie, {'model': 'gpt-5.5', 'conversation_id': conversation_id,
+                                            'content': 'Gửi test@example.com và b@example.com'})
+        self.assertEqual(status, 200, events)
+        sent = self.payload(events)['input']
+        # Lịch sử gửi lại được proxy che lại: câu cũ giữ đúng placeholder như bản đã lưu.
+        self.assertEqual([m['role'] for m in sent], ['user', 'assistant', 'user'])
+        self.assertEqual(sent[0]['content'], first_masked)
+        self.assertEqual(sent[1]['content'], 'Trả lời')
+        self.assertEqual(sent[2]['content'], events[0]['question']['content'])
+        self.assertNotIn('example.com', json.dumps(sent))
+
+        status, result, _ = self.request('GET', '/api/conversations', cookie=cookie)
+        self.assertEqual([c['id'] for c in result['conversations']], [conversation_id])
+        status, result, _ = self.request('GET', f'/api/conversations/{conversation_id}', cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual([(m['role'], m['status']) for m in result['messages']],
+                         [('user', 'complete'), ('assistant', 'complete')] * 2)
+        self.assertNotIn('example.com', json.dumps(result))
+        self.assertNotIn('original_content', json.dumps(result))
+        self.assertEqual(self.stored("SELECT original_content FROM messages WHERE role = 'user' ORDER BY id"),
+                         [('Email test@example.com',), ('Gửi test@example.com và b@example.com',)])
+        self.assertEqual(result['messages'][1]['model'], 'gpt-5.5')
+
+    def test_attachments_are_masked_stored_and_resent(self):
+        cookie = self.login('hr1')
+        csv = 'Tên,Email\nAn,an@example.com\n'
+        status, events = self.chat(cookie, {'model': 'claude-sonnet-4-6', 'content': 'Tóm tắt', 'attachments': [
+            {'name': 'khach test@example.com.csv', 'data': b64(csv)}, {'name': 'scan.png', 'data': b64(PNG)}]})
+        self.assertEqual(status, 200, events)
+        question = events[0]['question']
+        self.assertEqual(question['content'], 'Tóm tắt')
+        text_file, image = question['attachments']
+        self.assertNotIn('example.com', text_file['name'])
+        self.assertEqual((text_file['kind'], image['name'], image['kind'], image['media_type'], image['size']),
+                         ('text', 'scan.png', 'image', 'image/png', len(PNG)))
+        # Anthropic: tên tệp + nội dung tệp chữ là khối chữ (đã che), ảnh gửi nguyên, câu hỏi ở cuối.
+        sent = self.payload(events)['messages'][-1]['content']
+        self.assertEqual([block['type'] for block in sent], ['text', 'text', 'text', 'image', 'text'])
+        self.assertTrue(sent[0]['text'].startswith('Tệp đính kèm: '))
+        self.assertEqual(sent[3]['source'], {'type': 'base64', 'media_type': 'image/png', 'data': b64(PNG)})
+        self.assertNotIn('example.com', json.dumps(sent))
+        self.assertEqual(self.stored('SELECT original_name, original_content FROM attachments ORDER BY id'),
+                         [('khach test@example.com.csv', csv.encode()), ('scan.png', PNG)])
+
+        status, body, headers = self.download(f"/api/attachments/{text_file['id']}", cookie)
+        self.assertEqual((status, headers.get_content_type()), (200, 'text/plain'))
+        self.assertEqual(body.decode(), sent[1]['text'])
+        self.assertTrue(headers['Content-Disposition'].startswith('attachment;'))
+        status, body, headers = self.download(f"/api/attachments/{image['id']}", cookie)
+        self.assertEqual((status, body, headers['Content-Type']), (200, PNG, 'image/png'))
+        self.assertTrue(headers['Content-Disposition'].startswith('inline;'))
+        self.assertIn('sandbox', headers['Content-Security-Policy'])
+        self.assertEqual(self.download(f"/api/attachments/{image['id']}", self.login('it1'))[0], 404)
+
+        # Lượt sau (đổi sang OpenAI): tệp của câu cũ được gửi lại theo định dạng Responses, che giống lần trước.
+        status, events = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Tiếp',
+                                            'conversation_id': events[0]['conversation']['id']})
+        self.assertEqual(status, 200, events)
+        first = self.payload(events)['input'][0]['content']
+        self.assertEqual([block['type'] for block in first],
+                         ['input_text', 'input_text', 'input_text', 'input_image', 'input_text'])
+        self.assertEqual([block.get('text') for block in first[:3]], [block['text'] for block in sent[:3]])
+        self.assertEqual(first[3]['image_url'], 'data:image/png;base64,' + b64(PNG))
+        status, result, _ = self.request('GET', f"/api/conversations/{events[0]['conversation']['id']}", cookie=cookie)
+        self.assertEqual(result['messages'][0]['attachments'], question['attachments'])
+        self.assertEqual(result['messages'][2]['attachments'], [])
+        self.assertNotIn('example.com', json.dumps(result))
+
+    def test_attachment_checks(self):
+        cookie = self.login('hr1')
+        chat = lambda files, content='': self.chat(cookie, {'model': 'gpt-5.5', 'content': content, 'attachments': files})
+        self.assertEqual(chat([{'name': 'a.zip', 'data': b64(b'PK\x03\x04\xff\xfe')}], 'x'),
+                         (415, {'error': 'unsupportedFile'}))
+        self.assertEqual(chat([{'name': 'a.txt', 'data': b64(' \n')}], 'x'), (400, {'error': 'emptyFile'}))
+        self.assertEqual(chat([{'name': 'a.txt', 'data': 'không phải base64'}], 'x'), (400, {'error': 'invalidRequest'}))
+        self.assertEqual(chat([{'name': f'{i}.txt', 'data': b64('a')} for i in range(web.MAX_FILES + 1)], 'x'),
+                         (400, {'error': 'tooManyFiles'}))
+        self.assertEqual(chat([{'name': 'big.txt', 'data': b64('a' * (web.MAX_TEXT_FILE_BYTES + 1))}], 'x'),
+                         (413, {'error': 'fileTooLarge'}))
+        self.assertEqual(chat([]), (400, {'error': 'invalidRequest'}))
+        self.assertEqual(self.stored('SELECT count(*) FROM messages'), [(0,)])
+        # Chỉ có tệp, không có câu hỏi: tiêu đề lấy từ tên tệp, PDF đi dạng input_file.
+        status, events = chat([{'name': 'hop dong.pdf', 'data': b64(b'%PDF-1.7\n')}])
+        self.assertEqual(status, 200, events)
+        self.assertEqual(events[0]['conversation']['title'], 'hop dong.pdf')
+        sent = self.payload(events)['input'][-1]['content']
+        self.assertEqual([block['type'] for block in sent], ['input_text', 'input_file'])
+        self.assertEqual(sent[1]['file_data'], 'data:application/pdf;base64,' + b64(b'%PDF-1.7\n'))
+
+    def test_policy_can_block_files_the_proxy_cannot_scan(self):
+        policy = json.loads(proxy.POLICY_FILE.read_text(encoding='utf-8'))
+        policy['departments']['HR']['allow_unscanned_files'] = False
+        policy_file = self.tmp / 'policy-no-files.json'
+        policy_file.write_text(json.dumps(policy), encoding='utf-8')
+        cookie = self.login('hr1')
+        with patch.object(proxy, 'POLICY_FILE', policy_file):
+            status, error = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Xem ảnh',
+                                               'attachments': [{'name': 'a.png', 'data': b64(PNG)}]})
+            self.assertEqual(status, 403)
+            self.assertIn('không quét được', error['error']['message'])
+            # Tệp chữ thì proxy che được, vẫn gửi.
+            self.assertEqual(self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Xem',
+                                                'attachments': [{'name': 'a.txt', 'data': b64('abc')}]})[0], 200)
+        entries = [json.loads(line) for line in (self.tmp / 'audit.jsonl').read_text().splitlines()]
+        self.assertEqual([entry.get('unscanned_files') for entry in entries[-2:]], [1, 0])
+
+    def test_history_is_private_and_follows_the_account(self):
+        owner, other = self.login('hr1'), self.login('it1')
+        events = self.chat(owner, {'model': 'gpt-5.5', 'content': 'Câu hỏi riêng'})[1]
+        conversation_id, question_id = events[0]['conversation']['id'], events[0]['question']['id']
+        for method, path, body in [('GET', f'/api/conversations/{conversation_id}', None),
+                                   ('DELETE', f'/api/conversations/{conversation_id}', None),
+                                   ('PUT', f'/api/messages/{question_id}/bookmark', {'bookmarked': True})]:
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.request(method, path, body, other)[0], 404)
+        self.assertEqual(self.chat(other, {'model': 'gpt-5.5', 'conversation_id': conversation_id,
+                                           'content': 'Đọc trộm'})[0], 404)
+        self.assertEqual(self.request('GET', '/api/conversations', cookie=other)[1], {'conversations': []})
+
+        self.assertEqual(self.request('PUT', f'/api/messages/{question_id}/bookmark', {'bookmarked': True}, owner)[0], 200)
+        messages = self.request('GET', f'/api/conversations/{conversation_id}', cookie=owner)[1]['messages']
+        self.assertIs(messages[0]['bookmarked'], True)
+
+        self.assertEqual(self.request('PUT', '/api/users/hr1', {
+            'username': 'hr9', 'full_name': 'Nhân viên', 'department': 'HR', 'role': 'user'}, other)[0], 200)
+        self.assertEqual(self.stored('SELECT username FROM conversations'), [('hr9',)])
+        self.assertEqual(self.request('DELETE', '/api/users/hr9', cookie=other)[0], 200)
+        self.assertEqual(self.stored('SELECT COUNT(*) FROM messages'), [(0,)])
+
+    def test_failed_answer_is_not_kept_and_delete_removes_messages(self):
+        cookie = self.login('hr1')
+        self.upstream.fail_stream = True
+        status, events = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Câu hỏi lỗi'})
+        self.assertEqual((status, events[0]['type']), (200, 'dept.turn'))
+        self.assertEqual(self.stored('SELECT COUNT(*) FROM conversations'), [(0,)])
+        self.upstream.fail_stream = False
+        conversation_id = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Câu hỏi'})[1][0]['conversation']['id']
+        self.assertEqual(self.request('DELETE', f'/api/conversations/{conversation_id}', cookie=cookie)[0], 200)
+        self.assertEqual(self.stored('SELECT COUNT(*) FROM messages'), [(0,)])
+        self.assertEqual(self.request('GET', f'/api/conversations/{conversation_id}', cookie=cookie)[0], 404)
+
+    def test_dry_run_stream_also_reports_masked_question(self):
+        cookie = self.login('hr1')
+        for provider, model in [('openai', 'gpt-5.5'), ('anthropic', 'claude-sonnet-4-6')]:
+            with self.subTest(provider=provider), patch.dict(proxy.PROVIDERS, {
+                    provider: {**proxy.PROVIDERS[provider], 'dry_run': True}}):
+                status, events = self.chat(cookie, {'model': model, 'content': 'Email test@example.com'})
+                self.assertEqual(status, 200, events)
+                self.assertIn('[EMAIL_', events[0]['question']['content'])
+        answers = self.stored("SELECT masked_content FROM messages WHERE role = 'assistant'")
+        self.assertEqual(len(answers), 2)
+        self.assertTrue(all(text.startswith('[DRY-RUN]') for text, in answers))
+
+    def test_retention_removes_only_old_conversations(self):
+        cookie = self.login('hr1')
+        self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Mới'})
+        self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Cũ'})
+        with closing(sqlite3.connect(self.chat_db)) as db, db:
+            db.execute("UPDATE conversations SET updated_at = 0 WHERE title = 'Cũ'")
+        self.assertEqual(history.purge(self.chat_db, 0), 0)
+        self.assertEqual(history.purge(self.chat_db, 30), 1)
+        self.assertEqual(self.stored('SELECT title FROM conversations'), [('Mới',)])
 
     def test_legacy_mdm_request_still_requires_device_token(self):
         inventory = self.tmp / 'devices.json'
@@ -402,6 +629,152 @@ class WebTests(unittest.TestCase):
         self.assertIn('[EMAIL_', result['payload']['input'])
         entry = json.loads((self.tmp / 'audit.jsonl').read_text(encoding='utf-8').splitlines()[-1])
         self.assertEqual((entry['source'], entry['username'], entry['department']), ('web', 'hr1', 'HR'))
+
+    def test_traces_show_masking_method_and_are_admin_only(self):
+        cookie = self.login('hr1')
+        status, _ = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Email trace.case@example.com'})
+        self.assertEqual(status, 200)
+        status, _ = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Ghi chú vết, thẻ 4111 1111 1111 1111'})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.request('GET', '/api/traces', cookie=cookie)[0], 403)
+        service = {'Authorization': f'Bearer {SERVICE_TOKEN}'}
+        self.assertEqual(self.proxy_call('GET', '/internal/traces', {**service, 'X-Auth-User': 'hr1'})[0], 403)
+
+        admin = self.login('it1')
+        status, data, _ = self.request('GET', '/api/traces?q=trace.case', cookie=admin)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data['traces'], [])  # giá trị gốc không có trong trace nên không tìm được
+        data = self.request('GET', '/api/traces?method=regex&limit=200', cookie=admin)[1]
+        sent = next(item for item in data['traces'] if item['preview'] == 'Email [EMAIL_1]')
+        self.assertEqual((sent['action'], sent['masked'], sent['methods'], sent['labels']),
+                         ('forwarded', 1, ['regex'], ['EMAIL']))
+        blocked = self.request('GET', '/api/traces?outcome=blocked', cookie=admin)[1]['traces'][0]
+        self.assertEqual((blocked['action'], blocked['status'], blocked['blocked']), ('rejected', 403, ['CREDIT_CARD']))
+        self.assertEqual(self.request('GET', '/api/traces?method=ner', cookie=admin)[1]['traces'], [])
+        self.assertIn('ner', data['facets']['methods'])
+        self.assertEqual((sent['input_tokens'], sent['output_tokens']), (21, 4))  # usage trong response.completed
+        self.assertEqual((blocked['input_tokens'], blocked['output_tokens']), (None, None))
+        # Biểu đồ tính trên đúng tập đang lọc.
+        stats = self.request('GET', f"/api/traces?q={blocked['id']}&outcome=blocked&range=24h", cookie=admin)[1]['analytics']
+        self.assertEqual(stats['totals']['requests'], 1)
+        self.assertEqual(stats['totals']['blocked_requests'], 1)
+        self.assertEqual(stats['detections']['by_label'], [
+            {'label': 'CREDIT_CARD', 'dictionary': 0, 'regex': 1, 'ner': 0, 'total': 1}])
+        self.assertEqual(sum(bucket['blocked'] for bucket in stats['timeline']['buckets']), 1)
+        self.assertEqual(stats['detections']['by_rule'], [
+            {'rule': 'credit_card_luhn', 'label': 'CREDIT_CARD', 'method': 'regex', 'count': 1, 'requests': 1}])
+        self.assertEqual(stats['detections']['by_department'][0]['key'], 'HR')
+        stats = self.request('GET', '/api/traces?method=regex', cookie=admin)[1]['analytics']
+        self.assertGreaterEqual(stats['totals']['input_tokens'], 21)
+        self.assertEqual(stats['totals']['output_tokens'],
+                         sum(bucket['output_tokens'] for bucket in stats['timeline']['buckets']))
+        self.assertEqual(stats['tokens_by']['model'][0]['key'], 'gpt-5.5')
+        self.assertEqual(stats['tokens_by']['department'][0]['key'], 'HR')
+        # Lọc theo path / model; tìm toàn văn (deep=1) cả trong body đã lưu.
+        data = self.request('GET', '/api/traces?path=/openai/v1/responses&model=gpt-5.5&limit=200', cookie=admin)[1]
+        self.assertTrue(data['traces'])
+        self.assertEqual({(t['path'], t['model']) for t in data['traces']}, {('/openai/v1/responses', 'gpt-5.5')})
+        self.assertIn('/openai/v1/responses', data['facets']['paths'])
+        self.assertIn('gpt-5.5', data['facets']['models'])
+        self.assertEqual(self.request('GET', f"/api/traces?q=dept.masked&path=/openai/v1/responses", cookie=admin)[1]['traces'], [])
+        deep = self.request('GET', '/api/traces?q=dept.masked&deep=1&limit=200', cookie=admin)[1]['traces']
+        self.assertIn(sent['id'], [t['id'] for t in deep])
+        # Phiên: hai request liên tiếp của hr1 nằm cùng một phiên, theo thứ tự thời gian.
+        status, data, _ = self.request('GET', '/api/traces/sessions?source=web', cookie=admin)
+        self.assertEqual(status, 200, data)
+        session = next(s for s in data['sessions'] if blocked['id'] in [t['id'] for t in s['traces']])
+        ids = [t['id'] for t in session['traces']]
+        self.assertEqual(ids.index(blocked['id']) - ids.index(sent['id']), 1)
+        self.assertEqual((session['username'], session['department'], session['requests']), ('hr1', 'HR', len(ids)))
+        self.assertGreaterEqual(session['blocked'], 1)
+        self.assertEqual(session['requests_with_usage'], sum(t['input_tokens'] is not None for t in session['traces']))
+        # Export: trace đầy đủ theo bộ lọc.
+        status, data, _ = self.request('GET', f"/api/traces/export?q={blocked['id']}", cookie=admin)
+        self.assertEqual((status, len(data['traces']), data['truncated']), (200, 1, False))
+        self.assertEqual(data['traces'][0]['findings'][0]['label'], 'CREDIT_CARD')
+        self.assertEqual(self.request('GET', '/api/traces/sessions', cookie=cookie)[0], 403)
+
+        status, data, _ = self.request('GET', f"/api/traces/{sent['id']}", cookie=admin)
+        self.assertEqual(status, 200, data)
+        trace = data['trace']
+        dump = json.dumps(trace)
+        for secret in ('trace.case@example.com', SERVICE_TOKEN, 'test-org-key'):
+            self.assertNotIn(secret, dump)
+        finding = trace['findings'][0]
+        self.assertEqual({k: finding[k] for k in ('label', 'method', 'rule', 'action', 'placeholder', 'record', 'count')},
+                         {'label': 'EMAIL', 'method': 'regex', 'rule': 'email', 'action': 'masked',
+                          'placeholder': '[EMAIL_1]', 'record': None, 'count': 1})
+        self.assertEqual(finding['fields'], ['input[0].content'])
+        self.assertIn(['Authorization', 'Bearer ***'], trace['request']['headers'])
+        self.assertIn(['X-auth-user', 'hr1'], trace['request']['headers'])  # urllib viết hoa như vậy
+        self.assertIn(['authorization', 'Bearer ***'], trace['request']['upstream_headers'])
+        self.assertTrue(trace['request']['upstream_url'].endswith('/v1/responses'))
+        self.assertIn('[EMAIL_1]', trace['request']['body'])
+        self.assertIn('200', trace['response']['status_line'])
+        self.assertIn('event: dept.masked', trace['response']['body'])
+        self.assertIn('response.output_text.delta', trace['response']['body'])
+        self.assertEqual([span['name'] for span in trace['spans']],
+                         ['proxy', 'authenticate', 'policy', 'mask', 'upstream', 'response'])
+        self.assertEqual(trace['spans'][3]['attributes']['methods'], {'regex': 1})
+
+        trace = self.request('GET', f"/api/traces/{blocked['id']}", cookie=admin)[1]['trace']
+        self.assertNotIn('4111', json.dumps(trace))
+        self.assertEqual(trace['request']['body_note'], 'unsent')
+        self.assertIn('[CREDIT_CARD_1]', trace['request']['body'])
+        # Request trước / sau của cùng người gửi tới cùng path, để so sánh (diff).
+        self.assertEqual(trace['previous_id'], sent['id'])
+        self.assertEqual(self.request('GET', f"/api/traces/{sent['id']}", cookie=admin)[1]['trace']['next_id'], blocked['id'])
+        self.assertTrue(trace['findings'][0]['blocked'])
+        self.assertEqual(trace['spans'][3]['status'], 'error')
+        self.assertEqual(self.request('GET', '/api/traces/000000000000', cookie=admin)[0], 404)
+        self.assertEqual(self.request('GET', '/api/traces/not-an-id', cookie=admin)[0], 404)
+
+    def test_trace_usage_from_streams_and_old_trace_db(self):
+        traces = proxy.traces
+        anthropic = ''.join(f'event: {e["type"]}\ndata: {json.dumps(e)}\n\n' for e in [
+            {'type': 'message_start', 'message': {'usage': {'input_tokens': 10, 'cache_read_input_tokens': 90,
+                                                            'output_tokens': 1}}},
+            {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'x' * 50}},
+            {'type': 'message_delta', 'usage': {'output_tokens': 37}},
+        ])
+        usage = lambda *args: tuple(traces.usage_of(*args).values())  # (vào, ra, đọc cache, ghi cache)
+        self.assertEqual(usage('text/event-stream', anthropic), (100, 37, 90, None))
+        # Body bị cắt ở giữa luồng: usage cuối luồng đọc từ phần đuôi.
+        self.assertEqual(usage('text/event-stream', anthropic[:200], anthropic[-120:]), (100, 37, 90, None))
+        self.assertEqual(usage('application/json', json.dumps(
+            {'usage': {'prompt_tokens': 7, 'completion_tokens': 2}})), (7, 2, None, None))
+        self.assertEqual(usage('application/json', json.dumps({'usage': {
+            'input_tokens': 50, 'input_tokens_details': {'cached_tokens': 30}, 'output_tokens': 5}})), (50, 5, 30, None))
+        self.assertEqual(usage('application/json', json.dumps({'usage': {
+            'input_tokens': 3, 'cache_creation_input_tokens': 40, 'output_tokens': 1}})), (43, 1, None, 40))
+        self.assertEqual(usage('application/json', '{"type": "error"}'), (None, None, None, None))
+        # traces.db của bản trước (chưa có cột token / cache): mở là tự thêm cột và điền từ detail.
+        old = self.tmp / 'old-traces.db'
+        added = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'detections')
+        with closing(sqlite3.connect(old)) as con, con:
+            con.execute('\n'.join(line for line in traces.SCHEMA.splitlines()
+                                  if not line.strip().startswith(added)))
+            con.execute("INSERT INTO traces (id, ts, action, detail) VALUES ('abc', '2026-12-05T00:00:00+00:00', "
+                        "'forwarded', ?)", (json.dumps({
+                            'response': {'content_type': 'application/json', 'body': json.dumps(
+                                {'usage': {'input_tokens': 5, 'output_tokens': 6, 'cache_read_input_tokens': 4}})},
+                            'findings': [{'method': 'regex', 'label': 'EMAIL', 'rule': 'email', 'count': 2}]}),))
+        found = traces.get('abc', old)
+        self.assertEqual((found['input_tokens'], found['output_tokens'], found['cache_read_tokens']), (9, 6, 4))
+        self.assertEqual((found['previous_id'], found['next_id']), (None, None))
+        stats = traces.search({}, old)['analytics']
+        self.assertEqual(stats['detections']['by_method'], {'dictionary': 0, 'regex': 2, 'ner': 0})
+        self.assertEqual(stats['detections']['by_rule'][0]['rule'], 'email')
+        self.assertEqual(stats['totals']['cache_read_tokens'], 4)
+        # Request rải theo thời gian rơi đúng khoảng của nó, kể cả khi có nhiều lần phát hiện.
+        with closing(sqlite3.connect(old)) as con, con:
+            for i, hour in enumerate((1, 3, 3, 6)):
+                con.execute("INSERT INTO traces (id, ts, action, masked, detections, input_tokens, detail) "
+                            "VALUES (?, ?, 'forwarded', 5, ?, 10, '{}')",
+                            (f'h{i}', f'2026-12-05T0{hour}:10:00+00:00', json.dumps({'regex:EMAIL': 5})))
+        buckets = traces.search({}, old)['analytics']['timeline']['buckets']
+        self.assertEqual([b['detected'] for b in buckets if b['detected']], [1, 2, 1])
+        self.assertEqual(sum(b['input_tokens'] for b in buckets), 9 + 40)
 
 
 if __name__ == '__main__':

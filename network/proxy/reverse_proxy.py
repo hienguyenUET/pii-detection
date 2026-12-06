@@ -25,19 +25,24 @@ Luồng xử lý mỗi request:
      ban; gặp nhãn trong block_labels thì chặn cả request. Request có body gửi tới path
      không có trong MASK_FIELDS bị chặn, vì proxy không biết phải che chỗ nào.
   4. Thay credential bằng API key của tổ chức (bên tương ứng) rồi chuyển tiếp
-     (stream SSE trả về nguyên vẹn).
+     (stream SSE trả về nguyên vẹn). Riêng luồng chat SSE của web backend, proxy gửi trước một
+     event dept.masked chứa câu hỏi cuối đã che, để backend lưu lịch sử và hiện bản đã che.
   5. Ghi một dòng JSON vào logs/audit.jsonl: nguồn (device / web), tài khoản, máy nào,
      phòng nào, bên nào, che gì, bao nhiêu.
      Log không bao giờ chứa giá trị nhạy cảm gốc hay token.
+  6. Ghi trace vào logs/traces.db (traces.py): header + body đã che của request, phản hồi đã trả cho
+     client, các span và từng lần phát hiện (nhãn, phương pháp dictionary / regex / ner, rule).
 
 GET /internal/models (chỉ service token, kèm X-Auth-User) trả danh sách model của web (models.json)
 với cờ available do proxy quyết định: bên đó có key tổ chức, phòng ban của tài khoản được gọi path
 chat của bên đó, và provider xác nhận model còn dùng được. Key không bao giờ rời proxy.
+GET /internal/traces[/<request_id>] (service token, X-Auth-User là admin) trả trace cho trang Traces của web.
 Chỉ dùng thư viện chuẩn.
 """
 import hashlib
 import json
 import os
+import re
 import socket
 import sqlite3
 import ssl
@@ -46,6 +51,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
@@ -54,10 +60,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from select import select
 from threading import Event, Thread
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from detector import Detector  # noqa: E402
+import traces  # noqa: E402
+from detector import Detector, MaskSession  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent  # network/
 BACKEND = ROOT.parent / "backend"
@@ -153,6 +160,7 @@ HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding"
 CREDS = {"authorization", "x-api-key", "openai-organization", "openai-project", "x-auth-user"}
 # Path chat mà web backend gọi cho từng bên; phòng ban không được gọi path này thì model của bên đó bị tắt.
 WEB_CHAT_PATHS = {"anthropic": "/v1/messages", "openai": "/openai/v1/responses"}
+TRACE_ROUTE = re.compile(r"/internal/traces(?:/([0-9a-f]{12}|sessions|export))?")
 
 DETECTOR = Detector(DATA_DIR)
 
@@ -180,7 +188,7 @@ def provider_auth_headers(provider: str, key: str) -> dict[str, str]:
     return {"x-api-key": key}
 
 
-def audit(entry: dict) -> None:
+def audit(entry: dict) -> dict:
     entry = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), **entry}
     AUDIT_LOG.parent.mkdir(exist_ok=True)
     with AUDIT_LOG.open("a", encoding="utf-8") as f:
@@ -188,6 +196,7 @@ def audit(entry: dict) -> None:
     who = f"{entry.get('username') or '-'}@{entry.get('device_id') or entry.get('source', '-')}/{entry.get('department', '-')}"
     print(f"[proxy] {entry['action']:<9} {who:<24} {entry.get('path', '')} "
           f"masked={entry.get('masked', {})} {entry.get('reason', '')}", flush=True)
+    return entry
 
 
 def user_row(column: str, value: str) -> sqlite3.Row | None:
@@ -197,7 +206,7 @@ def user_row(column: str, value: str) -> sqlite3.Row | None:
         con = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True)
         con.row_factory = sqlite3.Row
         try:
-            return con.execute(f"SELECT username, full_name, department FROM users WHERE {column} = ?",
+            return con.execute(f"SELECT username, full_name, department, role FROM users WHERE {column} = ?",
                                (value,)).fetchone()
         finally:
             con.close()
@@ -239,8 +248,70 @@ def last_user_text(body: dict, limit: int = 300) -> str:
     return ""
 
 
+# Khối chứa tệp / ảnh / âm thanh: nội dung là base64, URL hoặc file id, detector không quét được.
+UNSCANNED_TYPES = {"image", "document", "input_image", "input_file", "input_audio", "image_url", "file"}
+
+
+def unscanned_files(obj) -> int:
+    """Số khối tệp trong body (cả lịch sử) mà proxy gửi đi nguyên văn."""
+    if isinstance(obj, list):
+        return sum(map(unscanned_files, obj))
+    if not isinstance(obj, dict) or obj.get("type") in MaskSession.SKIP_TYPES:
+        return 0
+    return (obj.get("type") in UNSCANNED_TYPES) + sum(map(unscanned_files, obj.values()))
+
+
+def masked_question_event(body: dict) -> bytes | None:
+    """Event SSE đầu luồng cho web backend: các khối chữ (đã che) của câu hỏi cuối trong body chat do backend
+    dựng, messages (Anthropic) hoặc input (Responses), theo thứ tự. Nội dung là chuỗi thì chỉ có một khối."""
+    items = body.get("messages") or body.get("input")
+    last = items[-1] if isinstance(items, list) and items else None
+    content = last.get("content") if isinstance(last, dict) and last.get("role") == "user" else None
+    if isinstance(content, str):
+        texts = [content]
+    elif isinstance(content, list):
+        texts = [block["text"] for block in content if isinstance(block, dict)
+                 and block.get("type") in ("text", "input_text") and isinstance(block.get("text"), str)]
+    else:
+        return None
+    event = {"type": "dept.masked", "texts": texts}
+    return f"event: dept.masked\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+
+
+class Tee:
+    """Bọc wfile: ghi cho client như cũ, đồng thời giữ tối đa `limit` byte đầu (dòng trạng thái, header,
+    body) cho trace. Đây đúng là thứ client nhận được, kể cả event dept.masked và phản hồi dry-run / lỗi.
+    Khi vượt `limit`, giữ thêm `tail` byte cuối để vẫn đọc được usage (token) ở cuối luồng SSE."""
+
+    def __init__(self, raw, limit: int, tail: int = traces.TAIL):
+        self.raw, self.limit, self.tail_limit = raw, limit, tail
+        self.buffer, self.tail, self.size = bytearray(), bytearray(), 0
+
+    def write(self, data) -> int:
+        written = self.raw.write(data)
+        if (room := self.limit - len(self.buffer)) > 0:
+            self.buffer += bytes(data[:room])
+        if self.size + len(data) > self.limit:
+            self.tail += bytes(data[-self.tail_limit:])
+            del self.tail[:-self.tail_limit]
+        self.size += len(data)
+        return written
+
+    def usage(self, response: dict) -> dict:
+        tail = self.tail.decode("utf-8", errors="replace") if response["truncated"] else ""
+        return traces.usage_of(response["content_type"], response["body"], tail)
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+
+def ms(seconds: float) -> float:
+    return round(seconds * 1000, 1)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"  # đóng kết nối = hết body, đủ cho streaming SSE
+    trace = None  # dict của request đang xử lý; None với /internal và HEAD
 
     def log_message(self, *_):  # đã có audit()
         pass
@@ -287,17 +358,26 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def send_sse(self, events: list[tuple[str | None, dict | str]]):
+    def send_sse(self, events: list[tuple[str | None, dict | str]], prelude: bytes | None = None):
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.end_headers()
+        if prelude:
+            self.wfile.write(prelude)
         for name, data in events:
             payload = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
             event = f"event: {name}\n" if name else ""
             self.wfile.write(f"{event}data: {payload}\n\n".encode())
 
+    def audit(self, entry: dict) -> None:
+        entry = audit(entry)
+        if self.trace is not None:
+            self.trace["entry"] = entry
+
     def reject(self, status: int, kind: str, reason: str, ctx: dict):
-        audit({**ctx, "action": "rejected", "status": status, "reason": reason})
+        self.audit({**ctx, "action": "rejected", "status": status, "reason": reason})
+        if self.trace and self.trace["spans"]:
+            self.trace["spans"][-1].update(status="error", error=reason)
         if ctx.get("provider") == "openai":
             err = {"error": {"message": reason, "type": kind, "param": None, "code": None}}
         else:
@@ -351,36 +431,128 @@ class Handler(BaseHTTPRequestHandler):
         return {"source": "web", "username": row["username"], "device_id": None,
                 "user": row["full_name"], "department": row["department"]}, 0, ""
 
+    # ---------- trace ----------
+    def begin(self, name: str, **attributes) -> dict:
+        """Mở span kế tiếp của trace. Các bước của proxy chạy nối tiếp nên span trước tự đóng."""
+        now = time.monotonic()
+        spans = self.trace["spans"]
+        if spans and spans[-1]["end"] is None:
+            spans[-1]["end"] = now
+        span = {"name": name, "start": now, "end": None, "status": "ok", "attributes": attributes}
+        spans.append(span)
+        return span
+
+    def start_trace(self):
+        self.trace = {"spans": [], "findings": [], "entry": None, "body": None, "body_note": None,
+                      "request": {"method": self.command, "url": self.path,
+                                  "headers": traces.redact_headers(self.headers.items())}}
+        self.wfile = Tee(self.wfile, traces.MAX_BODY + 64 * 1024)
+
+    def trace_unsent(self, original: dict, fields, blocked=()):
+        """Request bị chặn sau khi quét: không gửi gì đi, lưu bản che hết mọi nhãn (kể cả allow_labels)."""
+        self.trace["blocked_labels"] = list(blocked)
+        for finding in self.trace["findings"]:
+            finding["blocked"] = finding["label"] in blocked
+        try:
+            self.trace["body"] = DETECTOR.session().mask_fields(original, fields)
+        except Exception:  # không che được thì không lưu body
+            self.trace["body"] = None
+        self.trace["body_note"] = "unsent"
+
+    def finish_trace(self, started: float):
+        trace, end = self.trace, time.monotonic()
+        entry = trace["entry"]
+        if entry is None:
+            return
+        try:
+            body, truncated = traces.body_text(trace["body"])
+            spans = [{"name": "proxy", "start_ms": 0, "duration_ms": ms(end - started), "depth": 0,
+                      "status": "error" if entry["action"] in ("rejected", "cancelled") else "ok",
+                      "attributes": {"action": entry["action"], "status": entry.get("status"),
+                                     "source": entry.get("source"), "provider": entry.get("provider")}}]
+            for span in trace["spans"]:
+                spans.append({"name": span["name"], "start_ms": ms(span["start"] - started),
+                              "duration_ms": ms((span["end"] or end) - span["start"]), "depth": 1,
+                              "status": span["status"], "error": span.get("error"),
+                              "attributes": span["attributes"]})
+            tee = self.wfile
+            response = traces.split_response(bytes(tee.buffer), tee.size) if isinstance(tee, Tee) else None
+            traces.record({
+                "entry": entry, "duration_ms": ms(end - started), "spans": spans,
+                "findings": trace["findings"], "blocked_labels": trace.get("blocked_labels"),
+                "policy": trace.get("policy"), "unscanned_files": entry.get("unscanned_files", 0),
+                "preview": entry.get("prompt_preview") or last_user_text(trace["body"] or {}),
+                "request": {**trace["request"], "body": body, "body_truncated": truncated,
+                            "body_note": trace["body_note"]},
+                "response": response,
+                "usage": tee.usage(response) if response else None,
+            })
+        except Exception as error:  # trace hỏng không được làm hỏng request
+            print(f"[proxy] không ghi được trace {entry.get('request_id')}: {error}", flush=True)
+
     # ---------- main flow ----------
     def handle_request(self):
         started = time.monotonic()
         path = self.path.split("?", 1)[0]
         if path.startswith("/internal/"):
             return self.handle_internal(path)
-        identity, code, why = self.identify()
-        if code:
-            ctx = self.request_context(path, route(path)[0], identity or {})
-            return self.reject(code, "authentication_error" if code == 401 else "permission_error", why, ctx)
-        self.handle_provider(path, identity, started)
+        self.start_trace()
+        try:
+            self.begin("authenticate")
+            identity, code, why = self.identify()
+            if code:
+                ctx = self.request_context(path, route(path)[0], identity or {})
+                return self.reject(code, "authentication_error" if code == 401 else "permission_error", why, ctx)
+            self.trace["spans"][-1]["attributes"].update(
+                source=identity["source"], username=identity["username"], device_id=identity["device_id"])
+            self.handle_provider(path, identity, started)
+        finally:
+            self.finish_trace(started)
 
     def handle_internal(self, path: str):
-        """API nội bộ cho web backend (chỉ service token): model nào dùng được, không lộ key."""
+        """API nội bộ cho web backend (chỉ service token): model nào dùng được, trace cho admin. Không lộ key."""
         token = self.token()
         if self.command != "GET":
             return self.reply_json(405, {"error": "methodNotAllowed"})
         if not token or not self.is_service(hashlib.sha256(token.encode()).hexdigest(), load_json(DEVICES_FILE)):
             return self.reply_json(401, {"error": "serviceTokenRequired"})
-        if path != "/internal/models":
+        if path != "/internal/models" and not TRACE_ROUTE.fullmatch(path):
             return self.reply_json(404, {"error": "notFound"})
         identity, code, why = self.web_identity()
         if code:
             return self.reply_json(code, {"error": why})
+        if path != "/internal/models":
+            return self.handle_traces(path, identity["username"])
         try:
             models = self.web_models(identity["department"])
         except (OSError, ValueError, KeyError, TypeError) as error:  # models.json / policy.json hỏng
             print(f"[proxy] /internal/models lỗi cấu hình: {error}", flush=True)
             return self.reply_json(500, {"error": "modelConfigInvalid"})
         self.reply_json(200, {"models": models})
+
+    def handle_traces(self, path: str, username: str):
+        """Trace của mọi request qua proxy: chỉ tài khoản admin (kiểm tra lại ở đây, không chỉ ở backend)."""
+        row = user_row("username", username)
+        if row is None or row["role"] != "admin":
+            return self.reply_json(403, {"error": "forbidden"})
+        target = TRACE_ROUTE.fullmatch(path)[1]
+        params = {k: v[-1] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        try:
+            if target is None:
+                return self.reply_json(200, traces.search(params))
+            if target == "sessions":
+                return self.reply_json(200, traces.sessions(params))
+            if target == "export":
+                return self.reply_json(200, traces.export(params))
+            found = traces.get(target)
+        except ValueError:
+            return self.reply_json(400, {"error": "invalidRequest"})
+        except sqlite3.Error as error:
+            print(f"[proxy] không đọc được trace: {error}", flush=True)
+            return self.reply_json(503, {"error": "serviceUnavailable"})
+        if found is None:
+            return self.reply_json(404, {"error": "notFound"})
+        self.reply_json(200, {"trace": found})
 
     def web_models(self, department: str) -> list[dict]:
         """Model của web cho một phòng ban. available: bên đó có key tổ chức (dry-run với key giả vẫn
@@ -408,6 +580,10 @@ class Handler(BaseHTTPRequestHandler):
 
         policies = load_json(POLICY_FILE)
         policy = policies["departments"].get(department, policies["default"])
+        self.begin("policy", department=department,
+                   policy=department if department in policies["departments"] else "default")
+        self.trace["policy"] = {key: policy.get(key) for key in ("allow_labels", "block_labels",
+                                                                 "allow_unscanned_files")}
         if not path_allowed(policy, path):
             return self.reject(403, "permission_error",
                                f"Phòng {department} không được gọi path {path}", ctx)
@@ -425,27 +601,46 @@ class Handler(BaseHTTPRequestHandler):
                 body = None
             if not isinstance(body, dict):
                 return self.reject(400, "invalid_request_error", "Body không phải JSON object", ctx)
+            mask_span = self.begin("mask", fields=list(fields))
             try:
                 sess = DETECTOR.session(policy.get("allow_labels", []))
-                body = sess.mask_fields(body, fields)
+                original, body = body, sess.mask_fields(body, fields)
             except Exception as e:  # lỗi khi che -> không gửi đi (fail closed)
                 return self.reject(500, "api_error", f"Lỗi detection, request bị chặn: {e}", ctx)
             masked, allowed = dict(sess.masked), dict(sess.allowed)
+            self.trace["findings"] = sess.findings
+            methods = Counter()
+            for finding in self.trace["findings"]:
+                methods[finding["method"]] += finding["count"]
+            mask_span["attributes"].update(masked=masked, allowed=allowed, methods=dict(methods))
+            files = sum(unscanned_files(body.get(field)) for field in fields)
             blocked = sorted((set(masked) | set(allowed)) & set(policy.get("block_labels", [])))
             if blocked:
                 ctx.update(masked=masked)
+                self.trace_unsent(original, fields, blocked)
                 return self.reject(403, "permission_error",
                                    f"Phòng {department} không được gửi dữ liệu loại {', '.join(blocked)}", ctx)
+            if files and policy.get("allow_unscanned_files") is not True:  # thiếu khoá = chặn (fail closed)
+                ctx.update(masked=masked, unscanned_files=files)
+                self.trace_unsent(original, fields)
+                return self.reject(403, "permission_error",
+                                   f"Phòng {department} không được gửi ảnh / tệp mà proxy không quét được", ctx)
+            ctx.update(unscanned_files=files)
+            mask_span["attributes"]["unscanned_files"] = files
+            self.trace["body"] = body
             raw = json.dumps(body, ensure_ascii=False).encode()
         ctx.update(model=(body or {}).get("model"), masked=masked, allowed_unmasked=allowed,
                    prompt_preview=last_user_text(body or {}))
 
-        if PROVIDERS[provider]["dry_run"]:
-            return self.dry_run(provider, upath, body or {}, ctx, started)
         streaming_web = identity["source"] == "web" and (body or {}).get("stream") is True
-        self.forward(provider, upath, raw, ctx, started, streaming_web)
+        prelude = masked_question_event(body) if streaming_web else None
+        if PROVIDERS[provider]["dry_run"]:
+            self.begin("dry_run", provider=provider)
+            return self.dry_run(provider, upath, body or {}, ctx, started, prelude)
+        self.forward(provider, upath, raw, ctx, started, streaming_web, prelude)
 
-    def forward(self, provider: str, upath: str, raw: bytes, ctx: dict, started: float, streaming_web: bool):
+    def forward(self, provider: str, upath: str, raw: bytes, ctx: dict, started: float, streaming_web: bool,
+                prelude: bytes | None = None):
         conf = PROVIDERS[provider]
         query = self.path[len(ctx["path"]):]
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP | CREDS}
@@ -453,6 +648,8 @@ class Handler(BaseHTTPRequestHandler):
         req = urllib.request.Request(conf["upstream"] + upath + query,
                                      data=raw if self.command == "POST" else None,
                                      headers=headers, method=self.command)
+        self.trace["request"].update(upstream_url=req.full_url, upstream_headers=traces.redact_headers(headers.items()))
+        self.begin("upstream", url=req.full_url, streaming=streaming_web)
         with ExitStack() as resources:
             try:
                 if streaming_web:
@@ -474,34 +671,37 @@ class Handler(BaseHTTPRequestHandler):
                 resp = error
             except Exception as error:
                 if streaming_web and peer_closed(self.connection):
-                    audit({**ctx, "action": "cancelled", "status": 499,
-                           "latency_ms": int((time.monotonic() - started) * 1000)})
+                    self.audit({**ctx, "action": "cancelled", "status": 499,
+                                "latency_ms": int((time.monotonic() - started) * 1000)})
                 else:
                     self.reject(502, "api_error", f"Không kết nối được upstream: {error}", ctx)
                 return
 
             resources.enter_context(resp)
-            audit({**ctx, "action": "forwarded", "status": resp.status,
-                   "latency_ms": int((time.monotonic() - started) * 1000)})
+            self.audit({**ctx, "action": "forwarded", "status": resp.status,
+                        "latency_ms": int((time.monotonic() - started) * 1000)})
+            self.begin("response", status=resp.status, content_type=resp.headers.get("content-type"))
             with suppress(OSError, HTTPException):
                 self.send_response(resp.status)
                 for k, v in resp.headers.items():
                     if k.lower() not in HOP:
                         self.send_header(k, v)
                 self.end_headers()
+                if prelude and resp.status == 200 and resp.headers.get_content_type() == "text/event-stream":
+                    self.wfile.write(prelude)
                 read = getattr(resp, "read1", resp.read)
                 while chunk := read(65536):
                     self.wfile.write(chunk)
                     self.wfile.flush()
 
     # ---------- dry-run: không có key, trả lời giả cho thấy nội dung sẽ được gửi đi ----------
-    def dry_run(self, provider: str, upath: str, body: dict, ctx: dict, started: float):
-        audit({**ctx, "action": "dry_run", "status": 200,
-               "latency_ms": int((time.monotonic() - started) * 1000)})
+    def dry_run(self, provider: str, upath: str, body: dict, ctx: dict, started: float, prelude: bytes | None = None):
+        self.audit({**ctx, "action": "dry_run", "status": 200,
+                    "latency_ms": int((time.monotonic() - started) * 1000)})
         text = (f"[DRY-RUN] Proxy đã che {sum(ctx['masked'].values())} giá trị {ctx['masked']}. "
                 f"Đây là câu hỏi cuối cùng sẽ được gửi lên {provider}:\n\n{last_user_text(body, 4000)}")
         if provider == "openai":
-            return self.dry_run_openai(upath, body, ctx, text)
+            return self.dry_run_openai(upath, body, ctx, text, prelude)
         if upath.startswith("/v1/models"):
             return self.reply_json(200, {"data": [], "has_more": False})
         if upath.startswith("/v1/messages/count_tokens"):
@@ -522,9 +722,9 @@ class Handler(BaseHTTPRequestHandler):
             ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
                                "usage": {"output_tokens": 0}}),
             ("message_stop", {"type": "message_stop"}),
-        ])
+        ], prelude)
 
-    def dry_run_openai(self, upath: str, body: dict, ctx: dict, text: str):
+    def dry_run_openai(self, upath: str, body: dict, ctx: dict, text: str, prelude: bytes | None = None):
         rid, now, model = ctx["request_id"], int(time.time()), body.get("model", "dry-run")
         if upath.startswith("/v1/models"):
             return self.reply_json(200, {"object": "list", "data": []})
@@ -544,7 +744,7 @@ class Handler(BaseHTTPRequestHandler):
                                              "delta": {"role": "assistant", "content": text}}]}),
                 (None, {**base, "choices": [{"index": 0, "finish_reason": "stop", "delta": {}}]}),
                 (None, "[DONE]"),
-            ])
+            ], prelude)
 
         # /v1/responses
         part = {"type": "output_text", "text": text, "annotations": [], "logprobs": []}
@@ -572,7 +772,7 @@ class Handler(BaseHTTPRequestHandler):
             ("response.completed", {"response": resp}),
         ]
         self.send_sse([(name, {"type": name, "sequence_number": i, **data})
-                       for i, (name, data) in enumerate(events)])
+                       for i, (name, data) in enumerate(events)], prelude)
 
 
 def main():

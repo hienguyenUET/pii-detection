@@ -8,12 +8,20 @@ Anthropic / OpenAI nào: mọi lượt chat gửi sang proxy qua HTTP bằng ser
 Proxy tra bảng users để biết phòng ban, áp policy, che dữ liệu và ghi audit log.
 Danh sách model và model nào dùng được do proxy quyết định (GET /internal/models, network/proxy/models.json);
 backend chỉ chuyển kết quả cho frontend và dùng nó để kiểm tra model / effort khi chat.
+Trang Traces (chỉ admin) cũng lấy từ proxy (GET /internal/traces): backend không giữ trace nào.
+
+Lịch sử hội thoại nằm trong history/chat.db (web/history.py). Mỗi lượt chat, backend lấy lịch sử
+từ đó (bản gốc) rồi gửi cả hội thoại cho proxy; proxy che và gửi kèm câu hỏi đã che ở đầu luồng SSE
+(event dept.masked) để backend lưu và trả cho giao diện, vì giao diện chỉ hiện bản đã che.
 
 Biến môi trường: WEB_HOST (127.0.0.1), WEB_PORT (8000), PROXY_URL (http://127.0.0.1:8080),
 WEB_SERVICE_TOKEN_FILE (mdm/tokens/web.token), POLICY_FILE (../network/proxy/policy.json, để lấy
 danh sách phòng ban), WEB_SECURE_COOKIE=1 (chạy sau HTTPS), WEB_TRUST_FORWARDED=1 (đứng sau
-nginx của frontend: lấy IP người dùng từ X-Real-IP để giới hạn đăng nhập theo từng người).
+nginx của frontend: lấy IP người dùng từ X-Real-IP để giới hạn đăng nhập theo từng người),
+WEB_CHAT_DB (history/chat.db), WEB_CHAT_RETENTION_DAYS (0 = giữ hội thoại mãi).
 """
+import base64
+import codecs
 import json
 import os
 import re
@@ -31,11 +39,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from select import select
 from threading import Event, Lock, Thread
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent  # backend/
 if __package__ in (None, ""):  # chạy thẳng file: python web/app.py
     sys.path.insert(0, str(ROOT))
+from web import history  # noqa: E402
 from web.auth import ITERATIONS, ROLES, hash_password, verify_password  # noqa: E402
 
 HOST = os.environ.get('WEB_HOST', '127.0.0.1')
@@ -51,9 +60,25 @@ SYSTEM = ('Bạn là trợ lý nội bộ của công ty. Trả lời theo ngôn
 COOKIE = 'dept_session'
 SESSION_TTL = 8 * 3600
 MAX_BODY = 1024 * 1024
+# Tệp đính kèm của một câu hỏi. Body chat chứa tệp ở dạng base64 nên lớn hơn tổng dung lượng tệp khoảng 1/3.
+MAX_FILES = 5
+MAX_FILE_BYTES = 10 * 1024 * 1024
+MAX_FILES_BYTES = 20 * 1024 * 1024
+MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024  # tệp chữ được gửi như chữ trong câu hỏi, tính vào giới hạn token
+MAX_CHAT_BODY = 32 * 1024 * 1024
+IMAGE_TYPES = ((b'\x89PNG\r\n\x1a\n', 'image/png'), (b'\xff\xd8\xff', 'image/jpeg'),
+               (b'GIF87a', 'image/gif'), (b'GIF89a', 'image/gif'))
+FILE_LABEL = 'Tệp đính kèm: '
 PUBLIC_FIELDS = ('username', 'full_name', 'department', 'role')
 PUBLIC_SQL = ', '.join(PUBLIC_FIELDS)
 USER_ROUTE = re.compile(r'/api/users/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})(/password)?')
+CONVERSATION_ID = re.compile(r'[A-Za-z0-9_-]{16,64}')
+CONVERSATION_ROUTE = re.compile(r'/api/conversations/([A-Za-z0-9_-]{16,64})')
+BOOKMARK_ROUTE = re.compile(r'/api/messages/([0-9]{1,18})/bookmark')
+ATTACHMENT_ROUTE = re.compile(r'/api/attachments/([0-9]{1,18})')
+TRACE_ROUTE = re.compile(r'/api/traces(?:/([0-9a-f]{12}|sessions|export))?')
+TRACE_FILTERS = ('q', 'deep', 'action', 'method', 'label', 'department', 'source', 'provider', 'path', 'model',
+                 'outcome', 'range', 'cursor', 'limit')
 USERNAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 DUMMY_HASH = f'pbkdf2_sha256${ITERATIONS}${"0" * 32}${"0" * 64}'
 
@@ -107,6 +132,155 @@ def call_proxy(method, path, body=None, username=None, headers=None, timeout=600
             return error.code, error.read()
 
 
+def file_kind(data: bytes) -> dict:
+    """Loại tệp theo nội dung, không tin tên hay media type trình duyệt gửi: ảnh (PNG, JPEG, GIF, WebP)
+    và PDF gửi nguyên lên provider; còn lại phải là chữ UTF-8 để proxy che được."""
+    for magic, media_type in IMAGE_TYPES:
+        if data.startswith(magic):
+            return {'kind': 'image', 'media_type': media_type}
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return {'kind': 'image', 'media_type': 'image/webp'}
+    if data.startswith(b'%PDF-'):
+        return {'kind': 'pdf', 'media_type': 'application/pdf'}
+    try:
+        text = data.decode('utf-8-sig')
+    except UnicodeDecodeError as error:
+        raise APIError(415, 'unsupportedFile') from error
+    require('\x00' not in text, 415, 'unsupportedFile')
+    require(text.strip(), 400, 'emptyFile')
+    require(len(data) <= MAX_TEXT_FILE_BYTES, 413, 'fileTooLarge')
+    return {'kind': 'text', 'media_type': 'text/plain'}
+
+
+def checked_attachments(items) -> list[dict]:
+    """[{name, data (base64)}] của trình duyệt -> [{name, kind, media_type, data (bytes)}]."""
+    require(isinstance(items, list), 400, 'invalidRequest')
+    require(len(items) <= MAX_FILES, 400, 'tooManyFiles')
+    files, total = [], 0
+    for item in items:
+        require(isinstance(item, dict), 400, 'invalidRequest')
+        name, encoded = item.get('name'), item.get('data')
+        require(isinstance(name, str) and name.strip() and len(name) <= 255 and isinstance(encoded, str),
+                400, 'invalidRequest')
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except ValueError as error:
+            raise APIError(400, 'invalidRequest') from error
+        require(data, 400, 'emptyFile')
+        total += len(data)
+        require(len(data) <= MAX_FILE_BYTES and total <= MAX_FILES_BYTES, 413, 'fileTooLarge')
+        files.append({'name': ' '.join(name.split()), **file_kind(data), 'data': data})
+    return files
+
+
+def user_message(provider: str, question: str, attachments=()) -> dict:
+    """Tin nhắn user gửi provider. Mỗi tệp có một khối chữ "Tệp đính kèm: <tên>" (proxy che cả tên) rồi tới nội
+    dung: tệp chữ là khối chữ, proxy che như câu hỏi; ảnh / PDF là khối base64, proxy không quét. Câu hỏi ở cuối.
+    Các khối chữ theo đúng thứ tự này quay về trong event dept.masked (xem masked_parts)."""
+    if not attachments:
+        return {'role': 'user', 'content': question}
+    text = 'input_text' if provider == 'openai' else 'text'
+    blocks = []
+    for item in attachments:
+        blocks.append({'type': text, 'text': FILE_LABEL + item['name']})
+        data = item['data']
+        if item['kind'] == 'text':
+            blocks.append({'type': text, 'text': data.decode('utf-8-sig')})
+            continue
+        encoded = base64.b64encode(data).decode()
+        if provider == 'openai':
+            url = f"data:{item['media_type']};base64,{encoded}"
+            blocks.append({'type': 'input_image', 'image_url': url} if item['kind'] == 'image' else
+                          {'type': 'input_file', 'filename': item['name'], 'file_data': url})
+        else:
+            blocks.append({'type': 'image' if item['kind'] == 'image' else 'document',
+                           'source': {'type': 'base64', 'media_type': item['media_type'], 'data': encoded}})
+    if question.strip():
+        blocks.append({'type': text, 'text': question})
+    return {'role': 'user', 'content': blocks}
+
+
+def masked_parts(texts: list, question: str, attachments) -> tuple[str, list] | None:
+    """Ghép các khối chữ đã che (thứ tự của user_message) về (câu hỏi, [(tên, nội dung chữ hoặc None)])."""
+    if not attachments:
+        return (texts[0], []) if len(texts) == 1 else None
+    expected = sum(2 if item['kind'] == 'text' else 1 for item in attachments) + bool(question.strip())
+    if len(texts) != expected:
+        return None
+    parts, files = iter(texts), []
+    for item in attachments:
+        name = next(parts)
+        files.append((name.removeprefix(FILE_LABEL), next(parts) if item['kind'] == 'text' else None))
+    return next(parts, ''), files
+
+
+def sse(event: dict) -> bytes:
+    return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+
+
+def read_masked_texts(response) -> list | None:
+    """Event đầu tiên proxy gửi cho luồng chat của web (dept.masked): các khối chữ của câu hỏi cuối, đã che."""
+    data = []
+    while (line := response.readline(4 * MAX_CHAT_BODY)) and line.strip():
+        if line.startswith(b'data:'):
+            data.append(line[5:].strip())
+    try:
+        event = json.loads(b'\n'.join(data))
+    except ValueError:
+        return None
+    texts = event.get('texts') if isinstance(event, dict) and event.get('type') == 'dept.masked' else None
+    return texts if isinstance(texts, list) and all(isinstance(text, str) for text in texts) else None
+
+
+def content_delta(event: dict) -> tuple[str, object]:
+    """(chữ của câu trả lời, khối chứa nó) từ một event SSE của Responses hoặc Messages; bỏ phần suy nghĩ."""
+    kind = event.get('type')
+    if kind in ('response.output_text.delta', 'response.refusal.delta'):
+        return event.get('delta'), (event.get('output_index', 0), event.get('content_index', 0))
+    if kind == 'content_block_start' and (event.get('content_block') or {}).get('type') == 'text':
+        return event['content_block'].get('text'), event.get('index')
+    if kind == 'content_block_delta' and (event.get('delta') or {}).get('type') == 'text_delta':
+        return event['delta'].get('text'), event.get('index')
+    return '', None
+
+
+class AnswerReader:
+    """Gom câu trả lời từ luồng SSE đang chuyển cho trình duyệt (giống frontend/src/chatStream.js)."""
+
+    def __init__(self):
+        self.decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        self.buffer = ''
+        self.parts = []
+        self.block = None
+        self.status = 'error'  # thành 'complete' khi thấy event kết thúc
+
+    @property
+    def text(self) -> str:
+        return ''.join(self.parts)
+
+    def feed(self, chunk: bytes) -> None:
+        frames = re.split(r'\r?\n\r?\n', self.buffer + self.decoder.decode(chunk))
+        self.buffer = frames.pop()
+        for frame in frames:
+            data = '\n'.join(line[5:].removeprefix(' ') for line in frame.splitlines() if line.startswith('data:'))
+            try:
+                event = json.loads(data) if data else None
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get('type') in ('response.completed', 'message_stop'):
+                self.status = 'complete'
+            elif event.get('type') in ('error', 'response.failed', 'response.incomplete'):
+                self.status = 'error'
+            text, block = content_delta(event)
+            if isinstance(text, str) and text:
+                if self.parts and block != self.block:
+                    self.parts.append('\n\n')
+                self.block = block
+                self.parts.append(text)
+
+
 def peer_closed(connection):
     try:
         return bool(select([connection], [], [], 0)[0]) and not connection.recv(1, socket.MSG_PEEK)
@@ -153,10 +327,11 @@ def checked_username(data):
 
 
 class WebApp:
-    def __init__(self, handler, db_file=None, policy_file=None):
+    def __init__(self, handler, db_file=None, policy_file=None, chat_db=None):
         self.http = handler
         self.db_file = db_file or DB_FILE
         self.policy_file = policy_file or POLICY_FILE
+        self.chat_db = chat_db or history.CHAT_DB
         self.url = urlsplit(handler.path)
 
     @property
@@ -181,11 +356,11 @@ class WebApp:
             return True
         return False  # giao diện do frontend phục vụ
 
-    def read_json(self):
+    def read_json(self, limit=MAX_BODY):
         require(self.http.headers.get_content_type() == 'application/json', 415, 'invalidRequest')
         try:
             length = int(self.http.headers.get('Content-Length', '0'))
-            require(0 < length <= MAX_BODY, 413, 'tooLarge')
+            require(0 < length <= limit, 413, 'tooLarge')
             data = json.loads(self.http.rfile.read(length))
             # Từ chối chuỗi Unicode lỗi trước khi chuyển sang SQLite hoặc upstream.
             json.dumps(data, ensure_ascii=False).encode()
@@ -268,10 +443,57 @@ class WebApp:
             if path.startswith('/api/users'):
                 require(row['role'] == 'admin', 403, 'forbidden')
                 return self.users(db, path, method)
+            if TRACE_ROUTE.fullmatch(path):
+                require(row['role'] == 'admin', 403, 'forbidden')
+        if TRACE_ROUTE.fullmatch(path) and method == 'GET':
+            return self.traces(row['username'], path)
         if path == '/api/models' and method == 'GET':
             return self.respond(200, {'models': web_models(row['username'])})
         if path == '/api/chat' and method == 'POST':
             return self.chat(row)
+        if path.startswith(('/api/conversations', '/api/messages/', '/api/attachments/')):
+            return self.conversations(row['username'], path, method)
+        raise APIError(404, 'notFound')
+
+    def traces(self, username, path):
+        """Trace của proxy cho admin. Proxy kiểm tra lại quyền admin; body trong trace chỉ là bản đã che,
+        header không còn token. Kết quả (kể cả lỗi) của proxy được chuyển nguyên văn."""
+        target = '/internal/traces' + (f'/{name}' if (name := TRACE_ROUTE.fullmatch(path)[1]) else '')
+        if name in (None, 'sessions', 'export'):  # danh sách / phiên / export: chuyển bộ lọc cho phép
+            query = parse_qs(self.url.query)
+            params = {key: query[key][-1][:200] for key in TRACE_FILTERS if key in query}
+            target += '?' + urlencode(params) if params else ''
+        status, body = call_proxy('GET', target, username=username, timeout=30)
+        self.http.reply_raw(status, body)
+
+    def conversations(self, username, path, method):
+        """Lịch sử của chính tài khoản đang đăng nhập; không bao giờ trả bản gốc của tin nhắn."""
+        with history.connect(self.chat_db) as db:
+            if path == '/api/conversations' and method == 'GET':
+                return self.respond(200, {'conversations': history.conversations(db, username)})
+            if route := CONVERSATION_ROUTE.fullmatch(path):
+                conversation = history.owned(db, username, route[1])
+                require(conversation is not None, 404, 'notFound')
+                if method == 'GET':
+                    return self.respond(200, {'conversation': dict(conversation),
+                                              'messages': history.messages(db, route[1])})
+                if method == 'DELETE':
+                    history.delete(db, username, route[1])
+                    return self.respond(200, {})
+            if (route := ATTACHMENT_ROUTE.fullmatch(path)) and method == 'GET':
+                # Đúng thứ đã gửi lên provider: tệp chữ là bản đã che, ảnh / PDF là tệp gốc (proxy không quét).
+                row = history.attachment(db, username, int(route[1]))
+                require(row is not None, 404, 'notFound')
+                if row['kind'] == 'text':
+                    return self.http.reply_file('text/plain; charset=utf-8', row['masked_content'].encode(),
+                                                row['masked_name'])
+                return self.http.reply_file(row['media_type'], row['original_content'], row['masked_name'],
+                                            inline=row['kind'] == 'image')
+            if (route := BOOKMARK_ROUTE.fullmatch(path)) and method == 'PUT':
+                bookmarked = self.read_json().get('bookmarked')
+                require(isinstance(bookmarked, bool), 400, 'invalidRequest')
+                require(history.set_bookmark(db, username, int(route[1]), bookmarked), 404, 'notFound')
+                return self.respond(200, {})
         raise APIError(404, 'notFound')
 
     def profile(self, data):
@@ -324,6 +546,11 @@ class WebApp:
         else:
             raise APIError(405, 'invalidRequest')
         db.commit()
+        # Lịch sử chat ở file khác nên không tự theo khoá ngoại: cập nhật sau khi bảng users đã đổi.
+        if method == 'DELETE':
+            history.delete_user(self.chat_db, username)
+        elif not reset and invalidate:
+            history.rename_user(self.chat_db, username, new_username)
         if invalidate:
             with _lock:
                 expired = [key for key, (owner, _, _) in _sessions.items() if owner == username]
@@ -332,8 +559,11 @@ class WebApp:
         return self.respond(200, {})
 
     def chat(self, user):
-        data = self.read_json()
-        model, effort, messages = (data.get(key) for key in ('model', 'effort', 'messages'))
+        """Một lượt chat: câu hỏi mới, tệp đính kèm, (tuỳ chọn) id hội thoại; lịch sử lấy từ chat.db,
+        trả lời bằng SSE."""
+        data = self.read_json(MAX_CHAT_BODY)
+        model, effort, content, conversation_id = (data.get(key) for key in ('model', 'effort', 'content',
+                                                                             'conversation_id'))
         require(isinstance(model, str), 400, 'invalidModel')
         config = next((item for item in web_models(user['username']) if item.get('id') == model), None)
         require(config is not None, 400, 'invalidModel')
@@ -341,33 +571,31 @@ class WebApp:
         provider = config['provider']
         effort = config['defaultEffort'] if effort is None else effort
         require(effort in config['efforts'], 400, 'invalidEffort')
-        require(isinstance(messages, list) and messages and len(messages) % 2 == 1, 400, 'invalidRequest')
-        for i, message in enumerate(messages):
-            role = 'assistant' if i % 2 else 'user'
-            require(isinstance(message, dict) and set(message) == {'role', 'content'} and message['role'] == role
-                    and isinstance(message['content'], str) and message['content'].strip(), 400, 'invalidRequest')
-        streaming = self.http.headers.get('Accept') == 'text/event-stream'
-        headers = {'Content-Type': 'application/json'}
+        attachments = checked_attachments(data.get('attachments', []))
+        require(isinstance(content, str) and (content.strip() or attachments), 400, 'invalidRequest')
+        require(conversation_id is None or (isinstance(conversation_id, str)
+                                            and CONVERSATION_ID.fullmatch(conversation_id)), 400, 'invalidRequest')
+        messages = []
+        if conversation_id is not None:
+            with history.connect(self.chat_db) as db:
+                require(history.owned(db, user['username'], conversation_id) is not None, 404, 'notFound')
+                messages = [user_message(provider, item['content'], item['attachments']) if item['role'] == 'user'
+                            else item for item in history.model_history(db, conversation_id)]
+        messages.append(user_message(provider, content, attachments))
+        headers = {'Content-Type': 'application/json', 'Accept': 'text/event-stream'}
         if provider == 'openai':
             path = '/openai/v1/responses'
-            payload = dict(model=model, input=messages, instructions=SYSTEM, reasoning={'effort': effort}, store=False)
+            payload = dict(model=model, input=messages, instructions=SYSTEM, store=False, stream=True,
+                           reasoning={'effort': effort, 'summary': 'auto'})
         else:
             path = '/v1/messages'
-            payload = dict(model=model, messages=messages, system=SYSTEM, max_tokens=16000,
-                           thinking={'type': 'adaptive'}, output_config={'effort': effort})
+            payload = dict(model=model, messages=messages, system=SYSTEM, max_tokens=16000, stream=True,
+                           thinking={'type': 'adaptive', 'display': 'summarized'}, output_config={'effort': effort})
             headers['Anthropic-Version'] = '2023-06-01'
         # Proxy áp policy theo phòng ban của tài khoản, che dữ liệu, ghi audit rồi mới gửi lên provider.
-        if streaming:
-            payload['stream'] = True
-            headers['Accept'] = 'text/event-stream'
-            if provider == 'openai':
-                payload['reasoning']['summary'] = 'auto'
-            else:
-                payload['thinking']['display'] = 'summarized'
-            request = proxy_request('POST', path, json.dumps(payload).encode(), user['username'], headers)
-            return self.http.stream_proxy(request)
-        status, body = call_proxy('POST', path, json.dumps(payload).encode(), user['username'], headers)
-        self.http.reply_raw(status, body)
+        request = proxy_request('POST', path, json.dumps(payload).encode(), user['username'], headers)
+        turn = history.Turn(self.chat_db, user['username'], conversation_id, content, model, effort, attachments)
+        self.http.stream_chat(request, turn)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -391,7 +619,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def stream_proxy(self, request):
+    def reply_file(self, content_type, data, name, inline=False):
+        self.send_response(200)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Content-Disposition', f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(name)}")
+        self.send_header('Content-Security-Policy', "default-src 'none'; sandbox")  # tệp do người dùng tải lên
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def stream_chat(self, request, turn):
         if peer_closed(self.connection):
             return
         target = urlsplit(request.full_url)
@@ -407,22 +646,37 @@ class Handler(BaseHTTPRequestHandler):
                         content_type = response.getheader('Content-Type', '').partition(';')[0]
                         if response.status != 200 or content_type != 'text/event-stream':
                             return self.reply_raw(response.status, response.read())
-                        self.reply_stream(response)
+                        texts = read_masked_texts(response)
+                        masked = texts and masked_parts(texts, turn.question, turn.attachments)
+                        if not masked:  # không biết bản đã che thì không lưu, cũng không trả lời
+                            return self.reply_json(502, {'error': 'serviceUnavailable'})
+                        self.reply_stream(response, turn, turn.start(*masked))
         except (OSError, HTTPException):
             if not peer_closed(self.connection):
                 raise
 
-    def reply_stream(self, response):
+    def reply_stream(self, response, turn, first_event):
         # Sau header SSE, khi kết nối lỗi thì đóng luồng để frontend nhận biết phản hồi bị gián đoạn.
-        with suppress(OSError, HTTPException):
+        answer = AnswerReader()
+        status = 'error'
+        try:
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Accel-Buffering', 'no')
             self.end_headers()
+            self.wfile.write(sse(first_event))
             while chunk := response.read1(65536):
+                answer.feed(chunk)
                 self.wfile.write(chunk)
+            status = answer.status
+        except (OSError, HTTPException):
+            pass
+        finally:
+            if status != 'complete' and peer_closed(self.connection):
+                status = 'stopped'  # người dùng bấm dừng hoặc đóng trang
+            turn.finish(answer.text, status)
 
     def route(self):
         if urlsplit(self.path).path == '/healthz':
@@ -436,8 +690,22 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     if not SERVICE_TOKEN_FILE.is_file():
         sys.exit(f'Thiếu service token {SERVICE_TOKEN_FILE}: chạy mdm/enroll.py (hoặc docker compose run --rm init).')
-    print(f'[web] listening on http://{HOST}:{PORT}  proxy: {PROXY_URL}  db: {DB_FILE}', flush=True)
+    history.ensure(history.CHAT_DB)
+    Thread(target=purge_history, daemon=True).start()
+    print(f'[web] listening on http://{HOST}:{PORT}  proxy: {PROXY_URL}  db: {DB_FILE}  '
+          f'chat: {history.CHAT_DB} (giữ {f"{history.RETENTION_DAYS} ngày" if history.RETENTION_DAYS > 0 else "mãi"})',
+          flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+
+
+def purge_history():
+    while history.RETENTION_DAYS > 0:
+        try:
+            if removed := history.purge(history.CHAT_DB):
+                print(f'[web] đã xoá {removed} hội thoại quá {history.RETENTION_DAYS} ngày', flush=True)
+        except sqlite3.Error as error:
+            print(f'[web] không xoá được hội thoại cũ: {error}', flush=True)
+        time.sleep(3600)
 
 
 if __name__ == '__main__':

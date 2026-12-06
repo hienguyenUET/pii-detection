@@ -34,6 +34,15 @@ test('streams OpenAI thinking and Markdown across network and UTF-8 boundaries',
   ]);
 });
 
+test('passes on the saved turn with the masked question before the answer', async () => {
+  const turn = { type: 'dept.turn', conversation: { id: 'c'.repeat(24), title: 'Email [EMAIL_1]' },
+    question: { id: 7, content: 'Email [EMAIL_1]' } };
+  assert.deepEqual(await collect([turn, { type: 'response.output_text.delta', delta: 'OK' }, { type: 'response.completed' }]), [
+    { field: 'turn', turn },
+    { field: 'content', text: 'OK' },
+  ]);
+});
+
 test('a new thinking block replaces the previous one', async () => {
   assert.deepEqual(await collect([
     { type: 'response.reasoning_summary_text.delta', summary_index: 0, delta: 'Bước 1' },
