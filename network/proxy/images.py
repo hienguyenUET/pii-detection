@@ -47,6 +47,9 @@ PLACEHOLDER = re.compile(r"\[[A-Z][A-Z0-9_]*_\d+\]")
 # Khớp dòng VLM với vùng OCR: vùng được coi là thuộc dòng khi ít nhất REGION_MATCH khung chữ của vùng nằm trong dòng,
 # và các vùng đó phủ ít nhất LINE_COVER khung chữ của dòng. Giá trị tạm, chưa có benchmark.
 REGION_MATCH, LINE_COVER = 0.6, 0.6
+# Che theo từ một giá trị VLM tìm thấy khi ít nhất WORD_MATCH ký tự khung của nó dóng được sang chữ OCR (và cả ký tự
+# đầu, cuối). Giá trị tạm, chưa có benchmark; không đủ thì che cả dòng.
+WORD_MATCH = 0.5
 
 
 def has_latin(text: str) -> bool:
@@ -117,11 +120,11 @@ class ImageScan:
         self.sess, self.block, self.client = sess, set(block_labels), client or VISION
         self.min_score = sess.detection["ocr_min_score"]
         self.results = Counter()   # clean / masked / blocked / inconclusive
-        self.reasons = Counter()   # vì sao gọi VLM, chưa kết luận hoặc không che được
+        self.reasons = Counter()   # vì sao gọi VLM, chưa kết luận, không che được, phải che cả dòng
         self.calls = Counter()     # ocr, vlm, redact, cached, errors
         self.seconds = Counter()   # ocr, vlm, redact
         self.models: dict[str, str] = {}
-        self.regions = 0           # số vùng chữ đã che
+        self.covered = Counter()   # số ô đã phủ: word (theo từ) / line (cả vùng chữ)
         self.blocked_labels: set[str] = set()    # nhãn trong block_labels
         self.unmaskable: set[str] = set()        # nhãn phải che nhưng không che được trên ảnh
 
@@ -130,8 +133,13 @@ class ImageScan:
         return bool(self.blocked_labels or self.unmaskable)
 
     def check(self, path: str, data: bytes | None) -> tuple[str, bytes | None]:
-        """(kết quả, ảnh PNG đã che hoặc None)."""
-        status, image = self._check(path, data)
+        """(kết quả, ảnh PNG đã che hoặc None). Findings và bộ đếm của ảnh được cộng vào session của request."""
+        img = _Image(self.sess.fork())
+        try:
+            status, image = self._check(img, path, data)
+        finally:  # chặn giữa chừng: cộng số lần thô (request không được gửi)
+            self.sess.merge(img.sess, img.counts() if img.final else img.sess.finding_counts())
+            self.sess.name_stats.update(img.sess.name_stats)
         self.results[status] += 1
         return status, image
 
@@ -150,37 +158,26 @@ class ImageScan:
         self.models[kind] = model
         return result
 
-    def _scan(self, text: str, field: str) -> tuple[list[str], set[str]]:
-        """(placeholder phải phủ lên ảnh, nhãn bị chặn) của một đoạn chữ đọc từ ảnh.
+    def _scan(self, img: "_Image", text: str, field: str, unit) -> tuple[list | None, list[str], set]:
+        """([(đầu, cuối, placeholder)] của dữ liệu phải che trong `text`, các placeholder, nhãn bị chặn). Danh sách
+        None = có dữ liệu mà không tách được vị trí (che cả vùng). `unit` ghi lại cho việc đếm theo vị trí.
         Lỗi detector (kể cả NER) raise lên handler như với chữ thường: request bị chặn (fail closed)."""
         if not text.strip():
-            return [], set()
-        masked, allowed = Counter(self.sess.masked), Counter(self.sess.allowed)
-        out = self.sess.scan_text(text, field)
-        found = set(self.sess.masked - masked) | set(self.sess.allowed - allowed)
-        blocked = found & self.block
+            return [], [], set()
+        sess = img.sess
+        before, masked, allowed = sess.finding_counts(), Counter(sess.masked), Counter(sess.allowed)
+        out = sess.scan_text(text, field)
+        after = sess.finding_counts()
+        delta = {key: n - before.get(key, 0) for key, n in after.items() if n > before.get(key, 0)}
+        if delta:
+            img.units.append((unit, delta))
+        blocked = (set(sess.masked - masked) | set(sess.allowed - allowed)) & self.block
         self.blocked_labels |= blocked
-        return (PLACEHOLDER.findall(out) if self.sess.masked - masked else []), blocked
+        if not sess.masked - masked:
+            return [], [], blocked
+        return masked_spans(text, out), list(dict.fromkeys(PLACEHOLDER.findall(out))), blocked
 
-    @staticmethod
-    def _locate(line: str, regions) -> list[int] | None:
-        """Các vùng OCR thuộc dòng `line` của VLM; None nếu không khớp đủ chắc (không biết che chỗ nào)."""
-        line_s = skeleton(line)
-        if not line_s:
-            return None
-        found, covered = [], 0
-        for i, (text, _, box) in enumerate(regions):
-            region_s = skeleton(text)
-            if box is None or not region_s:
-                continue
-            matched = sum(block.size for block in
-                          SequenceMatcher(None, line_s, region_s, autojunk=False).get_matching_blocks())
-            if matched / len(region_s) >= REGION_MATCH:
-                found.append(i)
-                covered += matched
-        return found if found and covered / len(line_s) >= LINE_COVER else None
-
-    def _check(self, path: str, data: bytes | None) -> tuple[str, bytes | None]:
+    def _check(self, img: "_Image", path: str, data: bytes | None) -> tuple[str, bytes | None]:
         if data is None:
             self.reasons["unsupported"] += 1
             return "inconclusive", None
@@ -188,21 +185,23 @@ class ImageScan:
         if regions is None:
             self.reasons["ocr_error"] += 1
             return "inconclusive", None
-        cover: dict[int, list[str]] = {}  # vùng OCR -> placeholder phủ lên vùng đó
-        for i, (text, _, _) in enumerate(regions):
-            tokens, blocked = self._scan(text, path + "#ocr")
+        img.regions = regions
+        for i, (text, _, _, _) in enumerate(regions):
+            spans, tokens, blocked = self._scan(img, text, path + "#ocr", ("ocr", frozenset([i])))
             if blocked:
                 return "blocked", None  # nhãn bị chặn: không gọi VLM
-            if tokens:
-                cover.setdefault(i, []).extend(tokens)
+            if spans is None:
+                img.cover(i, None, *tokens)
+            for start, end, token in spans or []:
+                img.cover(i, words_at(regions[i][3], start, end), token)
         status, need_vlm = "clean", True
         if not regions:
             self.reasons["no_text"] += 1
-        elif any(not text.strip() for text, _, _ in regions):
+        elif any(not text.strip() for text, _, _, _ in regions):
             self.reasons["empty_region"] += 1
-        elif any(score < self.min_score for _, score, _ in regions):
+        elif any(score < self.min_score for _, score, _, _ in regions):
             self.reasons["low_score"] += 1
-        elif any(has_latin(text) for text, _, _ in regions):
+        elif any(has_latin(text) for text, _, _, _ in regions):
             self.reasons["latin_text"] += 1
         else:
             need_vlm = False  # OCR đủ chắc
@@ -212,47 +211,245 @@ class ImageScan:
                 self.reasons["vlm_error"] += 1
                 status = "inconclusive"
             else:
-                for line in seen["text"].splitlines():
-                    tokens, blocked = self._scan(line, path + "#vlm")
+                for n, line in enumerate(seen["text"].splitlines()):
+                    where = locate(line, regions)
+                    unit = ("vlm", frozenset(where) if where else frozenset([("line", n)]))
+                    spans, tokens, blocked = self._scan(img, line, path + "#vlm", unit)
                     if blocked:
                         return "blocked", None
                     if not tokens:
                         continue
-                    where = self._locate(line, regions)
                     if where is None:  # có dữ liệu mà không biết nằm ở vùng nào: không che được
                         self.reasons["unlocated"] += 1
-                        self.unmaskable |= {t[1:t.rindex("_")] for t in tokens}
+                        self.unmaskable |= {label_of(token) for token in tokens}
                         return "blocked", None
-                    for i in where:
-                        cover.setdefault(i, []).extend(tokens)
+                    for start, end, token in spans if spans is not None else [(0, 0, t) for t in tokens]:
+                        found = spans is not None and map_span(line, start, end, regions, where)
+                        if found:
+                            img.cover(found[0], found[1], token)
+                        else:  # vị trí của giá trị trong dòng không chắc: che cả các vùng của dòng
+                            for i in where:
+                                img.cover(i, None, token)
                 if not seen["legible"]:
                     self.reasons["vlm_unreadable"] += 1
                     status = "inconclusive"
                 elif seen["sensitive"]:  # VLM thấy giấy tờ / thẻ / ảnh người mà detector không có nhãn cho
                     self.reasons["vlm_sensitive"] += 1
                     status = "inconclusive"
-        if not cover:
+        img.final = True
+        if not img.covers:
             return status, None
-        boxes = []
-        for i, tokens in sorted(cover.items()):
-            box = regions[i][2]
-            if box is None:
-                self.reasons["no_box"] += 1
-                self.unmaskable |= {t[1:t.rindex("_")] for t in tokens}
-                return "blocked", None
-            boxes.append({"box": box, "text": " ".join(dict.fromkeys(tokens))})
+        if any(regions[i][2] is None for i in img.covers):
+            self.reasons["no_box"] += 1
+            self.unmaskable |= {label_of(t) for i in img.covers if regions[i][2] is None for t in img.tokens(i)}
+            return "blocked", None
+        kinds, boxes = img.boxes(by_word=True)
         redacted = self._call("redact", data, boxes)
+        if redacted is not None and "word" in kinds and not self._recheck(img, redacted):
+            # Che theo từ chưa chắc (OCR đọc lại ảnh đã che vẫn thấy dữ liệu, hoặc lỗi): che lại cả dòng.
+            self.reasons["word_fallback"] += 1
+            kinds, boxes = img.boxes(by_word=False)
+            redacted = self._call("redact", data, boxes)
         if redacted is None:  # có dữ liệu phải che mà che không được: không gửi ảnh gốc
             self.reasons["redact_error"] += 1
-            self.unmaskable |= {t[1:t.rindex("_")] for b in boxes for t in b["text"].split()}
+            self.unmaskable |= {label_of(t) for i in img.covers for t in img.tokens(i)}
             return "blocked", None
-        self.regions += len(boxes)
+        self.covered.update(kinds)
         return ("masked" if status == "clean" else status), redacted
+
+    def _recheck(self, img: "_Image", redacted: bytes) -> bool:
+        """OCR đọc lại ảnh đã che theo từ: còn thấy dữ liệu phải che (ngoài các placeholder) thì False. Dictionary và
+        regex chính xác nên thấy gì cũng tính; NER chỉ tính khi giá trị trùng hoặc lồng (theo khung chữ) với chữ vừa
+        bị phủ, tức là phần còn lại của một tên: chạy thật, NER coi mẩu chữ còn lại "Goi ch" là tên người.
+        Session riêng: không thêm placeholder hay findings vào request."""
+        regions = self._call("ocr", redacted)
+        if regions is None:
+            return False
+        sess = img.sess
+        probe = MaskSession(sess.det, sess.allow, sess.detection, sess.patterns, sess.name_rules)
+        for text, _, _, _ in regions:
+            probe.scan_text(BRACKETED.sub(" ", text), "")
+        hidden = img.hidden_text()
+        for label, canonical, method, _ in probe.finding_counts():
+            if label in probe.allow:
+                continue
+            value = skeleton(canonical.split(":", 1)[-1])  # NER: "name:<tên>"
+            if method != "ner" or any(value in h or h in value for h in hidden if value and h):
+                return False
+        return True
 
     def summary(self) -> dict:
         """Cho audit và span "images" của trace. Không có chữ nhận dạng."""
         return {"images": sum(self.results.values()),
                 **{k: self.results[k] for k in ("clean", "masked", "blocked", "inconclusive")},
-                "regions_masked": self.regions, "reasons": dict(self.reasons), "calls": dict(self.calls),
+                "regions_masked": sum(self.covered.values()), "covered": dict(self.covered),
+                "reasons": dict(self.reasons), "calls": dict(self.calls),
                 "ms": {k: round(v * 1000) for k, v in self.seconds.items()}, "models": dict(self.models),
                 "blocked_labels": sorted(self.blocked_labels), "unmaskable_labels": sorted(self.unmaskable)}
+
+
+class _Image:
+    """Trạng thái quét một ảnh: session phụ, các ô cần phủ và các lần phát hiện để đếm theo vị trí."""
+
+    def __init__(self, sess: MaskSession):
+        self.sess, self.regions, self.final = sess, [], False
+        self.covers: dict[int, list[tuple[tuple[int, int] | None, str]]] = {}  # vùng -> [(từ đầu..cuối | cả vùng, placeholder)]
+        self.units: list[tuple[tuple, dict]] = []  # [((ocr | vlm, các vùng), {khoá finding: số lần})]
+
+    def cover(self, region: int, words: tuple[int, int] | None, *tokens: str) -> None:
+        for token in tokens:
+            self.covers.setdefault(region, []).append((words, token))
+
+    def hidden_text(self) -> set[str]:
+        """Khung chữ (skeleton) của chữ OCR bị phủ theo từ, để so với kết quả kiểm tra lại."""
+        out = set()
+        for i, items in self.covers.items():
+            text, _, _, words = self.regions[i]
+            for span, _ in items:
+                if span is not None and words:
+                    out.add(skeleton(text[words[span[0]][0]:words[span[1] - 1][1]]))
+        return out
+
+    def tokens(self, region: int) -> list[str]:
+        return [t for _, t in self.covers[region]]
+
+    def boxes(self, by_word: bool) -> tuple[list[str], list[dict]]:
+        """([word | line], ô phủ gửi cho /redact): theo từ (các đoạn từ chồng / liền nhau gộp lại), cả vùng khi có
+        một lần không biết từ hoặc khi by_word False."""
+        out = []
+        for i, items in sorted(self.covers.items()):
+            _, _, box, words = self.regions[i]
+            if not by_word or any(w is None for w, _ in items):
+                out.append(({"box": box, "text": " ".join(dict.fromkeys(t for _, t in items))}, "line"))
+                continue
+            groups: list[list] = []
+            for (a, b), token in sorted(items):
+                if groups and a <= groups[-1][1]:
+                    groups[-1][1] = max(groups[-1][1], b)
+                    groups[-1][2].append(token)
+                else:
+                    groups.append([a, b, [token]])
+            pad = max(2, round((box[3] - box[1]) * 0.15))  # như service: chỉ nới ở hai đầu dòng
+            for a, b, tokens in groups:
+                x0 = max(0, words[a][2][0] - (pad if a == 0 else 0))
+                x1 = words[b - 1][2][2] + (pad if b == len(words) else 0)
+                # Ô theo từ đã tới giữa khoảng trống với từ bên cạnh: service không nới ngang thêm (lấn chữ bên cạnh).
+                out.append(({"box": [x0, box[1], x1, box[3]], "text": " ".join(dict.fromkeys(tokens)), "pad_x": False},
+                            "word"))
+        return [kind for _, kind in out], [box for box, _ in out]
+
+    def counts(self) -> dict[tuple, int]:
+        """Số lần của từng finding theo vị trí trên ảnh: OCR và VLM cùng đọc thấy một giá trị ở cùng chỗ thì tính
+        một lần, cùng giá trị ở hai chỗ thì tính hai. Chỗ = nhóm vùng OCR nối với nhau qua các dòng VLM khớp với
+        chúng. Trong mỗi nhóm, với mỗi giá trị (placeholder, hoặc nhãn + giá trị chuẩn hoá nếu được phép gửi), lấy
+        lần đọc (OCR hay VLM) thấy nhiều hơn."""
+        parent: dict = {}
+
+        def find(x):
+            while parent.setdefault(x, x) != x:
+                x = parent[x]
+            return x
+
+        for (_, nodes), _ in self.units:
+            first, *rest = nodes
+            for node in rest:
+                parent[find(node)] = find(first)
+        totals: dict[tuple, Counter] = {}  # (nhóm, giá trị, ocr | vlm) -> {khoá: số lần}
+        for (kind, nodes), delta in self.units:
+            group = find(next(iter(nodes)))
+            for key, n in delta.items():
+                finding = self.sess.finding_of(key)
+                value = finding["placeholder"] or (key[0], key[1])
+                totals.setdefault((group, value, kind), Counter())[key] += n
+        counts = dict.fromkeys(self.sess.finding_counts(), 0)
+        for (group, value, kind), keys in totals.items():
+            other = totals.get((group, value, "vlm" if kind == "ocr" else "ocr"), Counter())
+            mine, theirs = sum(keys.values()), sum(other.values())
+            if mine > theirs or (mine == theirs and kind == "ocr"):
+                for key, n in keys.items():
+                    counts[key] += n
+        return counts
+
+
+# Placeholder trên ảnh đã che, OCR có thể đọc thiếu ngoặc: bỏ đi trước khi kiểm tra lại.
+BRACKETED = re.compile(r"\[?[A-Z]+(?:_[A-Z]+)*_\d+\]?")
+
+
+def label_of(token: str) -> str:
+    return token[1:token.rindex("_")]
+
+
+def masked_spans(text: str, out: str) -> list[tuple[int, int, str]] | None:
+    """[(đầu, cuối, placeholder)] trong `text` của từng chỗ detector thay bằng placeholder trong `out`.
+    None khi phần còn lại của `out` không khớp nguyên văn `text` (không tách được vị trí)."""
+    parts = PLACEHOLDER.split(out)
+    tokens = PLACEHOLDER.findall(out)
+    pattern = "".join(re.escape(part) + ("(.+?)" if k < len(tokens) else "") for k, part in enumerate(parts))
+    match = re.fullmatch(pattern, text, re.S)
+    if not match:
+        return None
+    return [(match.start(k + 1), match.end(k + 1), token) for k, token in enumerate(tokens)]
+
+
+def words_at(words, start: int, end: int) -> tuple[int, int] | None:
+    """(từ đầu, từ cuối + 1) phủ đoạn ký tự [start, end) của vùng; None = không có từ (che cả vùng)."""
+    if not words:
+        return None
+    hit = [k for k, (a, b, _) in enumerate(words) if a < end and b > start]
+    return (hit[0], hit[-1] + 1) if hit else None
+
+
+def skeleton_map(text: str) -> tuple[str, list[int]]:
+    """skeleton() kèm vị trí trong `text` của từng ký tự khung."""
+    chars, where = [], []
+    for k, c in enumerate(text):
+        for d in unicodedata.normalize("NFD", c.lower().replace("đ", "d")):
+            if not unicodedata.combining(d) and d.isalnum():
+                chars.append(d)
+                where.append(k)
+    return "".join(chars), where
+
+
+def locate(line: str, regions) -> list[int] | None:
+    """Các vùng OCR thuộc dòng `line` của VLM; None nếu không khớp đủ chắc (không biết che chỗ nào)."""
+    line_s = skeleton(line)
+    if not line_s:
+        return None
+    found, covered = [], 0
+    for i, (text, _, box, _) in enumerate(regions):
+        region_s = skeleton(text)
+        if box is None or not region_s:
+            continue
+        matched = sum(block.size for block in
+                      SequenceMatcher(None, line_s, region_s, autojunk=False).get_matching_blocks())
+        if matched / len(region_s) >= REGION_MATCH:
+            found.append(i)
+            covered += matched
+    return found if found and covered / len(line_s) >= LINE_COVER else None
+
+
+def map_span(line: str, start: int, end: int, regions, where: list[int]) -> tuple[int, tuple[int, int]] | None:
+    """Vùng và các từ OCR của đoạn [start, end) trong dòng VLM, dóng theo khung chữ (OCR có thể rơi dấu, rơi chữ).
+    Chỉ trả khi chắc: ký tự khung đầu và cuối của giá trị dóng được, ít nhất WORD_MATCH số ký tự khung dóng được, tất
+    cả trong cùng một vùng có từ. Từ OCR được nới tới khoảng trắng hai bên nên chữ bị rơi ở giữa vẫn bị phủ."""
+    line_s, line_at = skeleton_map(line)
+    wanted = [q for q, k in enumerate(line_at) if start <= k < end]
+    if not wanted:
+        return None
+    region_s, region_at = "", []
+    for i in where:
+        text_s, at = skeleton_map(regions[i][0])
+        region_s += text_s
+        region_at += [(i, k) for k in at]
+    mapping = {}
+    for a, b, size in SequenceMatcher(None, line_s, region_s, autojunk=False).get_matching_blocks():
+        mapping.update({a + d: region_at[b + d] for d in range(size)})
+    hit = [mapping[q] for q in wanted if q in mapping]
+    if wanted[0] not in mapping or wanted[-1] not in mapping or len(hit) < WORD_MATCH * len(wanted):
+        return None
+    if len({i for i, _ in hit}) != 1:
+        return None
+    region = hit[0][0]
+    chars = [k for _, k in hit]
+    words = words_at(regions[region][3], min(chars), max(chars) + 1)
+    return (region, words) if words else None

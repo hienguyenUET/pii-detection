@@ -47,8 +47,9 @@ class VisionClient:
     def enabled(self) -> bool:
         return bool(self.url)
 
-    def ocr(self, image: bytes) -> tuple[str, list[tuple[str, float, list[int] | None]], bool]:
-        """(tên model, [(chữ, điểm, [x0, y0, x1, y1] hoặc None)] cho từng vùng chữ small_det tìm thấy, lấy từ cache?)."""
+    def ocr(self, image: bytes) -> tuple[str, list[tuple], bool]:
+        """(tên model, [(chữ, điểm, [x0, y0, x1, y1] hoặc None, từ hoặc None)] cho từng vùng chữ small_det tìm thấy,
+        lấy từ cache?). Từ: [(đầu, cuối, [x0, y0, x1, y1])], đầu / cuối là vị trí ký tự trong chữ của vùng."""
         return self._cached("ocr", image, self._parse_ocr)
 
     def vlm(self, image: bytes) -> tuple[str, dict, bool]:
@@ -115,7 +116,7 @@ class VisionClient:
             return json.loads(response.read())
 
     @staticmethod
-    def _parse_ocr(payload: dict) -> list[tuple[str, float]]:
+    def _parse_ocr(payload: dict) -> list[tuple]:
         regions = payload.get("regions")
         if not isinstance(regions, list):
             raise ValueError("OCR trả sai định dạng")
@@ -127,11 +128,33 @@ class VisionClient:
             if not (isinstance(text, str) and len(text) <= MAX_TEXT and isinstance(score, (int, float))
                     and not isinstance(score, bool) and 0 <= score <= 1):
                 raise ValueError("OCR trả vùng chữ không hợp lệ")
-            if box is not None and not (isinstance(box, list) and len(box) == 4
-                                        and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in box)
-                                        and box[0] < box[2] and box[1] < box[3]):
+            if box is not None and not VisionClient._is_box(box):
                 raise ValueError("OCR trả toạ độ không hợp lệ")
-            out.append((text, float(score), box))
+            out.append((text, float(score), box, VisionClient._parse_words(region.get("words"), text, box)))
+        return out
+
+    @staticmethod
+    def _is_box(box) -> bool:
+        return (isinstance(box, list) and len(box) == 4
+                and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in box)
+                and box[0] < box[2] and box[1] < box[3])
+
+    @staticmethod
+    def _parse_words(words, text: str, box) -> list[tuple[int, int, list[int]]] | None:
+        """Từ của một vùng, theo thứ tự, không chồng nhau, khung nằm trong vùng. Sai thì None: images.py che cả vùng."""
+        if words is None or box is None or not isinstance(words, list) or not words:
+            return None
+        out, at = [], 0
+        for word in words:
+            if not isinstance(word, dict):
+                return None
+            start, end, rect = word.get("start"), word.get("end"), word.get("box")
+            if not (isinstance(start, int) and isinstance(end, int) and not isinstance(start, bool)
+                    and not isinstance(end, bool) and at <= start < end <= len(text) and VisionClient._is_box(rect)
+                    and box[0] <= rect[0] and rect[2] <= box[2] and box[1] <= rect[1] and rect[3] <= box[3]):
+                return None
+            out.append((start, end, rect))
+            at = end
         return out
 
     @staticmethod

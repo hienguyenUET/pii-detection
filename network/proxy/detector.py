@@ -328,6 +328,37 @@ class MaskSession:
     # giữ nguyên.
     ESCAPED_AT = re.compile(r"(?<=\w)\\@(?=\w)")
 
+    def fork(self) -> "MaskSession":
+        """Session phụ cho chữ đọc từ ảnh (images.py): dùng chung rule, policy, placeholder và tên đầy đủ đã gặp (cùng
+        giá trị -> cùng placeholder với phần chữ), nhưng bộ đếm và findings riêng. images.py đếm lại theo số lần xuất
+        hiện trên ảnh (OCR và VLM cùng đọc thấy một chỗ chỉ tính một) rồi cộng vào session chính bằng merge()."""
+        other = MaskSession(self.det, self.allow, self.detection, self.patterns, self.name_rules)
+        other.placeholders, other._full_names, other.ner_stats = self.placeholders, self._full_names, self.ner_stats
+        return other
+
+    def finding_counts(self) -> dict[tuple, int]:
+        """{khoá finding: số lần} để biết một lần quét thêm được những gì."""
+        return {key: finding["count"] for key, finding in self._findings.items()}
+
+    def finding_of(self, key: tuple) -> dict:
+        return self._findings[key]
+
+    def merge(self, other: "MaskSession", counts: dict[tuple, int]) -> None:
+        """Cộng findings của session phụ vào session này, mỗi finding `counts[khoá]` lần (0 = chỉ thêm field)."""
+        for key, n in counts.items():
+            if n == 0 and key not in self._findings:
+                continue
+            source = other._findings[key]
+            finding = self._findings.setdefault(key, {**source, "count": 0, "fields": {}})
+            finding["count"] += n
+            for field in source["fields"]:
+                if len(finding["fields"]) < 20:
+                    finding["fields"][field] = None
+            if source.get("score") is not None:
+                finding["score"] = max(source["score"], finding.get("score") or 0.0)
+            if n:
+                (self.allowed if source["action"] == "allowed" else self.masked)[source["label"]] += n
+
     def scan_text(self, text: str, field: str) -> str:
         """Quét chữ không nằm trong body (chữ đọc từ ảnh, images.py); `field` là chỗ ghi trong findings."""
         self._field = field

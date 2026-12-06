@@ -4,8 +4,10 @@ Chạy từ network/: uv run python -m unittest proxy.test_images
 """
 import base64
 import json
+import re
 import tempfile
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -61,10 +63,12 @@ class FakeVision:
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
     def set(self, image: bytes, regions=None, vlm=None, ocr_status=200, vlm_status=200):
-        """regions: [(chữ, điểm)] hoặc [(chữ, điểm, box)]; box mặc định là dòng thứ i, cao 30 px."""
+        """regions: [(chữ, điểm)] hoặc [(chữ, điểm, box)] hoặc [(chữ, điểm, box, từ)]; box mặc định là dòng thứ i,
+        cao 30 px; từ: True = words_of(chữ, dòng thứ i)."""
         if regions is not None or ocr_status != 200:
             self.ocr[image] = (ocr_status, {"model": "fake-ocr", "regions": [
-                {"text": r[0], "score": r[1], "box": r[2] if len(r) > 2 else [10, 10 + 40 * i, 400, 40 + 40 * i]}
+                {"text": r[0], "score": r[1], "box": r[2] if len(r) > 2 else [10, 10 + 40 * i, 400, 40 + 40 * i],
+                 "words": words_of(r[0], i) if len(r) > 3 and r[3] is True else (r[3] if len(r) > 3 else None)}
                 for i, r in enumerate(regions or [])]})
         if vlm is not None or vlm_status != 200:
             self.vlm[image] = (vlm_status, {"model": "fake-vlm", **(vlm or {})})
@@ -77,6 +81,14 @@ class FakeVision:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+def words_of(text: str, line: int) -> list[dict]:
+    """Từ của một dòng như service trả: mỗi ký tự rộng 10 px từ x=10, khung từ nới thêm 10 px mỗi bên."""
+    y0, y1 = 10 + 40 * line, 40 + 40 * line
+    return [{"start": m.start(), "end": m.end(), "box": [max(10, 10 + 10 * m.start() - 10), y0,
+                                                         min(400, 10 + 10 * m.end() + 10), y1]}
+            for m in re.finditer(r"\S+", text)]
 
 
 def vlm(text: str, legible=True, sensitive=False) -> dict:
@@ -227,6 +239,84 @@ class ImageScanTest(unittest.TestCase):
                 self.assertEqual(results, [("blocked", None)])
                 self.assertEqual((scan.reasons[reason], scan.unmaskable, scan.blocked_labels), (1, {"PHONE"}, set()))
                 self.assertTrue(scan.blocked)
+
+    def test_ocr_data_is_covered_word_by_word_and_the_masked_image_is_read_again(self):
+        image = png("word")
+        redacted = PNG + b"redacted:" + image
+        self.fake.set(image, [("電話 090-4821-3307 まで", 0.99, [10, 10, 400, 40], True)])
+        self.fake.set(redacted, [("電話 [PHONE_1] まで", 0.99)])  # OCR đọc lại ảnh đã che: không còn dữ liệu
+        scan, results = self.scan(image)
+        self.assertEqual(results, [("masked", redacted)])
+        self.assertEqual(self.fake.calls, ["ocr", "redact", "ocr"])
+        self.assertEqual(self.fake.redactions, [[{"box": [30, 10, 180, 40], "text": "[PHONE_1]", "pad_x": False}]])
+        self.assertEqual((scan.summary()["covered"], scan.reasons), ({"word": 1}, {}))
+
+    def test_a_vlm_value_is_mapped_to_its_ocr_word_even_when_ocr_dropped_marks(self):
+        image = png("vlm-word")
+        self.fake.set(image, [("Lch hn ngày mai", 1.0, [10, 10, 400, 40], True), ("Gp ch Lan lúc 9 gi", 0.999, [10, 50, 400, 80], True)],
+                      vlm=vlm("Lịch hẹn ngày mai\nGặp chị Lan lúc 9 giờ"))
+        self.fake.set(PNG + b"redacted:" + image, [("Lch hn ngày mai", 1.0), ("Gp ch [PERSON_NAME_1] lúc 9 gi", 0.99)])
+        scan, results = self.scan(image)
+        self.assertEqual(results[0][0], "masked")
+        # "Lan" là ký tự 6..9 của dòng OCR thứ hai: khung từ 60..110, nới tới hết khoảng trắng hai bên.
+        self.assertEqual(self.fake.redactions, [[{"box": [60, 50, 110, 80], "text": "[PERSON_NAME_1]", "pad_x": False}]])
+
+    def test_word_masking_falls_back_to_the_whole_line_when_the_check_still_finds_data(self):
+        image, check_fails = png("still-visible"), png("check-error")
+        for target, after in ((image, [("電話 090-4821-3307", 0.99)]), (check_fails, None)):
+            with self.subTest(after=after):
+                self.fake.set(target, [("電話 090-4821-3307 まで", 0.99, [10, 10, 400, 40], True)])
+                if after:
+                    self.fake.set(PNG + b"redacted:" + target, after)
+                self.fake.reset()
+                scan, results = self.scan(target)
+                self.assertEqual(results[0][0], "masked")
+                self.assertEqual(self.fake.calls, ["ocr", "redact", "ocr", "redact"])
+                self.assertEqual([b["box"] for b in self.fake.redactions[1]], [[10, 10, 400, 40]])
+                self.assertEqual((scan.reasons, scan.summary()["covered"]), ({"word_fallback": 1}, {"line": 1}))
+
+    def test_the_check_ignores_new_ner_names_but_not_what_is_left_of_a_covered_one(self):
+        class StubNer:  # NER giả: các từ trong `names` là tên người
+            enabled, names = True, set()
+
+            def entities(self, text):
+                return "stub-ner", [(m.start(), m.end(), "PERSON_NAME", 0.9) for name in self.names
+                                    for m in re.finditer(re.escape(name), text)], False
+
+        saved, detector.NER = detector.NER, StubNer()
+        self.addCleanup(setattr, detector, "NER", saved)
+        for left, fallback in (("担当 [PERSON_NAME_1] まで", False), ("担当 [PERSON_NAME_1] 一郎 まで", True)):
+            with self.subTest(left=left):
+                image = png(left)
+                detector.NER.names = {"田中一郎"}
+                self.fake.set(image, [("担当 田中一郎 まで", 0.99, [10, 10, 400, 40], True)])
+                self.fake.set(PNG + b"redacted:" + image, [(left, 0.99)])
+                detector.NER.names = {"田中一郎", "担当", "一郎"}  # lần kiểm tra lại: "担当" là tên mới, "一郎" là phần còn lại
+                original = ImageScan._scan
+
+                def scan_once(scan, img, text, field, unit):
+                    detector.NER.names = {"田中一郎"}  # lần quét đầu chỉ thấy tên thật
+                    try:
+                        return original(scan, img, text, field, unit)
+                    finally:
+                        detector.NER.names = {"田中一郎", "担当", "一郎"}
+
+                with mock.patch.object(ImageScan, "_scan", scan_once):
+                    scan, results = self.scan(image)
+                self.assertEqual(results[0][0], "masked")
+                self.assertEqual(scan.summary()["covered"], {"line": 1} if fallback else {"word": 1})
+
+    def test_data_seen_by_both_ocr_and_vlm_is_counted_once_per_place_on_the_image(self):
+        for lines, expected in ((["Call 0912 345 678"], 1), (["Call 0912 345 678", "Again 0912 345 678"], 2)):
+            with self.subTest(lines=len(lines)):
+                image = png(f"count-{len(lines)}")
+                self.fake.set(image, [(line, 0.99) for line in lines], vlm=vlm("\n".join(lines)))
+                scan, results = self.scan(image)
+                self.assertEqual(results[0][0], "masked")
+                self.assertEqual(scan.sess.masked, {"PHONE": expected})
+                phone = [f for f in scan.sess.findings if f["label"] == "PHONE"]
+                self.assertEqual(sum(f["count"] for f in phone), expected)
+                self.assertEqual({p.split("#")[1] for f in phone for p in f["fields"]} >= {"ocr"}, True)
 
     def test_block_labels_still_block_without_calling_the_vlm(self):
         image = png("card")

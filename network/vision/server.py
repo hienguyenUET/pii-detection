@@ -9,17 +9,23 @@ log chỉ có kích thước ảnh, số vùng, số ký tự và thời gian.
 
 POST /ocr  {"image": "<base64>"}
     -> {"model": "PP-OCRv6_small_det+PP-OCRv6_small_rec",
-        "regions": [{"text": "...", "score": 0.97, "box": [x0, y0, x1, y1]}]}
+        "regions": [{"text": "...", "score": 0.97, "box": [x0, y0, x1, y1],
+                     "words": [{"start": 0, "end": 3, "box": [x0, y0, x1, y1]}]}]}
     Mỗi vùng chữ small_det tìm thấy có một phần tử, kể cả vùng small_rec không ra chữ (text "", score 0, box null):
     proxy coi đó là vùng thiếu kết quả và gọi VLM. Proxy tự so điểm với detection.ocr_min_score của policy.json.
-    box là hình chữ nhật bao vùng chữ (pixel).
+    box là hình chữ nhật bao vùng chữ (pixel). words: từng từ (đoạn không có khoảng trắng) của text, start / end là
+    vị trí ký tự trong text, box chiều ngang nới tới điểm giữa khoảng trống với từ bên cạnh (mép vùng với từ đầu /
+    cuối), chiều dọc bằng cả vùng (xem words_of). null khi không dựng được chắc chắn.
 POST /vlm  {"image": "<base64>"}
     -> {"model": "Qwen/Qwen3.5-2B", "text": "<chữ chép lại>", "legible": true, "sensitive": false}
     VLM tắt (VISION_VLM_MODEL rỗng) -> 503; proxy coi ảnh là chưa kết luận.
-POST /redact {"image": "<base64>", "boxes": [{"box": [x0, y0, x1, y1], "text": "[PHONE_1] [PERSON_NAME_1]"}]}
+POST /redact {"image": "<base64>", "boxes": [{"box": [x0, y0, x1, y1], "text": "[PHONE_1] [PERSON_NAME_1]",
+                                              "pad_x": true}]}
     -> {"model": "pillow-redact", "image": "<base64 PNG>"}
-    Phủ mỗi ô (nới thêm 15% chiều cao để trùm cả dấu) bằng nền trắng viền đen và ghi placeholder lên đó. text chỉ
-    là placeholder (chữ ASCII), không phải chữ gốc. Ảnh ra là PNG, không giữ metadata của ảnh gốc.
+    Phủ mỗi ô (nới thêm 15% chiều cao để trùm cả dấu; pad_x false = không nới theo chiều ngang, dùng cho ô theo từ
+    mà proxy đã tính tới giữa khoảng trống) bằng nền trắng viền đen và ghi placeholder lên đó. Placeholder dài hơn ô
+    thì phần còn lại của dòng được đẩy sang phải (ảnh rộng thêm). text chỉ là placeholder (chữ ASCII), không phải chữ
+    gốc. Ảnh ra là PNG, không giữ metadata của ảnh gốc.
 GET /healthz -> {"ocr": "...", "vlm": "..." | null, "ready": true}
 
 Ảnh nhiều khung (GIF / WebP động) trả 422: OCR chỉ đọc khung đầu, các khung sau có thể chứa dữ liệu.
@@ -121,15 +127,117 @@ def decode(encoded) -> Image.Image:
 
 def ocr(image: Image.Image) -> list[dict]:
     with OCR_LOCK:
-        results = list(OCR.predict(np.ascontiguousarray(np.asarray(image)[:, :, ::-1])))  # PaddleOCR nhận BGR
+        results = list(OCR.predict(np.ascontiguousarray(np.asarray(image)[:, :, ::-1]),  # PaddleOCR nhận BGR
+                                   return_word_box=True))
     regions = []
     for result in results:
         texts, scores, polys = list(result["rec_texts"]), list(result["rec_scores"]), list(result["rec_polys"])
-        regions += [{"text": str(text), "score": round(min(max(float(score), 0.0), 1.0), 4),
-                     "box": bounding_box(poly, image)} for text, score, poly in zip(texts, scores, polys)]
+        pieces = list(result.get("text_word") or [None] * len(texts))
+        piece_boxes = list(result.get("text_word_boxes") or [None] * len(texts))
+        for text, score, poly, parts, part_boxes in zip(texts, scores, polys, pieces, piece_boxes):
+            box = bounding_box(poly, image)
+            regions.append({"text": str(text), "score": round(min(max(float(score), 0.0), 1.0), 4), "box": box,
+                            "words": words_of(str(text), parts, part_boxes, box, image)})
         # Vùng small_det thấy mà không có kết quả nhận dạng: vẫn báo cho proxy (vùng thiếu, không có toạ độ).
         regions += [{"text": "", "score": 0.0, "box": None}] * max(0, len(result["dt_polys"]) - len(texts))
     return regions
+
+
+def words_of(text: str, parts, part_boxes, box, image: Image.Image) -> list[dict] | None:
+    """Từ của một vùng chữ (xem POST /ocr). None khi không dựng được chắc chắn (proxy che cả vùng).
+
+    Từ = đoạn không có khoảng trắng của text; khung mực của từ = hợp khung các mảnh PaddleOCR chứa ký tự của nó. Một
+    mảnh chứa ký tự của nhiều từ (PaddleOCR có khi gộp: "Huy đông") được tách theo khoảng không có mực trên ảnh; tách
+    không được thì các từ đó gộp thành một (che rộng hơn, không che hụt). Khung trả về nới tới điểm giữa khoảng trống
+    với từ bên cạnh (mép vùng với từ đầu / cuối): khung ký tự chỉ là ước lượng (thử thật hụt 3-10 px) và chữ bị OCR làm
+    rơi ("ị" của "chị") nằm giữa hai khung."""
+    if box is None or not parts or part_boxes is None or len(parts) != len(part_boxes) or "".join(parts) != text:
+        return None
+    runs = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+    if not runs:
+        return None
+    word_of = {c: r for r, (a, b) in enumerate(runs) for c in range(a, b)}
+    parent = list(range(len(runs)))
+
+    def find(r):
+        while parent[r] != r:
+            r = parent[r]
+        return r
+
+    glyph: dict[int, list[int]] = {}  # từ -> [x0, x1] mực
+    at, ink, min_gap = 0, None, max(3, round((box[3] - box[1]) * 0.15))
+    for part, part_box in zip(parts, part_boxes):
+        rect = bounding_box(part_box, image)
+        if rect is None:
+            return None
+        words = sorted({word_of[at + k] for k, c in enumerate(part) if not c.isspace()})
+        at += len(part)
+        if not words:
+            continue
+        pieces = [(words[0], rect[0], rect[2])]
+        if len(words) > 1:
+            ink = ink_columns(image, box) if ink is None else ink
+            cuts = gap_cuts(ink, rect[0], rect[2], box[0], len(words) - 1, min_gap)
+            if cuts:
+                edges = [rect[0]] + [x for cut in cuts for x in cut] + [rect[2]]
+                pieces = [(r, edges[2 * k], edges[2 * k + 1]) for k, r in enumerate(words)]
+            else:
+                for r in words[1:]:
+                    parent[find(r)] = find(words[0])
+        for r, x0, x1 in pieces:
+            g = glyph.setdefault(r, [x0, x1])
+            g[0], g[1] = min(g[0], x0), max(g[1], x1)
+    units: list[list[int]] = []  # [đầu, cuối, x0, x1] của từ / nhóm từ gộp
+    for r, (a, b) in enumerate(runs):
+        g = glyph.get(r)
+        if g is None:
+            return None
+        if units and find(r) == find(r - 1):
+            unit = units[-1]
+            unit[1], unit[2], unit[3] = b, min(unit[2], g[0]), max(unit[3], g[1])
+        else:
+            units.append([a, b, g[0], g[1]])
+    if any(nxt[2] < cur[2] for cur, nxt in zip(units, units[1:])):
+        return None  # thứ tự khung không khớp thứ tự chữ
+    out = []
+    for k, (a, b, x0, x1) in enumerate(units):
+        left = box[0] if k == 0 else min(x0, (units[k - 1][3] + x0) // 2)
+        right = box[2] if k == len(units) - 1 else max(x1, (x1 + units[k + 1][2]) // 2)
+        out.append({"start": a, "end": b, "box": [max(box[0], left), box[1], min(box[2], right), box[3]]})
+    return out
+
+
+def ink_columns(image: Image.Image, box) -> np.ndarray | None:
+    """Cột nào của vùng chữ có mực (điểm tối hơn trung bình của sáng nhất và tối nhất); None nếu vùng gần như một
+    màu."""
+    band = np.asarray(image.convert("L").crop(tuple(box)), dtype=np.int16)
+    low, high = int(band.min()), int(band.max())
+    if high - low < 40:
+        return None
+    return (band < (low + high) // 2).any(axis=0)
+
+
+def gap_cuts(ink, x0: int, x1: int, left: int, n: int, min_gap: int) -> list[tuple[int, int]] | None:
+    """n khoảng không có mực rộng nhất bên trong [x0, x1) (không tính lề hai bên), mỗi khoảng rộng ít nhất `min_gap`
+    px (15% chiều cao dòng: khe giữa hai chữ cái hẹp hơn khoảng trắng giữa hai từ), theo thứ tự trái sang phải.
+    None khi không đủ."""
+    if ink is None:
+        return None
+    cols = ink[max(0, x0 - left):max(0, x1 - left)]
+    gaps, k = [], 0
+    while k < len(cols):
+        if cols[k]:
+            k += 1
+            continue
+        end = k
+        while end < len(cols) and not cols[end]:
+            end += 1
+        if k > 0 and end < len(cols) and end - k >= min_gap:
+            gaps.append((end - k, x0 + k, x0 + end))
+        k = end
+    if len(gaps) < n:
+        return None
+    return sorted((g0, g1) for _, g0, g1 in sorted(gaps, reverse=True)[:n])
 
 
 def bounding_box(poly, image: Image.Image) -> list[int] | None:
@@ -139,34 +247,66 @@ def bounding_box(poly, image: Image.Image) -> list[int] | None:
     return [x0, y0, x1, y1] if x0 < x1 and y0 < y1 else None
 
 
-def checked_boxes(boxes) -> list[tuple[list[int], str]]:
+def checked_boxes(boxes) -> list[tuple[list[int], str, bool]]:
     if not isinstance(boxes, list) or not 0 < len(boxes) <= MAX_BOXES:
         raise ValueError
     out = []
     for item in boxes:
         if not isinstance(item, dict):
             raise ValueError
-        box, text = item.get("box"), item.get("text")
+        box, text, pad_x = item.get("box"), item.get("text"), item.get("pad_x", True)
         if not (isinstance(box, list) and len(box) == 4 and all(isinstance(v, int) and v >= 0 for v in box)
-                and box[0] < box[2] and box[1] < box[3] and isinstance(text, str) and REDACT_TEXT.fullmatch(text)):
+                and box[0] < box[2] and box[1] < box[3] and isinstance(text, str) and REDACT_TEXT.fullmatch(text)
+                and isinstance(pad_x, bool)):
             raise ValueError
-        out.append((box, text))
+        out.append((box, text, pad_x))
     return out
 
 
-def redact(image: Image.Image, boxes: list[tuple[list[int], str]]) -> bytes:
-    out = image.copy()
-    draw = ImageDraw.Draw(out)
-    for (x0, y0, x1, y1), text in boxes:
+def redact(image: Image.Image, boxes: list[tuple[list[int], str, bool]]) -> bytes:
+    """Phủ ô trắng ghi placeholder lên từng ô. Placeholder dài hơn chữ bị che (tên ngắn) thì phần còn lại của dòng
+    được đẩy sang phải cho vừa (ảnh rộng thêm), không che lấn chữ bên cạnh. Các dòng có ô chồng nhau theo chiều dọc
+    (hai cột chữ cùng hàng) thì không đẩy được: nới ô sang hai bên, che cả chữ bên cạnh."""
+    measure = ImageDraw.Draw(image)
+    items = []  # [x0, y0, x1, y1, chữ, font, thiếu bao nhiêu px]
+    for (x0, y0, x1, y1), text, pad_x in boxes:
         pad = max(2, round((y1 - y0) * 0.15))
-        x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
-        x1, y1 = min(out.width, x1 + pad), min(out.height, y1 + pad)
-        draw.rectangle([x0, y0, x1 - 1, y1 - 1], fill="white", outline="black")
-        size = max(8, int((y1 - y0) * 0.6))
+        x0, y0 = max(0, x0 - pad * pad_x), max(0, y0 - pad)
+        x1, y1 = min(image.width, x1 + pad * pad_x), min(image.height, y1 + pad)
+        size, smallest = max(8, int((y1 - y0) * 0.6)), max(8, int((y1 - y0) * 0.45))
         font = ImageFont.load_default(size)
-        while size > 8 and draw.textlength(text, font=font) > x1 - x0 - 6:
+        while size > smallest and measure.textlength(text, font=font) > x1 - x0 - 6:
             size -= 1
             font = ImageFont.load_default(size)
+        items.append([x0, y0, x1, y1, text, font, max(0, int(measure.textlength(text, font=font)) + 6 - (x1 - x0))])
+    lines: dict[tuple[int, int], list] = {}
+    for item in items:
+        lines.setdefault((item[1], item[3]), []).append(item)
+    bands = sorted(lines)
+    can_shift = all(a[1] <= b[0] for a, b in zip(bands, bands[1:]))
+    extra = max((sum(item[6] for item in line) for line in lines.values()), default=0) if can_shift else 0
+    out = Image.new(image.mode, (image.width + extra, image.height), "white")
+    out.paste(image, (0, 0))
+    for (y0, y1), line in lines.items():
+        offset = 0
+        for item in sorted(line, key=lambda item: item[0]):
+            item[0] += offset
+            item[2] += offset
+            need = item[6]
+            if not need:
+                continue
+            if can_shift:  # đẩy phần bên phải của dòng sang phải `need` px
+                right = image.width + offset
+                if right > item[2]:
+                    out.paste(out.crop((item[2], y0, right, y1)), (item[2] + need, y0))
+                item[2] += need
+                offset += need
+            else:
+                left = min(item[0], need // 2)
+                item[0], item[2] = item[0] - left, min(out.width, item[2] + need - left)
+    draw = ImageDraw.Draw(out)
+    for x0, y0, x1, y1, text, font, _ in items:
+        draw.rectangle([x0, y0, x1 - 1, y1 - 1], fill="white", outline="black")
         draw.text((x0 + 3, (y0 + y1) / 2), text, fill="black", font=font, anchor="lm")
     buffer = io.BytesIO()
     out.save(buffer, "PNG")

@@ -21,7 +21,7 @@ flowchart LR
         AUTH{"Xác thực<br/>device token / service token"}
         PATH{"Path được phép?"}
         DET["Detect + mask<br/>dictionary + regex + rule tên + NER<br/>NER: span tự tìm cần điểm ≥ ner_min_score,<br/>ứng viên tên dự phòng che khi NER cũng thấy (mọi điểm)<br/>(ghi phương pháp, rule, điểm NER)"]
-        IMG["Quét + che ảnh base64 (images.py, cả lịch sử)<br/>OCR (chữ + toạ độ) -> detector + policy;<br/>OCR thiếu / rỗng / điểm < ocr_min_score /<br/>có chữ Latin -> VLM (GPU mps);<br/>dòng có dữ liệu -> phủ placeholder trên ảnh;<br/>block_labels / không định vị được -> chặn;<br/>chưa kết luận / lỗi -> allow_unscanned_files"]
+        IMG["Quét + che ảnh base64 (images.py, cả lịch sử)<br/>OCR (chữ + toạ độ) -> detector + policy;<br/>OCR thiếu / rỗng / điểm < ocr_min_score /<br/>có chữ Latin -> VLM (GPU mps);<br/>dữ liệu -> phủ placeholder theo từ<br/>(không chắc vị trí -> cả dòng), OCR đọc lại;<br/>block_labels / không định vị được -> chặn;<br/>chưa kết luận / lỗi -> allow_unscanned_files"]
         POL["Policy riêng từng phòng<br/>gửi nguyên văn / che / chặn,<br/>path được phép"]
         SWAP["Chọn bên theo path<br/>đổi sang API key<br/>của tổ chức"]
     end

@@ -29,8 +29,8 @@ Các việc để đưa demo gần với production hơn. Chưa làm; hiện pro
   - dựng trước bộ ảnh test Việt / Nhật và script đo (tỷ lệ bỏ lọt PII, CER, độ trễ), so với bản hiện tại;
   - nạp model mới qua `text_recognition_model_dir` trong `network/vision/server.py`; khi đủ tốt thì bỏ điều kiện "có chữ Latin -> VLM" (`images.has_latin`).
   - Phương án khác không cần train: PaddleOCR phát hiện vùng chữ + VietOCR nhận dạng dòng Latin (thêm model và dependency, chưa thử).
-- [ ] **Đo ngưỡng**: `ocr_min_score` (0.9), `REGION_MATCH` / `LINE_COVER` (0.6) của `images.py` chưa có benchmark.
-- [ ] **Che theo từng cụm chữ thay vì cả dòng**: hiện phủ cả vùng OCR (cả dòng) nên model mất ngữ cảnh của dòng đó.
+- [ ] **Đo ngưỡng**: `ocr_min_score` (0.9), `REGION_MATCH` / `LINE_COVER` (0.6), `WORD_MATCH` (0.5) của `images.py` và khoảng trắng tối thiểu 15% chiều cao dòng của `network/vision/server.py` chưa có benchmark.
+- [ ] **Kiểm tra lại ảnh đã che bằng VLM**: hiện chỉ OCR đọc lại sau khi che theo từ, nên không bắt được chữ có dấu OCR đọc sai (thêm 2,5–6 s mỗi ảnh nếu dùng VLM).
 
 ## Demo
 
