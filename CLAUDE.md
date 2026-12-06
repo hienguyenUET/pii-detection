@@ -16,7 +16,7 @@ Three parts, started separately:
 Paths below are relative to the folder that owns them (`proxy/...` is in `network/`; `data/`, `mdm/`, `web/`, `client/` are in `backend/`). Run `uv` commands from that folder.
 - `docker-compose.yml` (repo root): isolated test environment, see "Docker" below.
 
-README.md, code comments, user-facing messages and audit `reason` strings are in Vietnamese; keep new ones in Vietnamese to match. `flow.mmd` is the architecture diagram (solid edges = implemented, dashed = recommended/not implemented); update it when the flow changes.
+README.md, code comments, user-facing messages and audit `reason` strings are in Vietnamese; keep new ones in Vietnamese to match. Diagrams live in `diagrams/`: `flow.mmd` is the detailed architecture diagram (solid edges = implemented, dashed = recommended/not implemented), `overview.mmd` the high-level one (one box per service with its model); update them when the flow, a service or a model changes.
 
 ## Commands
 

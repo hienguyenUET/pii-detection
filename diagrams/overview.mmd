@@ -1,0 +1,45 @@
+%% Tổng quan (high level): mỗi khung là một service, kèm model tương ứng.
+%% Câu trả lời stream về theo đường ngược lại. Chi tiết: xem flow.mmd.
+flowchart LR
+    subgraph Clients["Người dùng"]
+        UI["UI"]
+        LAPTOP["Laptop MDM"]
+    end
+
+    BE["Backend"]
+    DATA[("Dữ liệu công ty")]
+
+    subgraph Network["Network"]
+        subgraph Proxy["Reverse proxy"]
+            AUTH["Xác thực"]
+            subgraph Detector["Detector"]
+                DICT["Dictionary"]
+                RGX["Regex<br/>mẫu cố định + tên người"]
+                NER["NER<br/>gliner2.5-multi-v1"]
+            end
+            ROUTE["Router + API key tổ chức"]
+            LOGS[("Audit + trace")]
+        end
+        FW["Firewall"]
+    end
+
+    subgraph Providers["AI provider"]
+        ANT["Anthropic<br/>Claude Opus 5.5 · Claude Sonnet 4.6"]
+        OAI["OpenAI<br/>GPT-5.5 · GPT-5.4 mini"]
+    end
+
+    WEBNET["Web được phép"]
+
+    UI --> BE
+    BE --> AUTH
+    LAPTOP --> AUTH
+    AUTH --> DICT
+    DATA --> DICT
+    DICT --> RGX
+    RGX --> NER
+    NER -->|"đã che"| ROUTE
+    ROUTE --> ANT
+    ROUTE --> OAI
+    ROUTE --> LOGS
+    LAPTOP --> FW
+    FW --> WEBNET
