@@ -71,6 +71,8 @@ services:
       PROXY_DATA_DIR: /srv/data
       PROXY_DEVICES_FILE: /srv/mdm/devices.json
       PROXY_NER_URL: http://ner:8090  # NER lỗi / không trả lời -> proxy chặn request (fail closed)
+      # OCR / VLM lỗi -> ảnh chưa kết luận, allow_unscanned_files của phòng ban quyết định (không coi là ảnh sạch)
+      PROXY_VISION_URL: http://vision:8091
     volumes:
       - ./backend/data:/srv/data:ro  # từ điển che + bảng users của backend, proxy chỉ đọc
       - ./network/logs:/app/logs
@@ -85,9 +87,11 @@ services:
           create_host_path: false  # chưa chạy init -> báo lỗi thay vì tạo thư mục rỗng
     ports:
       - "127.0.0.1:8080:8080"  # để gọi thử từ máy host
-    networks: [egress, office, ner]
+    networks: [egress, office, ner, vision]
     depends_on:
       ner:
+        condition: service_healthy
+      vision:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8080/', method='HEAD'), timeout=2)"]
@@ -110,6 +114,20 @@ services:
       timeout: 3s
       retries: 10
       start_period: 120s  # nạp model mất vài chục giây
+
+  vision:  # nhận ảnh CHƯA quét: chỉ proxy thấy được service này, và nó không ra được internet
+    build: ./network/vision
+    image: pii-detection-vision:local
+    environment:
+      VISION_HOST: 0.0.0.0
+      VISION_PORT: "8091"
+    networks: [vision]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u, json; assert json.load(u.urlopen('http://127.0.0.1:8091/healthz', timeout=2))['ready']"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 300s  # nạp PaddleOCR + Qwen3.5-2B (khoảng 4,5 GB) trên CPU
 
   firewall:
     build: ./network
@@ -257,3 +275,5 @@ networks:
   public: {}  # chỉ frontend, để publish cổng 3000
   ner:
     internal: true  # proxy <-> service NER
+  vision:
+    internal: true  # proxy <-> service OCR / VLM

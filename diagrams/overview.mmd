@@ -18,10 +18,11 @@ flowchart LR
                 RGX["Regex<br/>mẫu cố định + tên người"]
                 NER["NER<br/>gliner2.5-multi-v1"]
             end
+            IMG["Quét ảnh<br/>OCR PP-OCRv6 Small · VLM Qwen3.5-2B"]
             ROUTE["Router + API key tổ chức"]
             LOGS[("Audit + trace")]
         end
-        FW["Firewall"]
+        FW["Firewall<br/>luật tên miền"]
     end
 
     subgraph Providers["AI provider"]
@@ -29,7 +30,7 @@ flowchart LR
         OAI["OpenAI<br/>GPT-5.5 · GPT-5.4 mini"]
     end
 
-    WEBNET["Web được phép"]
+    WEBNET["Internet"]
 
     UI --> BE
     BE --> AUTH
@@ -39,9 +40,10 @@ flowchart LR
     DATA --> DICT
     DICT --> RGX
     RGX --> NER
-    NER -->|"đã che"| ROUTE
+    NER -->|"đã che"| IMG
+    IMG -->|"ảnh sạch / theo policy"| ROUTE
     ROUTE --> ANT
     ROUTE --> OAI
     ROUTE --> LOGS
     LAPTOP --> FW
-    FW --> WEBNET
+    FW -->|"trang được phép"| WEBNET

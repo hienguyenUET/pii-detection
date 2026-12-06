@@ -21,7 +21,7 @@ Ba phần khởi tạo riêng: proxy và firewall (`network/`), web backend (`ba
 ```
 
 ```
-docker-compose.yml       môi trường cách ly: proxy, NER, firewall, backend, frontend + 11 laptop giả lập
+docker-compose.yml       môi trường cách ly: proxy, NER, vision (OCR / VLM), firewall, backend, frontend + 11 laptop giả lập
 
 network/                 proxy và firewall, chỉ dùng thư viện chuẩn; là phần duy nhất ra được internet (chỉ proxy giữ key tổ chức)
   proxy/reverse_proxy.py   reverse proxy: xác thực, policy, che, đổi key, audit log, trace
@@ -29,6 +29,8 @@ network/                 proxy và firewall, chỉ dùng thư viện chuẩn; l�
   proxy/names.py           ứng viên tên người: rule chung (regex + ngữ cảnh, không chấm điểm), không cần tên có trong data
   proxy/rules/             rule tuỳ chỉnh, sửa là có hiệu lực: regex.json, names.json, dictionary.json (rules_loader.py nạp)
   proxy/ner_client.py      gọi service NER (chỉ thư viện chuẩn), cache theo hash
+  proxy/images.py          quét ảnh base64 trong body (cả lịch sử): OCR -> detector, VLM khi OCR chưa đủ căn cứ
+  proxy/vision_client.py   gọi service vision (chỉ thư viện chuẩn, chỉ địa chỉ nội bộ), cache theo hash ảnh
   proxy/traces.py          kho trace cho trang Traces của web (logs/traces.db)
   proxy/policy.json        bộ policy riêng cho từng phòng ban
   proxy/models.json        model của giao diện web và các mức effort
@@ -41,6 +43,8 @@ network/                 proxy và firewall, chỉ dùng thư viện chuẩn; l�
   Dockerfile, pyproject.toml
   ner/                     service NER riêng (uv project + Dockerfile riêng, dùng gliner2 + torch): nhận chữ chưa che,
                            trả vị trí tên người / địa chỉ kèm điểm; chỉ proxy gọi được
+  vision/                  service quét ảnh riêng (uv project + Dockerfile riêng): OCR PaddleOCR PP-OCRv6 Small
+                           (small_det + small_rec) và VLM Qwen/Qwen3.5-2B; nhận ảnh chưa quét, chỉ proxy gọi được
 
 backend/                 web API, dữ liệu, MDM giả lập, laptop giả lập (proxy chỉ đọc data/ và mdm/devices.json)
   web/app.py               web API: đăng nhập, quản lý người dùng, chat (gọi proxy qua HTTP, không giữ key)
@@ -102,6 +106,11 @@ uv run proxy                     # hoặc thử không key: PROXY_DRY_RUN=1 ORG_
 cd network/ner
 uv run server.py
 
+# Tuỳ chọn: service quét ảnh (cổng 8091). Lần đầu tải PP-OCRv6 small_det + small_rec và Qwen3.5-2B (~4,5 GB).
+# Rồi chạy proxy với PROXY_VISION_URL=http://127.0.0.1:8091. VISION_VLM_MODEL= (rỗng) để chỉ chạy OCR.
+cd network/vision
+uv run server.py
+
 # Tuỳ chọn: firewall (cổng 3128), luật trong network/firewall/rules.json
 cd network
 uv run firewall
@@ -152,19 +161,20 @@ docker compose down
 
 | Service | Mạng | Có gì |
 |---|---|---|
-| `proxy` | `egress` + `office` + `ner` | key tổ chức (`network/.env`), `devices.json` (chỉ hash), `policy.json`, `models.json`, data (chỉ đọc) |
+| `proxy` | `egress` + `office` + `ner` + `vision` | key tổ chức (`network/.env`), `devices.json` (chỉ hash), `policy.json`, `models.json`, data (chỉ đọc) |
 | `ner` | chỉ `ner` (internal) | model NER nằm sẵn trong image (tải lúc build); nhận chữ chưa che nên chỉ proxy thấy, không ra internet, không ghi chữ ra log |
+| `vision` | chỉ `vision` (internal) | PP-OCRv6 small_det + small_rec và Qwen3.5-2B nằm sẵn trong image (tải lúc build); nhận ảnh chưa quét nên chỉ proxy thấy, không ra internet, không ghi ảnh hay chữ đọc được ra log |
 | `firewall` | `egress` + `office` | `firewall/rules.json` (chỉ đọc); không giữ key hay token nào |
 | `backend` | `office` + `web` | service token (`backend/mdm/tokens/web.token`), data (ghi được, để quản lý tài khoản); không có key tổ chức |
 | `frontend` | `web` + `public` | chỉ file tĩnh đã build; cổng 127.0.0.1:3000 trên host |
 | `hr1`..`hr2`, `it1`..`it5`, `sales1`..`sales4` (mỗi người một laptop, tên = tài khoản) | chỉ `office`, ra web qua `firewall` (`HTTP_PROXY` / `HTTPS_PROXY`) | chỉ token của chính máy đó (`backend/mdm/tokens/<máy>.token`), data (chỉ đọc) cho `/sql`, `/csv` |
 | `init` | không có mạng | ghi `company.db` (nếu chưa có), `devices.json`, token |
 
-Mạng `office`, `web` và `ner` là `internal`: không có internet. Lần đầu `docker compose up` build image NER (tải torch bản CPU và model, vài phút, image vài GB); proxy chờ NER sẵn sàng rồi mới chạy. Laptop chỉ gọi được `proxy` (AI) và `firewall` (web), backend chỉ dùng `proxy` (frontend không thấy proxy). `public` chỉ để mở cổng 3000 cho trình duyệt trên host. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. Ba phòng chung một mạng: proxy biết phòng ban qua device token chứ không qua IP, và audit log ghi tài khoản (`username`) của máy gửi prompt. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.
+Mạng `office`, `web`, `ner` và `vision` là `internal`: không có internet. Lần đầu `docker compose up` build image NER (tải torch bản CPU và model, vài phút, image vài GB) và image vision (Paddle, torch CPU, model OCR và Qwen3.5-2B; image nhiều GB, chưa đo); proxy chờ cả hai sẵn sàng rồi mới chạy. Laptop chỉ gọi được `proxy` (AI) và `firewall` (web), backend chỉ dùng `proxy` (frontend không thấy proxy). `public` chỉ để mở cổng 3000 cho trình duyệt trên host. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. Ba phòng chung một mạng: proxy biết phòng ban qua device token chứ không qua IP, và audit log ghi tài khoản (`username`) của máy gửi prompt. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.
 
 Thử riêng bộ detector (trong `network/`): `uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"`
 
-Proxy tự đọc `network/.env` khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run proxy`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `PROXY_DATA_DIR` (mặc định `../backend/data`), `PROXY_DEVICES_FILE` (mặc định `../backend/mdm/devices.json`), `PROXY_AUDIT_LOG` (mặc định `network/logs/audit.jsonl`), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run), `PROXY_TRACE_DB` (mặc định `network/logs/traces.db`), `PROXY_TRACE_KEEP` (số trace giữ lại, mặc định 2000, `0` = tắt trace), `PROXY_RULES_DIR` (mặc định `network/proxy/rules`), `PROXY_NER_URL` (service NER, bỏ trống = tắt NER), `PROXY_NER_TIMEOUT` (giây, mặc định 30). Service NER: `NER_HOST` (127.0.0.1), `NER_PORT` (8090), `NER_MODEL` (`fastino/gliner2.5-multi-v1`), `NER_MIN_SCORE` (0.3), `NER_MAX_CHARS` (200000 ký tự mỗi request).
+Proxy tự đọc `network/.env` khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run proxy`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `PROXY_DATA_DIR` (mặc định `../backend/data`), `PROXY_DEVICES_FILE` (mặc định `../backend/mdm/devices.json`), `PROXY_AUDIT_LOG` (mặc định `network/logs/audit.jsonl`), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run), `PROXY_TRACE_DB` (mặc định `network/logs/traces.db`), `PROXY_TRACE_KEEP` (số trace giữ lại, mặc định 2000, `0` = tắt trace), `PROXY_RULES_DIR` (mặc định `network/proxy/rules`), `PROXY_NER_URL` (service NER, bỏ trống = tắt NER), `PROXY_NER_TIMEOUT` (giây, mặc định 30), `PROXY_VISION_URL` (service quét ảnh, bỏ trống = không quét ảnh; host phải là địa chỉ nội bộ), `PROXY_VISION_TIMEOUT` (giây, mặc định 120). Service NER: `NER_HOST` (127.0.0.1), `NER_PORT` (8090), `NER_MODEL` (`fastino/gliner2.5-multi-v1`), `NER_MIN_SCORE` (0.3), `NER_MAX_CHARS` (200000 ký tự mỗi request). Service vision: `VISION_HOST` (127.0.0.1), `VISION_PORT` (8091), `VISION_OCR_DET` (`PP-OCRv6_small_det`), `VISION_OCR_REC` (`PP-OCRv6_small_rec`), `VISION_VLM_MODEL` (`Qwen/Qwen3.5-2B`, rỗng = tắt VLM), `VISION_VLM_MAX_TOKENS` (2048), `VISION_DEVICE` (`auto`: GPU của Mac `mps`, rồi CUDA, rồi CPU; PaddleOCR luôn chạy CPU), `VISION_MAX_BYTES` (16 MiB), `VISION_MAX_PIXELS` (40 triệu).
 
 ## Web backend và proxy
 
@@ -183,7 +193,8 @@ Mỗi lượt chat, giao diện chỉ gửi câu hỏi mới và id hội thoạ
 Nút kẹp giấy trong ô soạn (hoặc kéo thả, dán) đính kèm tối đa 5 tệp mỗi câu hỏi: 10 MB mỗi tệp, 20 MB tổng. Backend nhận loại tệp theo nội dung, không theo tên:
 
 - **Tệp chữ** (UTF-8: `.txt`, `.csv`, `.md`, `.json`, code…, tối đa 2 MB): gửi lên provider như một khối chữ, proxy che như câu hỏi. Giao diện hiện tên gốc và link tải trả tệp gốc.
-- **Ảnh** (PNG, JPEG, GIF, WebP) và **PDF**: gửi nguyên (base64). Proxy **không** quét được nên dữ liệu trong đó không bị che; ô soạn hiện cảnh báo, và policy `allow_unscanned_files` quyết định phòng nào được gửi.
+- **Ảnh** (PNG, JPEG, GIF, WebP): gửi nguyên (base64). Khi bật service vision, proxy đọc chữ trong ảnh (xem mục Phát hiện, phần Ảnh): có dữ liệu phải che thì chặn cả request, vì proxy không che được ảnh; ảnh chưa đọc chắc theo `allow_unscanned_files`. Không bật thì ảnh không được quét, như PDF.
+- **PDF**: gửi nguyên (base64). Proxy **không** quét được nên dữ liệu trong đó không bị che; ô soạn hiện cảnh báo, và policy `allow_unscanned_files` quyết định phòng nào được gửi.
 - Loại khác (Word, Excel, zip…) bị từ chối (415).
 
 Mỗi tệp đi kèm một khối chữ `Tệp đính kèm: <tên>` để proxy che cả tên tệp; câu hỏi nằm sau các tệp. Bảng `attachments` lưu tên và tệp gốc cùng tên đã che và nội dung chữ đã che. Ở các lượt sau, backend gửi lại cả tệp của các câu cũ (giống lịch sử chữ), nên hội thoại có nhiều ảnh / PDF sẽ làm request lớn dần và có thể vượt giới hạn của provider. `event: dept.masked` chứa mọi khối chữ đã che của câu hỏi cuối (`texts`) theo đúng thứ tự backend dựng.
@@ -232,6 +243,13 @@ Proxy bỏ credential của client (`x-api-key`, `Authorization`, `OpenAI-Organi
 
    Đã thử hai model trên câu tiếng Việt / Nhật: `gliner2.5-multi-v1` và `gliner2-privacy-filter-PII-multi` đều bắt được `anh Hiển`, `chị Lan`, `太郎`, `山田太郎`, nhưng bản `2.5-multi` bắt thêm địa chỉ (`25 Lý Thường Kiệt`, `東京都港区六本木1-1`) và không nhận nhầm `Hà Lan`. Model card của bản PII chỉ ghi 7 ngôn ngữ châu Âu. Khoảng 40–60 ms mỗi câu ngắn trên CPU (Apple Silicon). Chữ Nhật được tách thành từng ký tự, chữ Latin / tiếng Việt giữ nguyên từ (splitter `char` có sẵn của gliner2 cắt `Mở` thành `M` + `ở`).
 
+5. **Ảnh** (`proxy/images.py`, service `network/vision`): bật khi đặt `PROXY_VISION_URL`. Mọi ảnh base64 trong các trường được che (`image` của Anthropic, `input_image` của Responses, `image_url` của Chat Completions, cả ảnh của các lượt cũ trong lịch sử) được quét trước khi gửi. Proxy không sửa được ảnh, nên mỗi ảnh chỉ có ba kết quả:
+   - OCR (`PP-OCRv6_small_det` + `PP-OCRv6_small_rec`) đọc chữ, rồi chữ đó qua đúng detector và policy ở trên (dictionary, regex, tên, NER). Có nhãn phải che (không thuộc `allow_labels`) hoặc nhãn thuộc `block_labels` thì **chặn cả request** (403) ngay, không gọi VLM, không quét các ảnh sau. Chữ của vùng điểm thấp cũng được quét.
+   - Không có gì phải che: ảnh được gửi nếu OCR đọc chắc, tức là có vùng chữ, không vùng nào rỗng / thiếu kết quả, mọi vùng có điểm `>= ocr_min_score`, và chữ không có dấu tiếng Việt. Không thì gọi VLM nội bộ `Qwen/Qwen3.5-2B`: nó chép lại chữ (bản chép lại qua detector, có nhãn phải che thì chặn) và cho biết đọc được hết chưa (`legible`), có phải giấy tờ / thẻ / ảnh người không (`sensitive`). Đọc hết và không nhạy cảm thì ảnh được gửi.
+   - Còn lại là **chưa kết luận**: VLM đọc không rõ hoặc thấy giấy tờ nhạy cảm, OCR / VLM lỗi, quá `PROXY_VISION_TIMEOUT` hay trả sai định dạng, service tắt VLM, ảnh không giải mã được hoặc là ảnh nhiều khung (GIF động). Ảnh chưa kết luận tính như tệp không quét được: `allow_unscanned_files` quyết định. Lỗi scanner không bao giờ được coi là ảnh sạch.
+
+   Ảnh chưa che chỉ được gửi tới địa chỉ nội bộ: host của `PROXY_VISION_URL` phân giải ra IP công khai thì proxy không gửi (ảnh thành chưa kết luận). Kết quả OCR / VLM được cache trong RAM của proxy theo sha256 của ảnh, nên ảnh trong lịch sử không phải chạy model lại; lỗi không được cache. Chữ đọc từ ảnh không vào audit, trace hay log của proxy và service: audit có `images` (số ảnh sạch / bị chặn / chưa kết luận, lý do, số lần gọi OCR / VLM / cache, thời gian, model), trace có span `images` và các phát hiện với trường kết thúc bằng `#ocr` / `#vlm` (`input[4].content[1]#ocr`). Có dấu tiếng Việt là phải qua VLM vì PP-OCRv6 Small hay rơi dấu mà điểm vẫn cao: chạy thật, `Gọi chị Lan` thành `Goi ch Lan` với điểm 0,996, nên tên lọt detector. Ngưỡng `ocr_min_score` mặc định 0.9 là giá trị tạm, **chưa có benchmark** trên ảnh Việt / Nhật (xem `REPORT-NER-VLM.md`). Test (không cần model): `uv run python -m unittest proxy.test_images`.
+
 Mỗi lớp chỉ thấy phần chữ chưa được lớp trước xử lý: giá trị đã che hay được `allow_labels` cho gửi nguyên văn không bị lớp sau quét lại (Sale gửi nguyên `Nguyễn Văn An` thì lớp tên không che lại thành `PERSON_NAME`).
 
 Mỗi lần phát hiện được ghi lại cho trace: nhãn, phương pháp (`dictionary` / `regex` / `ner`), rule (`customers.full_name`, tên regex như `phone_vn`, `credit_card_luhn`, `name_latin`, `name_jp_honorific`, `name_honorific`, `name_jp_honorific`, hoặc tên model NER), confidence của model (`score`, chỉ với NER), placeholder, trường JSON chứa nó (`messages[0].content`) và khoá bản ghi với dictionary (`customers:KH001`). Không ghi giá trị gốc.
@@ -256,10 +274,10 @@ Nhãn mới (ví dụ `EMPLOYEE_ID`, `PROJECT_NAME`) dùng được ngay trong `
 
 - `allow_labels`: nhãn được gửi nguyên văn.
 - `block_labels`: gặp nhãn này là chặn cả request (403), không gửi gì đi.
-- `allow_unscanned_files`: `true` thì được gửi ảnh, PDF, tệp (base64 / URL / file id) mà proxy không quét được nên không che. Thiếu hoặc `false` thì request có tệp như vậy bị chặn (403), kể cả tệp nằm trong lịch sử. HR, IT, Sale đang để `true`, `default` để `false`. Tệp chữ đính kèm trên web không tính, vì được gửi như chữ và che như câu hỏi.
+- `allow_unscanned_files`: `true` thì được gửi ảnh, PDF, tệp (base64 / URL / file id) mà proxy không quét được nên không che. Thiếu hoặc `false` thì request có tệp như vậy bị chặn (403), kể cả tệp nằm trong lịch sử. HR, IT, Sale đang để `true`, `default` để `false`. Tệp chữ đính kèm trên web không tính, vì được gửi như chữ và che như câu hỏi. Khi bật quét ảnh, ảnh đã đọc chắc mà không có gì phải che cũng không tính; ảnh chưa kết luận thì vẫn tính. Phòng không được gửi tệp không quét được mà request có PDF / tệp khác thì proxy chặn luôn, không quét ảnh.
 - `allowed_paths`: path phòng đó được gọi tới proxy (`/v1/...` là Anthropic, `/openai/v1/...` là OpenAI). Bỏ hết path của một bên là phòng đó không dùng được bên đó.
 - Nhãn không nằm trong hai danh sách trên thì bị che. Phòng không có trong file dùng bộ `default`.
-- `detection` (dùng chung mọi phòng): `ner_min_score` (0.5), ngưỡng confidence của model NER, xem mục Phát hiện. Giá trị sai hoặc khoá lạ (kể cả `name_mask_score` / `name_review_score` cũ) thì mọi request bị chặn (500). Confidence của từng phát hiện NER, số ứng viên tên che theo rule / che vì chưa bật NER / che vì NER cũng thấy / không che vì NER không thấy (`name_candidates`: `masked`, `masked_without_ner`, `masked_with_ner`, `rejected_by_ner`), số đoạn NER đã chạy / lấy từ cache (`ner`) có trong trace, để chỉnh ngưỡng.
+- `detection` (dùng chung mọi phòng): `ner_min_score` (0.5), ngưỡng confidence của model NER, và `ocr_min_score` (0.9, chưa có benchmark), điểm nhận dạng tối thiểu của mỗi vùng chữ OCR trước khi phải gọi VLM; xem mục Phát hiện. Giá trị sai hoặc khoá lạ (kể cả `name_mask_score` / `name_review_score` cũ) thì mọi request bị chặn (500). Confidence của từng phát hiện NER, số ứng viên tên che theo rule / che vì chưa bật NER / che vì NER cũng thấy / không che vì NER không thấy (`name_candidates`: `masked`, `masked_without_ner`, `masked_with_ner`, `rejected_by_ner`), số đoạn NER đã chạy / lấy từ cache (`ner`) có trong trace, để chỉnh ngưỡng.
 - Tên người không có trong data mang nhãn `PERSON_NAME`, khác `CUSTOMER_NAME`: Sale cho gửi tên khách trong data nhưng `anh Hiển` vẫn bị che. Muốn cho gửi thì thêm `PERSON_NAME` vào `allow_labels`.
 
 | Phòng | Gửi nguyên văn | Chặn cả request | Path |
@@ -319,7 +337,7 @@ Giới hạn: firewall không giải mã HTTPS, chỉ thấy tên miền trong `
 
 ## Audit log
 
-Mỗi request một dòng JSON trong `network/logs/audit.jsonl`: thời gian, nguồn (`source`: `device` cho laptop, `web` cho giao diện), tài khoản (`username`: với laptop tra bảng `users` theo `device_id` của máy gửi, vì laptop không đăng nhập; với web là tài khoản đang đăng nhập do backend gửi kèm), máy (`device_id`, `null` với web), hội thoại (`conversation_id`: id trong lịch sử chat web, `null` với laptop), người, phòng ban, bên (`provider`: `anthropic` / `openai`), model, `masked` (nhãn → số lần che), `unscanned_files` (số ảnh / PDF / tệp gửi nguyên văn, cả trong lịch sử), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected` / `cancelled`) và lý do. Log không chứa token, và không chứa giá trị gốc nào ngoài các nhãn mà policy của phòng đó cho gửi nguyên văn (`allow_labels`, ví dụ tên khách với phòng Sale).
+Mỗi request một dòng JSON trong `network/logs/audit.jsonl`: thời gian, nguồn (`source`: `device` cho laptop, `web` cho giao diện), tài khoản (`username`: với laptop tra bảng `users` theo `device_id` của máy gửi, vì laptop không đăng nhập; với web là tài khoản đang đăng nhập do backend gửi kèm), máy (`device_id`, `null` với web), hội thoại (`conversation_id`: id trong lịch sử chat web, `null` với laptop), người, phòng ban, bên (`provider`: `anthropic` / `openai`), model, `masked` (nhãn → số lần che), `unscanned_files` (số ảnh / PDF / tệp gửi nguyên văn mà proxy chưa quét được, cả trong lịch sử), `images` (khi bật quét ảnh: kết quả và số lần gọi OCR / VLM, không có chữ đọc được), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected` / `cancelled`) và lý do. Log không chứa token, và không chứa giá trị gốc nào ngoài các nhãn mà policy của phòng đó cho gửi nguyên văn (`allow_labels`, ví dụ tên khách với phòng Sale).
 
 ## Trace request (trang Traces)
 
@@ -350,7 +368,8 @@ Trace nằm trong `network/logs/traces.db` (`network/proxy/traces.py`), giữ 20
 - Tên viết thường không có ngữ cảnh (`gửi cho hiển`) lọt: không phải ứng viên của regex, và NER cũng không bắt (đã thử). Tên tiếng Việt / romaji một từ không có xưng hô (`Hiển gọi chưa?`, `hôm nay Lan gửi`), tên Tây không có xưng hô (`Michael Johnson`) và tên Nhật không có kính ngữ chỉ NER bắt được. Không bật NER thì các trường hợp này lọt. Ngược lại, xưng hô đứng trước một từ viết hoa luôn bị coi là tên, kể cả khi NER bật (`em Google giúp` → che `Google`).
 - Regex tên bắt dư: tên đường mang tên người không có `đường` / số nhà đứng trước (`Trần Hưng Đạo`), tên công ty hai từ có họ Việt, quận / huyện (`Hoàn Kiếm`, khi chưa bật NER) có thể bị che thành `PERSON_NAME`. Tên nhân viên cũng bị che như tên khách.
 - Số tiền viết "1,25 tỷ" lọt.
-- File đính kèm dạng PDF/ảnh (base64) không được quét. Chỉ chặn được theo phòng ban (`allow_unscanned_files`). Word / Excel chưa được đọc thành chữ nên web từ chối.
+- File đính kèm dạng PDF không được quét; ảnh qua URL / file id cũng vậy. Chỉ chặn được theo phòng ban (`allow_unscanned_files`). Word / Excel chưa được đọc thành chữ nên web từ chối.
+- Quét ảnh chỉ dựa vào chữ: khuôn mặt, chữ ký, con dấu không có nhãn nào, chỉ VLM có thể báo `sensitive`. OCR đọc sai chữ số (`0`/`O`, `1`/`l`) hay mất dấu tiếng Việt thì regex / dictionary có thể trượt; một dòng OCR bỏ sót hoàn toàn vẫn có thể đi kèm các vùng điểm cao. Dòng bị rơi hết dấu mà ảnh không còn chữ có dấu nào khác thì không được chuyển cho VLM. `ocr_min_score` và tỷ lệ gọi VLM chưa được đo trên một bộ ảnh của dự án; mới thử vài ảnh giả trên Mac (Apple Silicon): OCR khoảng 0,2 s, Qwen3.5-2B khoảng 2,5–6 s trên GPU (`mps`), 54 s trên CPU, service dùng khoảng 4 GB RAM.
 - NER chạy trên mọi đoạn chữ mới của request (lịch sử đã có trong cache thì bỏ qua). Context dài (Claude Code gửi cả file, kết quả tool) sẽ chậm; chưa có giới hạn ký tự theo phòng ban hay bộ lọc trước NER. Service NER trả 413 khi một request quá `NER_MAX_CHARS`, và proxy chặn request đó.
 - Câu trả lời trả về vẫn chứa placeholder, proxy không đổi ngược lại thành giá trị thật.
 - Placeholder được đánh số theo thứ tự xuất hiện trong từng request, nên chỉ nhất quán giữa các lượt khi client gửi lại toàn bộ hội thoại (như `client/chat.py` và web backend). Đổi `allow_labels` của phòng ban giữa chừng có thể làm số của câu cũ khác với bản đã che đã lưu trong lịch sử web. Nếu dùng hội thoại lưu phía OpenAI (`previous_response_id`, `conversation`) thì `[CUSTOMER_NAME_1]` ở lượt mới có thể là người khác với lượt trước.

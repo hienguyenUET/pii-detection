@@ -1,0 +1,27 @@
+[project]
+name = "pii-vision"
+version = "0.1.0"
+description = "Service quét ảnh nội bộ cho proxy: OCR PaddleOCR PP-OCRv6 Small, VLM Qwen3.5-2B khi OCR chưa đủ căn cứ"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "paddleocr>=3.8,<4",
+    "paddlepaddle>=3.3,<4",
+    "transformers>=5,<6",
+    "torch",
+    "torchvision",
+    "pillow",
+    "numpy",
+]
+
+[tool.uv]
+package = false
+
+# Docker (Linux) chỉ cần torch bản CPU; bản mặc định trên PyPI kèm CUDA, nặng vài GB.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

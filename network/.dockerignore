@@ -6,3 +6,5 @@ logs/
 **/__pycache__/
 # Service NER có image riêng (ner/Dockerfile); .venv của nó rất nặng.
 ner/
+# Service OCR / VLM cũng có image riêng (vision/Dockerfile).
+vision/

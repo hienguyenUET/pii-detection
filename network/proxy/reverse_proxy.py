@@ -26,6 +26,9 @@ Luồng xử lý mỗi request:
      ban (detector.py: dictionary, regex, ứng viên tên; NER khi đặt PROXY_NER_URL, NER lỗi thì
      chặn); gặp nhãn trong block_labels thì chặn cả request. Request có body gửi tới path
      không có trong MASK_FIELDS bị chặn, vì proxy không biết phải che chỗ nào.
+     Ảnh base64 (cả ảnh trong lịch sử) được quét bằng OCR / VLM nội bộ khi đặt PROXY_VISION_URL (images.py):
+     chữ trong ảnh có nhãn phải che hoặc nhãn bị chặn -> chặn cả request (ảnh không che được); ảnh chưa kết
+     luận được và các tệp khác theo allow_unscanned_files.
   4. Thay credential bằng API key của tổ chức (bên tương ứng) rồi chuyển tiếp
      (stream SSE trả về nguyên vẹn). Riêng luồng chat SSE của web backend, proxy gửi trước một
      event dept.masked chứa câu hỏi cuối đã che, để backend lưu lịch sử và hiện bản đã che.
@@ -88,9 +91,10 @@ def load_env_file(path: Path) -> None:
 
 load_env_file(ENV_FILE)
 
-# Import sau khi nạp .env: traces, detector, rules_loader, ner_client đọc biến môi trường ngay lúc import
-# (PROXY_TRACE_DB, PROXY_DATA_DIR, PROXY_RULES_DIR, PROXY_NER_URL...). Import trước thì các biến chỉ đặt
+# Import sau khi nạp .env: traces, detector, rules_loader, ner_client, images đọc biến môi trường ngay lúc import
+# (PROXY_TRACE_DB, PROXY_DATA_DIR, PROXY_RULES_DIR, PROXY_NER_URL, PROXY_VISION_URL...). Import trước thì các biến chỉ đặt
 # trong .env bị bỏ qua, ví dụ NER luôn tắt khi chạy local.
+import images  # noqa: E402
 import traces  # noqa: E402
 from detector import Detector, MaskSession  # noqa: E402
 
@@ -665,7 +669,34 @@ class Handler(BaseHTTPRequestHandler):
                 self.trace_unsent(original, fields, blocked)
                 return self.reject(403, "permission_error",
                                    f"Phòng {department} không được gửi dữ liệu loại {', '.join(blocked)}", ctx)
-            if files and policy.get("allow_unscanned_files") is not True:  # thiếu khoá = chặn (fail closed)
+            allow_files = policy.get("allow_unscanned_files") is True  # thiếu khoá = chặn (fail closed)
+            found = ([image for field in fields for image in images.image_blocks(body.get(field), field)]
+                     if images.VISION.enabled else [])
+            # Còn PDF / tệp khác mà phòng không được gửi thì request đã đủ căn cứ chặn: không quét ảnh.
+            if found and (allow_files or len(found) == files):
+                image_span = self.begin("images", images=len(found))
+                try:
+                    scan = images.ImageScan(DETECTOR.session(policy.get("allow_labels", []), self.detection),
+                                            policy.get("block_labels", []))
+                    for image_path, data in found:
+                        if scan.check(image_path, data) == "blocked":
+                            break  # một ảnh bị chặn là cả request bị chặn: không quét / gọi VLM thêm
+                except Exception as e:  # lỗi detector trên chữ của ảnh -> không gửi đi (fail closed)
+                    ctx.update(masked=masked)
+                    return self.reject(500, "api_error", f"Lỗi detection trên ảnh, request bị chặn: {e}", ctx)
+                summary = scan.summary()
+                image_span["attributes"].update(summary)
+                self.trace["findings"] += scan.sess.findings
+                ctx.update(images=summary)
+                if scan.blocked_labels:
+                    ctx.update(masked=masked)
+                    self.trace_unsent(original, fields, sorted(scan.blocked_labels))
+                    labels = ", ".join(sorted(scan.blocked_labels))
+                    return self.reject(403, "permission_error",
+                                       f"Ảnh đính kèm có dữ liệu loại {labels} mà phòng {department} phải che hoặc "
+                                       "không được gửi; proxy không che được ảnh nên request bị chặn", ctx)
+                files -= scan.results["clean"]
+            if files and not allow_files:
                 ctx.update(masked=masked, unscanned_files=files)
                 self.trace_unsent(original, fields)
                 return self.reject(403, "permission_error",

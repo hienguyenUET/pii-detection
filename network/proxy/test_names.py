@@ -130,7 +130,7 @@ class NameCandidateTest(Base):
         self.assertEqual(dict(s.allowed), {"CUSTOMER_NAME": 1})
 
     def test_detection_config(self):
-        self.assertEqual(detection_config({"ner_min_score": 0.8}), {"ner_min_score": 0.8})
+        self.assertEqual(detection_config({"ner_min_score": 0.8}), {"ner_min_score": 0.8, "ocr_min_score": 0.9})
         with self.assertRaises(ValueError):
             detection_config({"ner_min_score": 2})
         with self.assertRaises(ValueError):

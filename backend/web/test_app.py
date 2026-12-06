@@ -21,7 +21,9 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'network'))
 from proxy import reverse_proxy as proxy  # noqa: E402
 import detector  # noqa: E402  (module proxy dùng: reverse_proxy thêm network/proxy vào sys.path)
+import images  # noqa: E402
 from ner_client import NerClient  # noqa: E402
+from vision_client import VisionClient  # noqa: E402
 from web import app as web  # noqa: E402
 from web import history  # noqa: E402
 from web.auth import USERS_SCHEMA, hash_password  # noqa: E402
@@ -102,6 +104,24 @@ class Upstream(BaseHTTPRequestHandler):
         pass
 
 
+class Vision(BaseHTTPRequestHandler):
+    """Service OCR / VLM giả: server.ocr / server.vlm = {bytes ảnh: payload}; ảnh không có -> 500 (lỗi scanner)."""
+
+    def do_POST(self):
+        kind = self.path.strip('/')
+        self.server.calls.append(kind)
+        image = base64.b64decode(json.loads(self.rfile.read(int(self.headers['Content-Length'])))['image'])
+        payload = getattr(self.server, kind).get(image)
+        data = json.dumps({'model': 'fake-' + kind, **payload} if payload else {'error': 'modelError'}).encode()
+        self.send_response(200 if payload else 500)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_):
+        pass
+
+
 class WebTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -119,6 +139,9 @@ class WebTests(unittest.TestCase):
         resources.enter_context(patch.object(proxy.traces, 'TRACE_DB', cls.tmp / 'traces.db'))
         # PROXY_NER_URL trong network/.env hoặc shell không được làm đổi kết quả test.
         resources.enter_context(patch.object(detector, 'NER', NerClient(None)))
+        # Tương tự PROXY_VISION_URL: mặc định không quét ảnh, test quét ảnh tự bật service giả.
+        resources.enter_context(patch.object(images, 'VISION', VisionClient(None)))
+        cls.vision = cls.start_server(resources, Vision)
         cls.proxy_server = cls.start_server(resources, proxy.Handler)
         resources.enter_context(patch.multiple(web, DB_FILE=cls.db, SERVICE_TOKEN_FILE=token_file,
                                                PROXY_URL=f'http://127.0.0.1:{cls.proxy_server.server_port}'))
@@ -154,6 +177,7 @@ class WebTests(unittest.TestCase):
         self.chat_db.unlink(missing_ok=True)
         history.ensure(self.chat_db)
         self.upstream.fail_stream = False
+        self.vision.ocr, self.vision.vlm, self.vision.calls = {}, {}, []
         web._attempts.clear()  # giới hạn 20 lần đăng nhập / phút / IP dùng chung cho cả bộ test
 
     def request(self, method, path, body=None, cookie='', *, csrf=True):
@@ -533,6 +557,97 @@ class WebTests(unittest.TestCase):
                                                 'attachments': [{'name': 'a.txt', 'data': b64('abc')}]})[0], 200)
         entries = [json.loads(line) for line in (self.tmp / 'audit.jsonl').read_text().splitlines()]
         self.assertEqual([entry.get('unscanned_files') for entry in entries[-2:]], [1, 0])
+
+    def scanning(self):
+        return patch.object(images, 'VISION', VisionClient(f'http://127.0.0.1:{self.vision.server_port}', timeout=5))
+
+    def audit_entries(self):
+        return [json.loads(line) for line in (self.tmp / 'audit.jsonl').read_text().splitlines()]
+
+    def test_images_are_scanned_before_forwarding_and_again_in_history(self):
+        clean, leaked = PNG + b'chart', PNG + b'contact'
+        self.vision.ocr[clean] = {'regions': [{'text': 'Q3 revenue chart', 'score': 0.99}]}
+        self.vision.ocr[leaked] = {'regions': [{'text': 'Gọi chị Lan 0912 345 678', 'score': 0.97},
+                                               {'text': 'mờ', 'score': 0.1}]}
+        cookie = self.login('hr1')
+        with self.scanning():
+            status, events = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Nhận xét biểu đồ',
+                                                'attachments': [{'name': 'chart.png', 'data': b64(clean)}]})
+            self.assertEqual(status, 200, events)
+            self.assertEqual(self.payload(events)['input'][-1]['content'][1]['image_url'],
+                             'data:image/png;base64,' + b64(clean))
+            entry = self.audit_entries()[-1]
+            self.assertEqual((entry['unscanned_files'], entry['images']['clean'], entry['images']['calls']),
+                             (0, 1, {'ocr': 1, 'cached': 0}))
+
+            # Lượt sau gửi lại ảnh cũ trong lịch sử: vẫn được quét (từ cache, không gọi lại service).
+            conversation = events[0]['conversation']['id']
+            status, events = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Tiếp', 'conversation_id': conversation})
+            self.assertEqual(status, 200, events)
+            self.assertEqual(self.audit_entries()[-1]['images']['calls'], {'ocr': 1, 'cached': 1})
+            self.assertEqual(self.vision.calls, ['ocr'])
+
+            # Ảnh có số điện thoại: chặn ngay ở OCR, không gọi VLM dù có vùng điểm thấp; không lưu câu hỏi.
+            status, error = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Gọi ai?', 'conversation_id': conversation,
+                                               'attachments': [{'name': 'contact.png', 'data': b64(leaked)}]})
+        self.assertEqual(status, 403, error)
+        self.assertIn('Ảnh đính kèm có dữ liệu loại PERSON_NAME, PHONE', error['error']['message'])
+        self.assertEqual(self.vision.calls, ['ocr', 'ocr'])
+        self.assertEqual(self.stored("SELECT count(*) FROM messages WHERE role = 'user'"), [(2,)])
+        entry = self.audit_entries()[-1]
+        self.assertEqual((entry['action'], entry['images']['blocked'], entry['images']['blocked_labels']),
+                         ('rejected', 1, ['PERSON_NAME', 'PHONE']))
+        with closing(sqlite3.connect(self.tmp / 'traces.db')) as db:
+            detail = db.execute('SELECT detail FROM traces WHERE id = ?', (entry['request_id'],)).fetchone()[0]
+        trace = json.loads(detail)
+        self.assertEqual([(f['label'], f['blocked'], list(f['fields'])) for f in trace['findings']],
+                         [('PHONE', True, ['input[4].content[1]#ocr']), ('PERSON_NAME', True, ['input[4].content[1]#ocr'])])
+        images_span = next(span for span in trace['spans'] if span['name'] == 'images')
+        self.assertEqual(images_span['attributes']['images'], 2)
+        # Chữ đọc từ ảnh không có trong audit hay trace.
+        for text in ((self.tmp / 'audit.jsonl').read_text(), detail):
+            self.assertNotIn('0912', text)
+            self.assertNotIn('chị Lan', text)
+
+    def test_history_image_with_data_blocks_the_request(self):
+        leaked = PNG + b'old-card'
+        self.vision.ocr[leaked] = {'regions': []}  # OCR không thấy chữ -> VLM
+        self.vision.vlm[leaked] = {'text': 'Thẻ 4111 1111 1111 1111', 'legible': True, 'sensitive': True}
+        body = {'model': 'gpt-5.5', 'input': [
+            {'role': 'user', 'content': [{'type': 'input_image', 'image_url': 'data:image/png;base64,' + b64(leaked)}]},
+            {'role': 'assistant', 'content': 'Đã xem.'},
+            {'role': 'user', 'content': 'Tóm tắt lại'}]}
+        with self.scanning():
+            status, data = web.call_proxy('POST', '/openai/v1/responses', json.dumps(body).encode(), 'it1',
+                                          {'Content-Type': 'application/json'})
+        self.assertEqual(status, 403, data)
+        self.assertIn('CREDIT_CARD', json.loads(data)['error']['message'])
+        self.assertEqual(self.vision.calls, ['ocr', 'vlm'])
+
+    def test_inconclusive_images_follow_policy_and_scanner_errors_are_not_clean(self):
+        unknown, blurry = PNG + b'scanner-error', PNG + b'blurry'
+        self.vision.ocr[blurry] = {'regions': [{'text': 'S? t? kh?n', 'score': 0.31}]}
+        self.vision.vlm[blurry] = {'text': '', 'legible': False, 'sensitive': False}
+        policy = json.loads(proxy.POLICY_FILE.read_text(encoding='utf-8'))
+        policy['departments']['HR']['allow_unscanned_files'] = False
+        strict = self.tmp / 'policy-strict-images.json'
+        strict.write_text(json.dumps(policy), encoding='utf-8')
+        cookie = self.login('hr1')
+        send = lambda image: self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Xem',
+                                                'attachments': [{'name': 'a.png', 'data': b64(image)}]})
+        with self.scanning():
+            with patch.object(proxy, 'POLICY_FILE', strict):
+                for image, reasons in ((unknown, {'ocr_error': 1}), (blurry, {'low_score': 1, 'vlm_unreadable': 1})):
+                    status, error = send(image)
+                    self.assertEqual(status, 403, error)
+                    self.assertIn('không quét được', error['error']['message'])
+                    self.assertEqual(self.audit_entries()[-1]['images']['reasons'], reasons)
+            status, events = send(blurry)  # policy thật của HR: allow_unscanned_files = true
+            self.assertEqual(status, 200, events)
+            self.assertEqual(self.audit_entries()[-1]['unscanned_files'], 1)
+        with patch.object(images, 'VISION', VisionClient('http://127.0.0.1:9', timeout=1)), \
+                patch.object(proxy, 'POLICY_FILE', strict):
+            self.assertEqual(send(PNG + b'service-down')[0], 403)  # service không chạy: không coi là ảnh sạch
 
     def test_history_is_private_and_follows_the_account(self):
         owner, other = self.login('hr1'), self.login('it1')

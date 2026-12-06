@@ -222,7 +222,9 @@ class Detector:
 
 
 # Ngưỡng mặc định; policy.json "detection" ghi đè từng khoá. ner_min_score so với confidence của model NER.
-DETECTION_DEFAULTS = {"ner_min_score": 0.5}
+# ocr_min_score: vùng chữ OCR (images.py) có điểm nhận dạng dưới mức này thì ảnh được chuyển cho VLM. 0.9 là giá trị
+# tạm, CHƯA có benchmark trên ảnh Việt / Nhật của dự án (xem REPORT-NER-VLM.md).
+DETECTION_DEFAULTS = {"ner_min_score": 0.5, "ocr_min_score": 0.9}
 
 
 def detection_config(overrides: dict | None) -> dict:
@@ -325,6 +327,11 @@ class MaskSession:
     # pattern EMAIL không khớp nữa. Chỉ bỏ "\" trong "\@" nằm giữa hai chữ; escape khác (\" trong JSON, code)
     # giữ nguyên.
     ESCAPED_AT = re.compile(r"(?<=\w)\\@(?=\w)")
+
+    def scan_text(self, text: str, field: str) -> str:
+        """Quét chữ không nằm trong body (chữ đọc từ ảnh, images.py); `field` là chỗ ghi trong findings."""
+        self._field = field
+        return self.mask_text(text)
 
     def mask_text(self, text: str) -> str:
         plain = self.ESCAPED_AT.sub("@", text)

@@ -21,12 +21,14 @@ flowchart LR
         AUTH{"Xác thực<br/>device token / service token"}
         PATH{"Path được phép?"}
         DET["Detect + mask<br/>dictionary + regex + rule tên + NER<br/>NER: span tự tìm cần điểm ≥ ner_min_score,<br/>ứng viên tên dự phòng che khi NER cũng thấy (mọi điểm)<br/>(ghi phương pháp, rule, điểm NER)"]
+        IMG["Quét ảnh base64 (images.py, cả lịch sử)<br/>OCR -> detector + policy: có dữ liệu phải che -> chặn;<br/>OCR thiếu / rỗng / điểm < ocr_min_score /<br/>có dấu tiếng Việt -> VLM (GPU mps);<br/>chưa kết luận / lỗi -> allow_unscanned_files"]
         POL["Policy riêng từng phòng<br/>gửi nguyên văn / che / chặn,<br/>path được phép"]
         SWAP["Chọn bên theo path<br/>đổi sang API key<br/>của tổ chức"]
     end
 
     MDM["MDM<br/>danh sách thiết bị,<br/>device token, managed settings"]
     LOG[("Audit log<br/>chỉ ghi bản đã che")]
+    VISION["Service vision (network/vision)<br/>mạng nội bộ, không ra internet,<br/>OCR PP-OCRv6 Small · VLM Qwen3.5-2B"]
     NER["Service NER (network/ner)<br/>mạng nội bộ, không ra internet,<br/>tên người / địa chỉ + điểm"]
     TRACE[("Trace store (logs/traces.db)<br/>header không token, body đã che,<br/>span, phát hiện bằng gì")]
     REJ["Từ chối 401 / 403"]
@@ -67,7 +69,10 @@ flowchart LR
     POL --> DET
 
     DET -->|"lỗi detection /<br/>path chưa hỗ trợ che"| REJ
-    DET -->|"request đã che"| SWAP
+    DET -->|"request đã che"| IMG
+    IMG -->|"ảnh sạch / theo policy"| SWAP
+    IMG -->|"ảnh có dữ liệu phải che /<br/>chưa kết luận mà policy không cho"| REJ
+    POL --> IMG
     SWAP -->|"/v1/..."| ANT
     SWAP -->|"/openai/v1/..."| OAI
     ANT -->|"câu trả lời có placeholder<br/>(stream)"| APP
@@ -81,6 +86,7 @@ flowchart LR
     REJ --> LOG
     DET --> LOG
     DET <-->|"chữ chưa che / span + điểm<br/>(lỗi -> chặn)"| NER
+    IMG <-->|"ảnh chưa quét / chữ + điểm<br/>(lỗi -> chưa kết luận)"| VISION
     REJ --> TRACE
     SWAP -->|"request + response"| TRACE
     WEB_AUTH -->|"admin: /internal/traces[/id, /sessions, /export]<br/>(service token + X-Auth-User)"| TRACE
