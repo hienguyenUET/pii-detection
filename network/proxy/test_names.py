@@ -169,9 +169,26 @@ class NerTest(Base):
         self.fake.spans = {"Nguyen Van Binh": ("PERSON_NAME", 0.9)}
         out, s = self.mask("Gửi Nguyen Van Binh, Le Van Tam và Mr. Jones.")
         self.assertEqual(out, "Gửi [PERSON_NAME_1], Le Van Tam và Mr. [PERSON_NAME_2].")
-        self.assertEqual(dict(s.name_stats), {"masked": 1, "left_to_ner": 2})
+        self.assertEqual(dict(s.name_stats), {"masked": 1, "masked_with_ner": 1, "rejected_by_ner": 1})
         self.assertEqual([(f["method"], f["rule"]) for f in s.findings],
                          [("ner", "fake-ner"), ("regex", "name_honorific")])
+
+    def test_fallback_rule_confirmed_by_low_score_ner(self):
+        # NER thấy tên ở chỗ ứng viên dự phòng nhưng dưới ner_min_score: vẫn che cả ứng viên (rule + model cùng
+        # thấy). Span NER dưới ngưỡng ở chỗ không có ứng viên thì vẫn bỏ qua.
+        self.fake.spans = {"Van Binh": ("PERSON_NAME", 0.35), "Tam": ("PERSON_NAME", 0.35)}
+        out, s = self.mask("Gửi Nguyen Van Binh và Le Van Hung, cc Tam.")
+        self.assertEqual(out, "Gửi [PERSON_NAME_1] và Le Van Hung, cc Tam.")
+        self.assertEqual(dict(s.name_stats), {"masked_with_ner": 1, "rejected_by_ner": 1})
+        self.assertEqual([(f["method"], f["rule"]) for f in s.findings], [("regex", "name_latin")])
+        self.assertTrue(all("score" not in f for f in s.findings))
+
+    def test_low_score_ner_does_not_confirm_other_labels(self):
+        # Chỉ span tên người xác nhận ứng viên tên; span địa chỉ điểm thấp trùng chỗ thì không.
+        self.fake.spans = {"Nguyen Van Binh": ("ADDRESS", 0.35)}
+        out, s = self.mask("Gửi Nguyen Van Binh nhé")
+        self.assertEqual(out, "Gửi Nguyen Van Binh nhé")
+        self.assertEqual(dict(s.name_stats), {"rejected_by_ner": 1})
 
     def test_low_score_and_lowercase_and_generic_are_ignored(self):
         self.fake.spans = {"Hiển": ("PERSON_NAME", 0.3), "self": ("PERSON_NAME", 0.9),

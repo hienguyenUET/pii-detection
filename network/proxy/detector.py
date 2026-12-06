@@ -17,7 +17,8 @@ Các lớp phát hiện:
      My Number / CCCD sau từ khoá, số thẻ (Luhn), MST / 法人番号, số tài khoản sau từ khoá (STK, 口座…),
      mã bưu điện 〒. Không cần giá trị có trong data.
   3. Tên người không cần có trong data (names.py + rules/names.json): rule chung, không chấm điểm. Rule chắc chắn
-     (xưng hô / kính ngữ, họ Việt có dấu) -> che; rule dự phòng -> chỉ che khi chưa bật NER (fail closed).
+     (xưng hô / kính ngữ, họ Việt có dấu) -> che; rule dự phòng -> che khi chưa bật NER (fail closed), bật NER
+     thì che khi NER cũng trả span tên trùng chỗ đó, kể cả span dưới ner_min_score.
   4. NER (service riêng network/ner, client ner_client.py): chạy trên toàn bộ phần chữ còn lại khi đặt
      PROXY_NER_URL; span có confidence của model đạt ner_min_score thì che (tên người, địa chỉ).
 Ngưỡng NER nằm ở "detection" trong policy.json. Mỗi lớp chỉ thấy phần chữ chưa được lớp trước xử lý.
@@ -259,7 +260,8 @@ class MaskSession:
         self.masked = Counter()   # nhãn -> số lần đã che
         self.allowed = Counter()  # nhãn -> số lần phát hiện nhưng policy cho phép gửi
         # Ứng viên tên: masked (rule chắc chắn), masked_without_ner (rule dự phòng, chưa bật NER),
-        # left_to_ner (rule dự phòng, NER quyết).
+        # masked_with_ner (rule dự phòng, NER cũng thấy tên ở đó, điểm bao nhiêu cũng được),
+        # rejected_by_ner (rule dự phòng, NER không thấy tên: không che).
         self.name_stats = Counter()
         self._full_names: set[str] = set()  # tên người nhiều từ đã gặp trong request (chữ thường)
         self.ner_stats = NerStats()
@@ -369,6 +371,7 @@ class MaskSession:
 
     def _ner_spans(self, text: str, tokens: list[str]) -> list[tuple[int, int, str, float, str]]:
         """Span NER (start, end, nhãn, điểm, model) trên `text`, bỏ span chạm vào phần đã xử lý.
+        Trả cả span dưới ner_min_score: _names_and_ner dùng chúng để xác nhận ứng viên tên dự phòng.
 
         NER nhận chữ đã thay ký tự đánh dấu bằng placeholder / giá trị được cho phép (đúng như sẽ gửi đi),
         nên vị trí phải đổi ngược về `text`."""
@@ -387,7 +390,7 @@ class MaskSession:
         spans = []
         for start, end, label, score in found:
             where = origin[start:end]
-            if score < self.detection["ner_min_score"] or -1 in where:
+            if -1 in where:
                 continue
             snapped = names.snap(text, where[0], where[-1] + 1)
             if not snapped:
@@ -409,7 +412,11 @@ class MaskSession:
         """Ứng viên tên (rule, names.py) và span NER, gộp lại rồi che."""
         ner = self._ner_spans(text, tokens)
         self._lap("ner" if NER.enabled else None)
-        hits = []  # (start, end, nhãn, phương pháp, rule, confidence của NER hoặc None)
+        people = [(s, e) for s, e, label, _, _ in ner if label == "PERSON_NAME"]
+        # (start, end, nhãn, phương pháp, rule, confidence của NER hoặc None). Span NER đứng trước để khi trùng
+        # khít với ứng viên, phát hiện được ghi theo NER (gộp span bên dưới giữ hit đầu tiên khi dài bằng nhau).
+        hits = [(s, e, label, "ner", model, score) for s, e, label, score, model in ner
+                if score >= self.detection["ner_min_score"]]
         for c in self.name_rules.candidates(text):
             if c.sure:
                 hits.append((c.start, c.end, "PERSON_NAME", "regex", c.rule, None))
@@ -417,9 +424,13 @@ class MaskSession:
             elif not NER.enabled:  # rule dự phòng, không có NER để quyết: che (fail closed)
                 hits.append((c.start, c.end, "PERSON_NAME", "regex", c.rule, None))
                 self.name_stats["masked_without_ner"] += 1
-            else:  # NER đã chạy trên cả đoạn: nó thấy tên ở đây thì span của nó được che ở dưới
-                self.name_stats["left_to_ner"] += 1
-        hits += [(s, e, label, "ner", model, score) for s, e, label, score, model in ner]
+            elif any(s < c.end and c.start < e for s, e in people):
+                # Rule dự phòng và NER cùng thấy tên ở đây: che cả ứng viên, kể cả khi confidence của NER dưới
+                # ner_min_score (ngưỡng đó dành cho span NER tự tìm, không có rule nào gợi ý).
+                hits.append((c.start, c.end, "PERSON_NAME", "regex", c.rule, None))
+                self.name_stats["masked_with_ner"] += 1
+            else:  # NER không thấy tên nào ở đây: không che
+                self.name_stats["rejected_by_ner"] += 1
         if not hits:
             return text
         # Span chồng nhau gộp thành một (che phần hợp), nhãn / phương pháp theo span dài nhất.

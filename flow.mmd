@@ -20,7 +20,7 @@ flowchart LR
     subgraph Proxy["Reverse proxy (network/)"]
         AUTH{"Xác thực<br/>device token / service token"}
         PATH{"Path được phép?"}
-        DET["Detect + mask<br/>dictionary + regex + rule tên + NER<br/>(ghi phương pháp, rule, điểm NER)"]
+        DET["Detect + mask<br/>dictionary + regex + rule tên + NER<br/>NER: span tự tìm cần điểm ≥ ner_min_score,<br/>ứng viên tên dự phòng che khi NER cũng thấy (mọi điểm)<br/>(ghi phương pháp, rule, điểm NER)"]
         POL["Policy riêng từng phòng<br/>gửi nguyên văn / che / chặn,<br/>path được phép"]
         SWAP["Chọn bên theo path<br/>đổi sang API key<br/>của tổ chức"]
     end
