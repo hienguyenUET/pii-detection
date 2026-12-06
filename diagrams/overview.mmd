@@ -18,7 +18,7 @@ flowchart LR
                 RGX["Regex<br/>mẫu cố định + tên người"]
                 NER["NER<br/>gliner2.5-multi-v1"]
             end
-            IMG["Quét ảnh<br/>OCR PP-OCRv6 Small · VLM Qwen3.5-2B"]
+            IMG["Quét + che ảnh<br/>OCR PP-OCRv6 Small · VLM Qwen3.5-2B"]
             ROUTE["Router + API key tổ chức"]
             LOGS[("Audit + trace")]
         end
@@ -41,7 +41,7 @@ flowchart LR
     DICT --> RGX
     RGX --> NER
     NER -->|"đã che"| IMG
-    IMG -->|"ảnh sạch / theo policy"| ROUTE
+    IMG -->|"ảnh sạch / đã che"| ROUTE
     ROUTE --> ANT
     ROUTE --> OAI
     ROUTE --> LOGS

@@ -27,8 +27,8 @@ Luồng xử lý mỗi request:
      chặn); gặp nhãn trong block_labels thì chặn cả request. Request có body gửi tới path
      không có trong MASK_FIELDS bị chặn, vì proxy không biết phải che chỗ nào.
      Ảnh base64 (cả ảnh trong lịch sử) được quét bằng OCR / VLM nội bộ khi đặt PROXY_VISION_URL (images.py):
-     chữ trong ảnh có nhãn phải che hoặc nhãn bị chặn -> chặn cả request (ảnh không che được); ảnh chưa kết
-     luận được và các tệp khác theo allow_unscanned_files.
+     dòng chữ có dữ liệu phải che được phủ placeholder ngay trên ảnh; nhãn bị chặn, hoặc dữ liệu không định vị
+     được trên ảnh -> chặn cả request; ảnh chưa kết luận được và các tệp khác theo allow_unscanned_files.
   4. Thay credential bằng API key của tổ chức (bên tương ứng) rồi chuyển tiếp
      (stream SSE trả về nguyên vẹn). Riêng luồng chat SSE của web backend, proxy gửi trước một
      event dept.masked chứa câu hỏi cuối đã che, để backend lưu lịch sử và hiện bản đã che.
@@ -676,26 +676,32 @@ class Handler(BaseHTTPRequestHandler):
             if found and (allow_files or len(found) == files):
                 image_span = self.begin("images", images=len(found))
                 try:
-                    scan = images.ImageScan(DETECTOR.session(policy.get("allow_labels", []), self.detection),
-                                            policy.get("block_labels", []))
-                    for image_path, data in found:
-                        if scan.check(image_path, data) == "blocked":
+                    # Cùng session với phần chữ: cùng giá trị -> cùng placeholder trong chữ và trên ảnh.
+                    scan = images.ImageScan(sess, policy.get("block_labels", []))
+                    for image_path, data, block in found:
+                        status, redacted = scan.check(image_path, data)
+                        if status == "blocked":
                             break  # một ảnh bị chặn là cả request bị chặn: không quét / gọi VLM thêm
+                        if redacted is not None:
+                            images.replace_image(block, redacted)
                 except Exception as e:  # lỗi detector trên chữ của ảnh -> không gửi đi (fail closed)
                     ctx.update(masked=masked)
                     return self.reject(500, "api_error", f"Lỗi detection trên ảnh, request bị chặn: {e}", ctx)
                 summary = scan.summary()
                 image_span["attributes"].update(summary)
-                self.trace["findings"] += scan.sess.findings
+                masked, allowed = dict(sess.masked), dict(sess.allowed)  # gồm cả dữ liệu che / cho qua trên ảnh
+                self.trace["findings"] = sess.findings
                 ctx.update(images=summary)
-                if scan.blocked_labels:
+                if scan.blocked:
                     ctx.update(masked=masked)
-                    self.trace_unsent(original, fields, sorted(scan.blocked_labels))
-                    labels = ", ".join(sorted(scan.blocked_labels))
-                    return self.reject(403, "permission_error",
-                                       f"Ảnh đính kèm có dữ liệu loại {labels} mà phòng {department} phải che hoặc "
-                                       "không được gửi; proxy không che được ảnh nên request bị chặn", ctx)
-                files -= scan.results["clean"]
+                    labels = sorted(scan.blocked_labels | scan.unmaskable)
+                    self.trace_unsent(original, fields, labels)
+                    why = (f"phòng {department} không được gửi dữ liệu loại {', '.join(sorted(scan.blocked_labels))}"
+                           if scan.blocked_labels else
+                           f"có dữ liệu loại {', '.join(sorted(scan.unmaskable))} mà proxy không xác định được vị trí "
+                           "để che trên ảnh")
+                    return self.reject(403, "permission_error", f"Ảnh đính kèm bị chặn: {why}", ctx)
+                files -= scan.results["clean"] + scan.results["masked"]
             if files and not allow_files:
                 ctx.update(masked=masked, unscanned_files=files)
                 self.trace_unsent(original, fields)

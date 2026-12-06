@@ -11,7 +11,7 @@ Lỗi, timeout hay phản hồi sai định dạng đều raise; images.py coi �
 
 Cache theo sha256 của ảnh: lịch sử hội thoại gửi lại ảnh của các lượt cũ mỗi lượt. Cache chỉ nằm trong RAM của
 proxy và giữ chữ nhận dạng (phải quét lại theo policy của từng phòng ban), không ghi ra đĩa, log hay trace.
-Lỗi không được cache.
+Ảnh đã che (redact) cũng được cache theo ảnh + các ô che, ít mục hơn vì mỗi mục là cả một ảnh. Lỗi không được cache.
 """
 import base64
 import hashlib
@@ -25,6 +25,7 @@ from threading import Lock
 from urllib.parse import urlsplit
 
 MAX_TEXT = 50_000  # ký tự tối đa của một vùng OCR / bản chép của VLM
+PNG = b"\x89PNG\r\n\x1a\n"
 
 
 class VisionClient:
@@ -33,6 +34,8 @@ class VisionClient:
         self.timeout = timeout
         self.cache_size = cache_size
         self._cache: OrderedDict[tuple[str, bytes], tuple[str, object]] = OrderedDict()
+        self._redacted: OrderedDict[bytes, tuple[str, bytes]] = OrderedDict()
+        self.redact_cache_size = 32
         self._lock = Lock()
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -44,13 +47,35 @@ class VisionClient:
     def enabled(self) -> bool:
         return bool(self.url)
 
-    def ocr(self, image: bytes) -> tuple[str, list[tuple[str, float]], bool]:
-        """(tên model, [(chữ, điểm)] cho từng vùng chữ small_det tìm thấy, lấy từ cache?)."""
+    def ocr(self, image: bytes) -> tuple[str, list[tuple[str, float, list[int] | None]], bool]:
+        """(tên model, [(chữ, điểm, [x0, y0, x1, y1] hoặc None)] cho từng vùng chữ small_det tìm thấy, lấy từ cache?)."""
         return self._cached("ocr", image, self._parse_ocr)
 
     def vlm(self, image: bytes) -> tuple[str, dict, bool]:
         """(tên model, {"text", "legible", "sensitive"}, lấy từ cache?)."""
         return self._cached("vlm", image, self._parse_vlm)
+
+    def redact(self, image: bytes, boxes: list[dict]) -> tuple[str, bytes, bool]:
+        """(tên model, ảnh PNG đã phủ các ô {"box": [x0, y0, x1, y1], "text": "[PHONE_1]"}, lấy từ cache?)."""
+        key = hashlib.sha256(image + json.dumps(boxes, sort_keys=True).encode()).digest()
+        with self._lock:
+            hit = self._redacted.get(key)
+            if hit:
+                self._redacted.move_to_end(key)
+                return hit[0], hit[1], True
+        payload = self._post("/redact", image, boxes=boxes)
+        encoded = payload.get("image") if isinstance(payload, dict) else None
+        model = payload.get("model") if isinstance(payload, dict) else None
+        if not isinstance(encoded, str) or not isinstance(model, str):
+            raise ValueError("service ảnh trả sai định dạng")
+        png = base64.b64decode(encoded, validate=True)
+        if not png.startswith(PNG):
+            raise ValueError("ảnh đã che không phải PNG")
+        with self._lock:
+            self._redacted[key] = (model[:100], png)
+            while len(self._redacted) > self.redact_cache_size:
+                self._redacted.popitem(last=False)
+        return model[:100], png, False
 
     def _cached(self, kind: str, image: bytes, parse):
         key = (kind, hashlib.sha256(image).digest())
@@ -80,10 +105,11 @@ class VisionClient:
             if ipaddress.ip_address(address[0].split("%", 1)[0]).is_global:
                 raise ValueError("PROXY_VISION_URL không phải địa chỉ nội bộ, không gửi ảnh")
 
-    def _post(self, path: str, image: bytes):
+    def _post(self, path: str, image: bytes, **extra):
         self.check_internal()
         request = urllib.request.Request(self.url + path, method="POST",
-                                         data=json.dumps({"image": base64.b64encode(image).decode()}).encode(),
+                                         data=json.dumps({"image": base64.b64encode(image).decode(), **extra},
+                                                         ensure_ascii=False).encode(),
                                          headers={"content-type": "application/json"})
         with self._opener.open(request, timeout=self.timeout) as response:
             return json.loads(response.read())
@@ -97,11 +123,15 @@ class VisionClient:
         for region in regions:
             if not isinstance(region, dict):
                 raise ValueError("OCR trả vùng chữ không hợp lệ")
-            text, score = region.get("text"), region.get("score")
+            text, score, box = region.get("text"), region.get("score"), region.get("box")
             if not (isinstance(text, str) and len(text) <= MAX_TEXT and isinstance(score, (int, float))
                     and not isinstance(score, bool) and 0 <= score <= 1):
                 raise ValueError("OCR trả vùng chữ không hợp lệ")
-            out.append((text, float(score)))
+            if box is not None and not (isinstance(box, list) and len(box) == 4
+                                        and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in box)
+                                        and box[0] < box[2] and box[1] < box[3]):
+                raise ValueError("OCR trả toạ độ không hợp lệ")
+            out.append((text, float(score), box))
         return out
 
     @staticmethod

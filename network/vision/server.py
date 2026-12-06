@@ -8,12 +8,18 @@ Chỉ proxy gọi service này (docker-compose: mạng nội bộ "vision", khô
 log chỉ có kích thước ảnh, số vùng, số ký tự và thời gian.
 
 POST /ocr  {"image": "<base64>"}
-    -> {"model": "PP-OCRv6_small_det+PP-OCRv6_small_rec", "regions": [{"text": "...", "score": 0.97}]}
-    Mỗi vùng chữ small_det tìm thấy có một phần tử, kể cả vùng small_rec không ra chữ (text "", score 0): proxy
-    coi đó là vùng thiếu kết quả và gọi VLM. Proxy tự so điểm với detection.ocr_min_score của policy.json.
+    -> {"model": "PP-OCRv6_small_det+PP-OCRv6_small_rec",
+        "regions": [{"text": "...", "score": 0.97, "box": [x0, y0, x1, y1]}]}
+    Mỗi vùng chữ small_det tìm thấy có một phần tử, kể cả vùng small_rec không ra chữ (text "", score 0, box null):
+    proxy coi đó là vùng thiếu kết quả và gọi VLM. Proxy tự so điểm với detection.ocr_min_score của policy.json.
+    box là hình chữ nhật bao vùng chữ (pixel).
 POST /vlm  {"image": "<base64>"}
     -> {"model": "Qwen/Qwen3.5-2B", "text": "<chữ chép lại>", "legible": true, "sensitive": false}
     VLM tắt (VISION_VLM_MODEL rỗng) -> 503; proxy coi ảnh là chưa kết luận.
+POST /redact {"image": "<base64>", "boxes": [{"box": [x0, y0, x1, y1], "text": "[PHONE_1] [PERSON_NAME_1]"}]}
+    -> {"model": "pillow-redact", "image": "<base64 PNG>"}
+    Phủ mỗi ô (nới thêm 15% chiều cao để trùm cả dấu) bằng nền trắng viền đen và ghi placeholder lên đó. text chỉ
+    là placeholder (chữ ASCII), không phải chữ gốc. Ảnh ra là PNG, không giữ metadata của ảnh gốc.
 GET /healthz -> {"ocr": "...", "vlm": "..." | null, "ready": true}
 
 Ảnh nhiều khung (GIF / WebP động) trả 422: OCR chỉ đọc khung đầu, các khung sau có thể chứa dữ liệu.
@@ -33,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 HOST = os.environ.get("VISION_HOST", "127.0.0.1")
 PORT = int(os.environ.get("VISION_PORT", "8091"))
@@ -59,6 +65,8 @@ VLM_PROMPT = (
     "a form with personal data, or a photo of a real person's face>}"
 )
 JSON_OBJECT = re.compile(r"\{.*\}", re.S)
+REDACT_TEXT = re.compile(r"[\[\]A-Z0-9_ ]{0,400}")  # chỉ placeholder, không nhận chữ gốc
+MAX_BOXES = 1000
 
 OCR = VLM = PROCESSOR = None
 DEVICE = "cpu"
@@ -116,12 +124,53 @@ def ocr(image: Image.Image) -> list[dict]:
         results = list(OCR.predict(np.ascontiguousarray(np.asarray(image)[:, :, ::-1])))  # PaddleOCR nhận BGR
     regions = []
     for result in results:
-        texts, scores = list(result["rec_texts"]), list(result["rec_scores"])
-        regions += [{"text": str(text), "score": round(min(max(float(score), 0.0), 1.0), 4)}
-                    for text, score in zip(texts, scores)]
-        # Vùng small_det thấy mà không có kết quả nhận dạng: vẫn báo cho proxy (vùng thiếu).
-        regions += [{"text": "", "score": 0.0}] * max(0, len(result["dt_polys"]) - len(texts))
+        texts, scores, polys = list(result["rec_texts"]), list(result["rec_scores"]), list(result["rec_polys"])
+        regions += [{"text": str(text), "score": round(min(max(float(score), 0.0), 1.0), 4),
+                     "box": bounding_box(poly, image)} for text, score, poly in zip(texts, scores, polys)]
+        # Vùng small_det thấy mà không có kết quả nhận dạng: vẫn báo cho proxy (vùng thiếu, không có toạ độ).
+        regions += [{"text": "", "score": 0.0, "box": None}] * max(0, len(result["dt_polys"]) - len(texts))
     return regions
+
+
+def bounding_box(poly, image: Image.Image) -> list[int] | None:
+    points = np.asarray(poly, dtype=float).reshape(-1, 2)
+    x0, y0 = max(0, int(np.floor(points[:, 0].min()))), max(0, int(np.floor(points[:, 1].min())))
+    x1, y1 = min(image.width, int(np.ceil(points[:, 0].max()))), min(image.height, int(np.ceil(points[:, 1].max())))
+    return [x0, y0, x1, y1] if x0 < x1 and y0 < y1 else None
+
+
+def checked_boxes(boxes) -> list[tuple[list[int], str]]:
+    if not isinstance(boxes, list) or not 0 < len(boxes) <= MAX_BOXES:
+        raise ValueError
+    out = []
+    for item in boxes:
+        if not isinstance(item, dict):
+            raise ValueError
+        box, text = item.get("box"), item.get("text")
+        if not (isinstance(box, list) and len(box) == 4 and all(isinstance(v, int) and v >= 0 for v in box)
+                and box[0] < box[2] and box[1] < box[3] and isinstance(text, str) and REDACT_TEXT.fullmatch(text)):
+            raise ValueError
+        out.append((box, text))
+    return out
+
+
+def redact(image: Image.Image, boxes: list[tuple[list[int], str]]) -> bytes:
+    out = image.copy()
+    draw = ImageDraw.Draw(out)
+    for (x0, y0, x1, y1), text in boxes:
+        pad = max(2, round((y1 - y0) * 0.15))
+        x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
+        x1, y1 = min(out.width, x1 + pad), min(out.height, y1 + pad)
+        draw.rectangle([x0, y0, x1 - 1, y1 - 1], fill="white", outline="black")
+        size = max(8, int((y1 - y0) * 0.6))
+        font = ImageFont.load_default(size)
+        while size > 8 and draw.textlength(text, font=font) > x1 - x0 - 6:
+            size -= 1
+            font = ImageFont.load_default(size)
+        draw.text((x0 + 3, (y0 + y1) / 2), text, fill="black", font=font, anchor="lm")
+    buffer = io.BytesIO()
+    out.save(buffer, "PNG")
+    return buffer.getvalue()
 
 
 def vlm(image: Image.Image) -> dict:
@@ -164,7 +213,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "notFound"})
 
     def do_POST(self):
-        if self.path not in ("/ocr", "/vlm"):
+        if self.path not in ("/ocr", "/vlm", "/redact"):
             return self.reply(404, {"error": "notFound"})
         if self.path == "/vlm" and VLM is None:
             return self.reply(503, {"error": "vlmDisabled"})
@@ -172,7 +221,9 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_BYTES * 4 // 3 + 1024:
             return self.reply(413, {"error": "tooLarge"})
         try:
-            image = decode(json.loads(self.rfile.read(length)).get("image"))
+            body = json.loads(self.rfile.read(length))
+            image = decode(body.get("image"))
+            boxes = checked_boxes(body.get("boxes")) if self.path == "/redact" else None
         except BadImage as error:
             return self.reply(413 if str(error) == "tooLarge" else 422 if str(error) == "multiFrame" else 400,
                               {"error": str(error)})
@@ -183,6 +234,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/ocr":
                 payload = {"model": OCR_NAME, "regions": ocr(image)}
                 found = f"{len(payload['regions'])} vùng, {sum(len(r['text']) for r in payload['regions'])} ký tự"
+            elif self.path == "/redact":
+                payload = {"model": "pillow-redact", "image": base64.b64encode(redact(image, boxes)).decode()}
+                found = f"{len(boxes)} ô"
             else:
                 payload = {"model": VLM_NAME, **vlm(image)}
                 found = f"{len(payload['text'])} ký tự, legible={payload['legible']}, sensitive={payload['sensitive']}"

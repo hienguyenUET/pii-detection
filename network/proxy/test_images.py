@@ -1,4 +1,4 @@
-"""Test quét ảnh (images.py, vision_client.py) với service OCR / VLM giả, không cần model.
+"""Test quét và che ảnh (images.py, vision_client.py) với service OCR / VLM / redact giả, không cần model.
 
 Chạy từ network/: uv run python -m unittest proxy.test_images
 """
@@ -12,7 +12,7 @@ from threading import Thread
 
 from proxy import detector
 from proxy.detector import Detector, detection_config
-from proxy.images import ImageScan, image_blocks, image_data
+from proxy.images import ImageScan, has_latin, image_blocks, image_data, replace_image, skeleton
 from proxy.ner_client import NerClient
 from proxy.vision_client import VisionClient
 
@@ -29,10 +29,10 @@ def b64(data: bytes) -> str:
 
 class FakeVision:
     """Service ảnh giả: `ocr` / `vlm` = {bytes ảnh: (mã HTTP, payload)}; ảnh không có trong bảng -> 500.
-    `calls` ghi lại endpoint được gọi theo thứ tự."""
+    /redact trả PNG giả và ghi các ô vào `redactions` (`redact_status` != 200 -> lỗi). `calls` ghi endpoint đã gọi."""
 
     def __init__(self):
-        self.ocr, self.vlm, self.calls = {}, {}, []
+        self.ocr, self.vlm, self.calls, self.redactions, self.redact_status = {}, {}, [], [], 200
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -42,8 +42,14 @@ class FakeVision:
             def do_POST(self):
                 kind = self.path.strip("/")
                 fake.calls.append(kind)
-                image = base64.b64decode(json.loads(self.rfile.read(int(self.headers["content-length"])))["image"])
-                status, payload = getattr(fake, kind).get(image, (500, {"error": "modelError"}))
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                image = base64.b64decode(body["image"])
+                if kind == "redact":
+                    fake.redactions.append(body["boxes"])
+                    status, payload = fake.redact_status, {"model": "fake-redact",
+                                                           "image": b64(PNG + b"redacted:" + image)}
+                else:
+                    status, payload = getattr(fake, kind).get(image, (500, {"error": "modelError"}))
                 data = json.dumps(payload, ensure_ascii=False).encode()
                 self.send_response(status)
                 self.send_header("content-length", str(len(data)))
@@ -55,15 +61,26 @@ class FakeVision:
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
     def set(self, image: bytes, regions=None, vlm=None, ocr_status=200, vlm_status=200):
+        """regions: [(chữ, điểm)] hoặc [(chữ, điểm, box)]; box mặc định là dòng thứ i, cao 30 px."""
         if regions is not None or ocr_status != 200:
-            self.ocr[image] = (ocr_status, {"model": "fake-ocr",
-                                            "regions": [{"text": t, "score": s} for t, s in regions or []]})
+            self.ocr[image] = (ocr_status, {"model": "fake-ocr", "regions": [
+                {"text": r[0], "score": r[1], "box": r[2] if len(r) > 2 else [10, 10 + 40 * i, 400, 40 + 40 * i]}
+                for i, r in enumerate(regions or [])]})
         if vlm is not None or vlm_status != 200:
             self.vlm[image] = (vlm_status, {"model": "fake-vlm", **(vlm or {})})
+
+    def reset(self):
+        self.calls.clear()
+        self.redactions.clear()
+        self.redact_status = 200
 
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+def vlm(text: str, legible=True, sensitive=False) -> dict:
+    return {"text": text, "legible": legible, "sensitive": sensitive}
 
 
 def setUpModule():
@@ -95,17 +112,30 @@ class ImageBlocksTest(unittest.TestCase):
             ]},
         ]
         found = image_blocks(body, "messages")
-        self.assertEqual([path for path, _ in found], [
+        self.assertEqual([path for path, _, _ in found], [
             "messages[0].content[1]", "messages[0].content[2]", "messages[0].content[3].content[0]",
             "messages[2].content[0]", "messages[2].content[1]", "messages[2].content[2]", "messages[2].content[3]"])
-        self.assertEqual([data for _, data in found], [image, None, None, image, None, None, image])
+        self.assertEqual([data for _, data, _ in found], [image, None, None, image, None, None, image])
+        self.assertIs(found[0][2], body[0]["content"][1])
 
-    def test_vietnamese_marks_but_not_japanese_kana(self):
-        from proxy.images import has_vietnamese
-        self.assertTrue(has_vietnamese("Tng: 120 đơn hàng"))
-        self.assertTrue(has_vietnamese("ngày mai"))
-        self.assertFalse(has_vietnamese("Goi ch Lan 0912 345 678"))  # rơi hết dấu: không nhận ra (giới hạn đã biết)
-        self.assertFalse(has_vietnamese("ダイヤモンド 山田太郎さん"))
+    def test_replace_image_writes_png_in_each_api_shape_without_touching_shared_objects(self):
+        shared = {"url": "data:image/jpeg;base64," + b64(b"\xff\xd8\xff"), "detail": "high"}
+        blocks = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "x"}},
+                  {"type": "input_image", "image_url": "data:image/jpeg;base64,x"},
+                  {"type": "image_url", "image_url": shared}]
+        for block in blocks:
+            replace_image(block, PNG + b"new")
+            self.assertEqual(image_data(block), PNG + b"new")
+        self.assertEqual(blocks[0]["source"]["media_type"], "image/png")
+        self.assertEqual(blocks[2]["image_url"]["detail"], "high")
+        self.assertTrue(shared["url"].startswith("data:image/jpeg"))  # body gốc không bị sửa
+
+    def test_latin_text_and_skeleton(self):
+        self.assertTrue(has_latin("Goi ch Lan 0912 345 678"))
+        self.assertTrue(has_latin("đ"))
+        self.assertFalse(has_latin("山田太郎さん ０９０－４８２１"))
+        self.assertEqual(skeleton("Gặp chị Lan, lúc 9 giờ!"), "gapchilanluc9gio")
+        self.assertEqual(skeleton("Đơn"), "don")
 
     def test_webp_and_gif_are_images(self):
         webp = b"RIFF\x00\x00\x00\x00WEBPVP8 "
@@ -131,105 +161,143 @@ class ImageScanTest(unittest.TestCase):
         cls.tmp.cleanup()
 
     def setUp(self):
-        self.fake.calls.clear()
+        self.fake.reset()
         self.client = VisionClient(self.fake.url, timeout=5)
 
-    def scan(self, *images, allow=(), block=(), detection=None, client=None):
-        scan = ImageScan(self.det.session(allow, detection), block, client or self.client)
+    def scan(self, *images, allow=(), block=(), detection=None, client=None, sess=None):
+        scan = ImageScan(sess or self.det.session(allow, detection), block, client or self.client)
         results = []
         for i, data in enumerate(images):
             results.append(scan.check(f"messages[{i}].content[0]", data))
-            if results[-1] == "blocked":
+            if results[-1][0] == "blocked":
                 break
         return scan, results
 
-    def test_clear_ocr_without_data_is_clean_and_skips_vlm(self):
+    def test_clear_non_latin_ocr_without_data_is_clean_and_skips_vlm(self):
         image = png("clean")
-        self.fake.set(image, [("Q3 revenue report", 0.98), ("Total: 120 orders", 0.95)])
+        self.fake.set(image, [("第3四半期の売上報告", 0.98), ("合計 120 件", 0.95)])
         scan, results = self.scan(image)
-        self.assertEqual(results, ["clean"])
+        self.assertEqual(results, [("clean", None)])
         self.assertEqual(self.fake.calls, ["ocr"])
         self.assertEqual(scan.summary()["models"], {"ocr": "fake-ocr"})
 
-    def test_ocr_finding_blocks_without_calling_vlm_even_with_low_score_regions(self):
-        image = png("email")
-        self.fake.set(image, [("Liên hệ an.nguyen@mail.example", 0.97), ("mờ", 0.2), ("", 0.0)],
-                      vlm={"text": "", "legible": True, "sensitive": False})
-        scan, results = self.scan(image, png("never-scanned"))
-        self.assertEqual(results, ["blocked"])  # ảnh sau không quét: request đã bị chặn
+    def test_data_found_by_ocr_is_covered_on_its_line_with_the_request_placeholders(self):
+        image = png("phone")
+        self.fake.set(image, [("明日の予定", 0.99), ("電話 090-4821-3307", 0.99, [5, 50, 300, 80])])
+        sess = self.det.session()
+        self.assertEqual(sess.mask_text("Số 090-4821-3307"), "Số [PHONE_1]")  # phần chữ của request đi trước
+        scan, results = self.scan(image, sess=sess)
+        self.assertEqual(results, [("masked", PNG + b"redacted:" + image)])
+        self.assertEqual(self.fake.calls, ["ocr", "redact"])  # OCR đủ chắc, không có chữ Latin: không gọi VLM
+        self.assertEqual(self.fake.redactions, [[{"box": [5, 50, 300, 80], "text": "[PHONE_1]"}]])
+        self.assertEqual(scan.summary()["regions_masked"], 1)
+        finding = next(f for f in sess.findings if "#ocr" in next(iter(f["fields"])))
+        self.assertEqual((finding["label"], finding["placeholder"]), ("PHONE", "[PHONE_1]"))
+
+    def test_latin_text_goes_to_vlm_and_its_lines_are_matched_to_ocr_regions(self):
+        image = png("name")
+        # OCR làm rơi dấu: tên "chị Lan" lọt detector; VLM đọc đúng dấu.
+        self.fake.set(image, [("Lch hn ngày mai", 1.0), ("Gp ch Lan lúc 9 gi", 0.999)],
+                      vlm=vlm("Lịch hẹn ngày mai\nGặp chị Lan lúc 9 giờ"))
+        scan, results = self.scan(image)
+        self.assertEqual(results[0][0], "masked")
+        self.assertEqual(self.fake.calls, ["ocr", "vlm", "redact"])
+        self.assertEqual(self.fake.redactions, [[{"box": [10, 50, 400, 80], "text": "[PERSON_NAME_1]"}]])
+        self.assertEqual(scan.reasons, {"latin_text": 1})
+
+    def test_a_vlm_line_split_over_two_ocr_regions_covers_both(self):
+        image = png("split")
+        self.fake.set(image, [("Gọi chị Lan", 0.99), ("0912 345 678", 0.99)],
+                      vlm=vlm("Gọi chị Lan 0912 345 678"))
+        scan, results = self.scan(image)
+        self.assertEqual(results[0][0], "masked")
+        boxes = self.fake.redactions[0]
+        self.assertEqual([b["box"] for b in boxes], [[10, 10, 400, 40], [10, 50, 400, 80]])
+        self.assertIn("[PHONE_1]", boxes[1]["text"])
+
+    def test_data_that_cannot_be_located_blocks_instead_of_being_sent(self):
+        no_text, no_box, broken = png("no-text"), png("no-box"), png("redact-fails")
+        self.fake.set(no_text, [], vlm=vlm("SĐT 0912 345 678"))
+        self.fake.set(no_box, [("電話 090-4821-3307", 0.99, None)])
+        self.fake.set(broken, [("電話 090-4821-3307", 0.99)])
+        for image, reason in ((no_text, "unlocated"), (no_box, "no_box"), (broken, "redact_error")):
+            with self.subTest(reason):
+                self.fake.redact_status = 500 if reason == "redact_error" else 200
+                scan, results = self.scan(image)
+                self.assertEqual(results, [("blocked", None)])
+                self.assertEqual((scan.reasons[reason], scan.unmaskable, scan.blocked_labels), (1, {"PHONE"}, set()))
+                self.assertTrue(scan.blocked)
+
+    def test_block_labels_still_block_without_calling_the_vlm(self):
+        image = png("card")
+        self.fake.set(image, [("Card 4111 1111 1111 1111", 0.99)], vlm=vlm("Card 4111 1111 1111 1111"))
+        scan, results = self.scan(image, block=["CREDIT_CARD"])
+        self.assertEqual((results, scan.blocked_labels), ([("blocked", None)], {"CREDIT_CARD"}))
         self.assertEqual(self.fake.calls, ["ocr"])
-        self.assertEqual(scan.blocked_labels, {"EMAIL"})
-        finding = scan.sess.findings[0]
-        self.assertEqual((finding["label"], finding["action"], list(finding["fields"])),
-                         ("EMAIL", "masked", ["messages[0].content[0]#ocr"]))
-        self.assertNotIn("an.nguyen", json.dumps([scan.summary(), scan.sess.findings], ensure_ascii=False))
 
-    def test_allow_labels_pass_but_block_labels_still_block(self):
+    def test_allow_labels_stay_visible_on_the_image(self):
         image = png("customer")
-        self.fake.set(image, [("Khách Nguyễn Văn An, email an@mail.example", 0.99)],
-                      vlm={"text": "Khách Nguyễn Văn An, email an@mail.example", "legible": True, "sensitive": False})
+        text = "Khách Nguyễn Văn An, email an@mail.example"
+        self.fake.set(image, [(text, 0.99)], vlm=vlm(text))
         scan, results = self.scan(image, allow=["CUSTOMER_NAME", "EMAIL"])
-        self.assertEqual(results, ["clean"])
-        self.assertEqual(scan.summary()["allowed"], {"CUSTOMER_NAME": 2, "EMAIL": 2})  # chữ OCR + bản chép VLM
+        self.assertEqual(results, [("clean", None)])
         self.assertEqual({f["action"] for f in scan.sess.findings}, {"allowed"})
-        scan, results = self.scan(image, allow=["CUSTOMER_NAME", "EMAIL"], block=["EMAIL"])
-        self.assertEqual((results, scan.blocked_labels), (["blocked"], {"EMAIL"}))
+        self.assertNotIn("redact", self.fake.calls)
 
-    def test_vlm_runs_only_when_ocr_has_no_text_an_empty_region_or_a_low_score(self):
+    def test_vlm_runs_only_when_ocr_has_no_text_an_empty_region_a_low_score_or_latin_text(self):
         cases = {
             "no_text": [],
-            "empty_region": [("Hoá đơn", 0.99), ("  ", 0.9)],
-            "low_score": [("Hoá đơn", 0.99), ("Ghi chú", 0.6)],
-            # Điểm cao nhưng có dấu tiếng Việt: OCR hay rơi dấu ("Goi ch Lan"), nên vẫn cho VLM đọc lại.
-            "vietnamese": [("Lich hen ngày mai", 0.99), ("Goi ch Lan", 0.996)],
+            "empty_region": [("請求書", 0.99), ("  ", 0.9)],
+            "low_score": [("請求書", 0.99), ("備考", 0.6)],
+            "latin_text": [("Invoice", 0.99)],
         }
         for reason, regions in cases.items():
             with self.subTest(reason):
                 image = png(reason)
-                self.fake.set(image, regions, vlm={"text": "Hoá đơn tháng 5", "legible": True, "sensitive": False})
-                self.fake.calls.clear()
+                self.fake.set(image, regions, vlm=vlm("Invoice 請求書"))
+                self.fake.reset()
                 scan, results = self.scan(image)
-                self.assertEqual((results, self.fake.calls), (["clean"], ["ocr", "vlm"]))
+                self.assertEqual((results, self.fake.calls), ([("clean", None)], ["ocr", "vlm"]))
                 self.assertEqual(scan.reasons, {reason: 1})
 
     def test_ocr_threshold_comes_from_policy_detection(self):
         image = png("threshold")
-        self.fake.set(image, [("Notes", 0.6)], vlm={"text": "", "legible": False, "sensitive": False})
-        self.assertEqual(self.scan(image, detection={"ocr_min_score": 0.5})[1], ["clean"])
-        self.assertEqual(self.scan(image)[1], ["inconclusive"])  # mặc định 0.9 -> VLM -> không đọc rõ
+        self.fake.set(image, [("備考", 0.6)], vlm=vlm("", legible=False))
+        self.assertEqual(self.scan(image, detection={"ocr_min_score": 0.5})[1], [("clean", None)])
+        self.assertEqual(self.scan(image)[1], [("inconclusive", None)])  # mặc định 0.9 -> VLM -> không đọc rõ
         with self.assertRaises(ValueError):
             detection_config({"ocr_min_score": 1.5})
-
-    def test_vlm_transcript_goes_through_the_detector(self):
-        image = png("blurry-phone")
-        self.fake.set(image, [("SĐT", 0.4)], vlm={"text": "SĐT 0912 345 678", "legible": True, "sensitive": False})
-        scan, results = self.scan(image)
-        self.assertEqual((results, scan.blocked_labels), (["blocked"], {"PHONE"}))
-        self.assertEqual(list(scan.sess.findings[0]["fields"]), ["messages[0].content[0]#vlm"])
 
     def test_unreadable_sensitive_and_scanner_errors_are_inconclusive_never_clean(self):
         unreadable, document, ocr_down, vlm_down, bad_format = (png(n) for n in
                                                                  ("unreadable", "id-card", "ocr-500", "vlm-503", "bad"))
-        self.fake.set(unreadable, [], vlm={"text": "", "legible": False, "sensitive": False})
-        self.fake.set(document, [("CĂN CƯỚC", 0.5)], vlm={"text": "CĂN CƯỚC", "legible": True, "sensitive": True})
+        self.fake.set(unreadable, [], vlm=vlm("", legible=False))
+        self.fake.set(document, [("CĂN CƯỚC", 0.5)], vlm=vlm("CĂN CƯỚC", sensitive=True))
         self.fake.set(ocr_down, ocr_status=500)
         self.fake.set(vlm_down, [("x", 0.1)], vlm_status=503)
         self.fake.ocr[bad_format] = (200, {"model": "fake-ocr", "regions": [{"text": "x", "score": 7}]})
         scan, results = self.scan(unreadable, document, ocr_down, vlm_down, bad_format, None)
-        self.assertEqual(results, ["inconclusive"] * 6)
+        self.assertEqual(results, [("inconclusive", None)] * 6)
         self.assertEqual(scan.reasons, {"no_text": 1, "vlm_unreadable": 1, "low_score": 2, "vlm_sensitive": 1,
                                         "ocr_error": 2, "vlm_error": 1, "unsupported": 1})
         self.assertEqual(scan.calls["errors"], 3)
         self.assertEqual(self.fake.calls, ["ocr", "vlm", "ocr", "vlm", "ocr", "ocr", "vlm", "ocr"])  # lỗi OCR: không gọi VLM
 
+    def test_inconclusive_image_is_still_masked_where_data_was_found(self):
+        image = png("partly-read")
+        self.fake.set(image, [("電話 090-4821-3307", 0.99), ("?", 0.2)], vlm_status=503)
+        scan, results = self.scan(image)
+        self.assertEqual(results, [("inconclusive", PNG + b"redacted:" + image)])
+        self.assertEqual(scan.reasons, {"low_score": 1, "vlm_error": 1})
+
     def test_results_are_cached_by_image_hash_errors_are_not(self):
         image, broken = png("cached"), png("broken")
-        self.fake.set(image, [], vlm={"text": "", "legible": True, "sensitive": False})
+        self.fake.set(image, [("電話 090-4821-3307", 0.99)])
         self.scan(image, broken)
-        self.fake.calls.clear()
+        self.fake.reset()
         scan, results = self.scan(image, broken)  # lượt sau của hội thoại gửi lại cùng ảnh
-        self.assertEqual(results, ["clean", "inconclusive"])
-        self.assertEqual(self.fake.calls, ["ocr"])  # chỉ ảnh lỗi được gọi lại
+        self.assertEqual([status for status, _ in results], ["masked", "inconclusive"])
+        self.assertEqual(self.fake.calls, ["ocr"])  # chỉ ảnh lỗi được gọi lại; OCR và ảnh đã che lấy từ cache
         self.assertEqual(scan.calls["cached"], 2)
 
     def test_refuses_a_public_scanner_address_without_sending_the_image(self):
@@ -237,8 +305,14 @@ class ImageScanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nội bộ"):
             client.ocr(png("x"))
         scan, results = self.scan(png("x"), client=client)
-        self.assertEqual((results, scan.reasons), (["inconclusive"], {"ocr_error": 1}))
+        self.assertEqual((results, dict(scan.reasons)), ([("inconclusive", None)], {"ocr_error": 1}))
         self.assertFalse(VisionClient(None).enabled)
+
+    def test_client_rejects_bad_boxes(self):
+        image = png("bad-box")
+        self.fake.ocr[image] = (200, {"model": "fake-ocr", "regions": [{"text": "x", "score": 0.9, "box": [5, 5, 1, 9]}]})
+        with self.assertRaisesRegex(ValueError, "toạ độ"):
+            self.client.ocr(image)
 
 
 if __name__ == "__main__":

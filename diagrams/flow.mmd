@@ -21,7 +21,7 @@ flowchart LR
         AUTH{"Xác thực<br/>device token / service token"}
         PATH{"Path được phép?"}
         DET["Detect + mask<br/>dictionary + regex + rule tên + NER<br/>NER: span tự tìm cần điểm ≥ ner_min_score,<br/>ứng viên tên dự phòng che khi NER cũng thấy (mọi điểm)<br/>(ghi phương pháp, rule, điểm NER)"]
-        IMG["Quét ảnh base64 (images.py, cả lịch sử)<br/>OCR -> detector + policy: có dữ liệu phải che -> chặn;<br/>OCR thiếu / rỗng / điểm < ocr_min_score /<br/>có dấu tiếng Việt -> VLM (GPU mps);<br/>chưa kết luận / lỗi -> allow_unscanned_files"]
+        IMG["Quét + che ảnh base64 (images.py, cả lịch sử)<br/>OCR (chữ + toạ độ) -> detector + policy;<br/>OCR thiếu / rỗng / điểm < ocr_min_score /<br/>có chữ Latin -> VLM (GPU mps);<br/>dòng có dữ liệu -> phủ placeholder trên ảnh;<br/>block_labels / không định vị được -> chặn;<br/>chưa kết luận / lỗi -> allow_unscanned_files"]
         POL["Policy riêng từng phòng<br/>gửi nguyên văn / che / chặn,<br/>path được phép"]
         SWAP["Chọn bên theo path<br/>đổi sang API key<br/>của tổ chức"]
     end
@@ -70,8 +70,8 @@ flowchart LR
 
     DET -->|"lỗi detection /<br/>path chưa hỗ trợ che"| REJ
     DET -->|"request đã che"| IMG
-    IMG -->|"ảnh sạch / theo policy"| SWAP
-    IMG -->|"ảnh có dữ liệu phải che /<br/>chưa kết luận mà policy không cho"| REJ
+    IMG -->|"ảnh sạch / đã che / theo policy"| SWAP
+    IMG -->|"block_labels / không che được /<br/>chưa kết luận mà policy không cho"| REJ
     POL --> IMG
     SWAP -->|"/v1/..."| ANT
     SWAP -->|"/openai/v1/..."| OAI
@@ -86,7 +86,7 @@ flowchart LR
     REJ --> LOG
     DET --> LOG
     DET <-->|"chữ chưa che / span + điểm<br/>(lỗi -> chặn)"| NER
-    IMG <-->|"ảnh chưa quét / chữ + điểm<br/>(lỗi -> chưa kết luận)"| VISION
+    IMG <-->|"ảnh chưa quét / chữ + điểm + toạ độ,<br/>ảnh đã che (lỗi -> chưa kết luận)"| VISION
     REJ --> TRACE
     SWAP -->|"request + response"| TRACE
     WEB_AUTH -->|"admin: /internal/traces[/id, /sessions, /export]<br/>(service token + X-Auth-User)"| TRACE

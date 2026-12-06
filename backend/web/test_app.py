@@ -105,13 +105,18 @@ class Upstream(BaseHTTPRequestHandler):
 
 
 class Vision(BaseHTTPRequestHandler):
-    """Service OCR / VLM giả: server.ocr / server.vlm = {bytes ảnh: payload}; ảnh không có -> 500 (lỗi scanner)."""
+    """Service OCR / VLM / redact giả: server.ocr / server.vlm = {bytes ảnh: payload}; ảnh không có -> 500 (lỗi scanner)."""
 
     def do_POST(self):
         kind = self.path.strip('/')
         self.server.calls.append(kind)
-        image = base64.b64decode(json.loads(self.rfile.read(int(self.headers['Content-Length'])))['image'])
-        payload = getattr(self.server, kind).get(image)
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        image = base64.b64decode(body['image'])
+        if kind == 'redact':  # ảnh "đã che" giả: PNG + ảnh gốc, các ô che được ghi lại
+            self.server.redactions.append(body['boxes'])
+            payload = {'image': b64(PNG + b'redacted:' + image)}
+        else:
+            payload = getattr(self.server, kind).get(image)
         data = json.dumps({'model': 'fake-' + kind, **payload} if payload else {'error': 'modelError'}).encode()
         self.send_response(200 if payload else 500)
         self.send_header('Content-Length', str(len(data)))
@@ -177,7 +182,7 @@ class WebTests(unittest.TestCase):
         self.chat_db.unlink(missing_ok=True)
         history.ensure(self.chat_db)
         self.upstream.fail_stream = False
-        self.vision.ocr, self.vision.vlm, self.vision.calls = {}, {}, []
+        self.vision.ocr, self.vision.vlm, self.vision.calls, self.vision.redactions = {}, {}, [], []
         web._attempts.clear()  # giới hạn 20 lần đăng nhập / phút / IP dùng chung cho cả bộ test
 
     def request(self, method, path, body=None, cookie='', *, csrf=True):
@@ -564,11 +569,13 @@ class WebTests(unittest.TestCase):
     def audit_entries(self):
         return [json.loads(line) for line in (self.tmp / 'audit.jsonl').read_text().splitlines()]
 
-    def test_images_are_scanned_before_forwarding_and_again_in_history(self):
+    def test_images_are_scanned_masked_on_the_image_and_rescanned_in_history(self):
         clean, leaked = PNG + b'chart', PNG + b'contact'
-        self.vision.ocr[clean] = {'regions': [{'text': 'Q3 revenue chart', 'score': 0.99}]}
-        self.vision.ocr[leaked] = {'regions': [{'text': 'Gọi chị Lan 0912 345 678', 'score': 0.97},
-                                               {'text': 'mờ', 'score': 0.1}]}
+        self.vision.ocr[clean] = {'regions': [{'text': '売上グラフ', 'score': 0.99, 'box': [0, 0, 90, 20]}]}
+        # OCR làm rơi dấu ("chị" -> "ch"), có chữ Latin nên VLM đọc lại.
+        self.vision.ocr[leaked] = {'regions': [{'text': 'Lich hen', 'score': 0.98, 'box': [0, 0, 90, 20]},
+                                               {'text': 'Goi ch Lan 0912 345 678', 'score': 0.97, 'box': [0, 30, 300, 60]}]}
+        self.vision.vlm[leaked] = {'text': 'Lịch hẹn\nGọi chị Lan 0912 345 678', 'legible': True, 'sensitive': False}
         cookie = self.login('hr1')
         with self.scanning():
             status, events = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Nhận xét biểu đồ',
@@ -587,21 +594,27 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.audit_entries()[-1]['images']['calls'], {'ocr': 1, 'cached': 1})
             self.assertEqual(self.vision.calls, ['ocr'])
 
-            # Ảnh có số điện thoại: chặn ngay ở OCR, không gọi VLM dù có vùng điểm thấp; không lưu câu hỏi.
-            status, error = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Gọi ai?', 'conversation_id': conversation,
-                                               'attachments': [{'name': 'contact.png', 'data': b64(leaked)}]})
-        self.assertEqual(status, 403, error)
-        self.assertIn('Ảnh đính kèm có dữ liệu loại PERSON_NAME, PHONE', error['error']['message'])
-        self.assertEqual(self.vision.calls, ['ocr', 'ocr'])
-        self.assertEqual(self.stored("SELECT count(*) FROM messages WHERE role = 'user'"), [(2,)])
+            # Ảnh có tên và số điện thoại: che ngay trên ảnh rồi gửi; placeholder trùng với phần chữ.
+            status, events = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Gọi 0912 345 678 chưa?',
+                                                'conversation_id': conversation,
+                                                'attachments': [{'name': 'contact.png', 'data': b64(leaked)}]})
+        self.assertEqual(status, 200, events)
+        self.assertEqual(self.vision.calls, ['ocr', 'ocr', 'vlm', 'redact'])
+        self.assertEqual(self.vision.redactions, [[{'box': [0, 30, 300, 60], 'text': '[PHONE_1] [PERSON_NAME_1]'}]])
+        sent = self.payload(events)['input'][-1]['content']
+        self.assertEqual(sent[1]['image_url'], 'data:image/png;base64,' + b64(PNG + b'redacted:' + leaked))
+        self.assertEqual(sent[2]['text'], 'Gọi [PHONE_1] chưa?')
+        self.assertEqual(self.stored("SELECT count(*) FROM messages WHERE role = 'user'"), [(3,)])
         entry = self.audit_entries()[-1]
-        self.assertEqual((entry['action'], entry['images']['blocked'], entry['images']['blocked_labels']),
-                         ('rejected', 1, ['PERSON_NAME', 'PHONE']))
+        self.assertEqual((entry['action'], entry['unscanned_files'], entry['images']['masked'],
+                          entry['images']['regions_masked']), ('forwarded', 0, 1, 1))
+        self.assertEqual(entry['masked']['PERSON_NAME'], 1)
         with closing(sqlite3.connect(self.tmp / 'traces.db')) as db:
             detail = db.execute('SELECT detail FROM traces WHERE id = ?', (entry['request_id'],)).fetchone()[0]
         trace = json.loads(detail)
-        self.assertEqual([(f['label'], f['blocked'], list(f['fields'])) for f in trace['findings']],
-                         [('PHONE', True, ['input[4].content[1]#ocr']), ('PERSON_NAME', True, ['input[4].content[1]#ocr'])])
+        image_findings = sorted((f['label'], field) for f in trace['findings'] for field in f['fields'] if '#' in field)
+        self.assertEqual(image_findings, [('PERSON_NAME', 'input[4].content[1]#vlm'), ('PHONE', 'input[4].content[1]#ocr'),
+                                          ('PHONE', 'input[4].content[1]#vlm')])
         images_span = next(span for span in trace['spans'] if span['name'] == 'images')
         self.assertEqual(images_span['attributes']['images'], 2)
         # Chữ đọc từ ảnh không có trong audit hay trace.
