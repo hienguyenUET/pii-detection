@@ -407,11 +407,13 @@ a.attachment-body:hover .attachment-name { color: var(--accent); }
 .trace-row--child { background: var(--raised); }
 .trace-row--child > td:first-child { position: relative; padding-left: 52px; }
 .trace-row--child > td:first-child::before { content: ''; position: absolute; left: 25px; top: 0; bottom: 0; border-left: 1px solid var(--border); }
-.trace-model { color: var(--muted); }
 .trace-more { padding: 10px; text-align: center; border-top: 1px solid var(--border); }
 .method-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px; font-size: .75rem;
   font-weight: 650; line-height: 1.5; white-space: nowrap; color: var(--m-regex); background: var(--m-regex-bg); }
 .method-chip b { font-variant-numeric: tabular-nums; }
+/* Cột phương pháp phát hiện: mỗi chip một dòng, cùng độ rộng (theo chip dài nhất), căn giữa ô. */
+.method-stack { display: inline-grid; grid-auto-flow: row; gap: 4px; }
+.method-stack .method-chip { justify-content: center; }
 .method-chip--dictionary { color: var(--m-dictionary); background: var(--m-dictionary-bg); }
 .method-chip--ner { color: var(--m-ner); background: var(--m-ner-bg); }
 mark.ph { color: var(--m-regex); background: var(--m-regex-bg); border-radius: 4px; padding: 0 2px; font-weight: 650; }

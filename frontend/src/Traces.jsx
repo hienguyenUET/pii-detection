@@ -198,15 +198,15 @@ function Tokens({ t, analytics }) {
 // Cột Request co giãn lấy phần còn lại (width là độ rộng tối thiểu), không kéo.
 const COLUMNS = [
   { key: 'time', label: 'colTime', width: 250 },
-  { key: 'request', label: 'colRequest', width: 240 },
+  { key: 'model', label: 'model', width: 240 },
   { key: 'user', label: 'fullName', width: 170 },
-  { key: 'username', label: 'username', width: 140 },
-  { key: 'status', label: 'colStatus', width: 170 },
-  { key: 'masking', label: 'colMasking', width: 200 },
+  { key: 'username', label: 'username', width: 140, align: 'center' },
+  { key: 'status', label: 'colStatus', width: 170, align: 'center' },
+  { key: 'masking', label: 'colMasking', width: 200, align: 'center' },
   { key: 'tokens', label: 'colTokens', width: 140, align: 'right' },
   { key: 'duration', label: 'colDuration', width: 110, align: 'right' },
 ];
-const FLEX_COLUMN = 'request';
+const FLEX_COLUMN = 'model';
 const MIN_COLUMN = 72;
 const WIDTHS_KEY = 'dept-trace-columns';
 
@@ -291,22 +291,20 @@ function RequestRow({ t, row, selected, onOpen, child = false }) {
     <TableCell className="trace-time"><Typography variant="body2">{formatTime(row.ts, child)}</Typography>
       <Typography variant="caption" color="text.secondary"><code>{row.id}</code></Typography></TableCell>
     <TableCell className="trace-request">
-      <Typography variant="body2" noWrap><b>{row.method}</b> {row.path}{row.model && <span className="trace-model"> · {row.model}</span>}</Typography>
-      <Typography variant="body2" color="text.secondary" noWrap title={row.preview || row.reason || ''}>
-        {row.preview || row.reason || '—'}</Typography>
+      <Typography variant="body2" noWrap title={row.model || ''}>{row.model || '—'}</Typography>
     </TableCell>
     {child ? <><TableCell /><TableCell /></> : <>
       <TableCell><Typography variant="body2" noWrap title={row.user || ''}>{row.user || '—'}</Typography>
         <Typography variant="caption" color="text.secondary" noWrap component="div">{senderLine(t, row)}</Typography></TableCell>
-      <TableCell><Typography variant="body2" noWrap className="trace-username" title={row.username || ''}>
+      <TableCell align="center"><Typography variant="body2" noWrap className="trace-username" title={row.username || ''}>
         {row.username || '—'}</Typography></TableCell>
     </>}
-    <TableCell><StatusChip t={t} row={row} /></TableCell>
-    <TableCell>
-      {row.masked || row.allowed || row.blocked.length ? <Stack spacing={0.5}>
-        <Stack direction="row" spacing={0.5} sx={{ flexWrap: 'wrap', rowGap: 0.5 }}>
+    <TableCell align="center"><StatusChip t={t} row={row} /></TableCell>
+    <TableCell align="center">
+      {row.masked || row.allowed || row.blocked.length ? <Stack spacing={0.5} sx={{ alignItems: 'center' }}>
+        {row.methods.length > 0 && <Box className="method-stack">
           {row.methods.map(method => <MethodChip key={method} t={t} method={method} />)}
-        </Stack>
+        </Box>}
         <Typography variant="caption" color={row.blocked.length ? 'error' : 'text.secondary'}>
           {row.blocked.length ? `${t('finding_blocked')}: ${row.blocked.join(', ')}`
             : t('maskedCount', { masked: row.masked, allowed: row.allowed })}
@@ -360,12 +358,9 @@ function Sessions({ t, data, open, onOpen }) {
             <TableCell><Typography variant="body2" noWrap title={session.models.join(', ')}>{session.models.join(', ') || '—'}</Typography></TableCell>
             <TableCell><Typography variant="body2" noWrap>{session.user || t('unknownSender')}</Typography>
               <Typography variant="caption" color="text.secondary" noWrap component="div">{senderLine(t, session)}</Typography></TableCell>
-            <TableCell><Typography variant="body2" noWrap className="trace-username">{session.username || '—'}</Typography></TableCell>
-            <TableCell>{session.blocked > 0 || session.rejected > 0
-              ? <Typography variant="body2" color="error">{t('sessionRejected', { count: session.rejected })}</Typography>
-              : <Typography variant="body2" color="text.secondary">—</Typography>}</TableCell>
-            <TableCell><Typography variant="body2" color={session.blocked ? 'error' : 'text.secondary'}>
-              {session.detected ? t('sessionDetected', { count: session.detected, masked: session.masked }) : '—'}</Typography></TableCell>
+            <TableCell align="center"><Typography variant="body2" noWrap className="trace-username">{session.username || '—'}</Typography></TableCell>
+            <TableCell align="center"><Typography variant="body2" color="text.secondary">—</Typography></TableCell>
+            <TableCell align="center"><Typography variant="body2" color="text.secondary">—</Typography></TableCell>
             <TableCell align="right" className="num">{session.requests_with_usage ? <TokenPair input={session.input_tokens} output={session.output_tokens} /> : '—'}</TableCell>
             <TableCell align="right" className="num">{formatDuration(session.duration_ms)}</TableCell>
           </TableRow>
