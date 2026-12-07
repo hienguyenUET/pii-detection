@@ -164,6 +164,8 @@ services:
       - ./backend/data:/app/data  # ghi được: quản lý tài khoản trong bảng users
       # Lịch sử chat (câu hỏi gốc chưa che): chỉ backend thấy, không mount vào laptop hay proxy.
       - ./backend/history:/app/history
+      # Khoá ký phiên đăng nhập (backend tự tạo lần đầu, quyền 600): chỉ backend thấy, giữ qua các lần khởi động lại.
+      - ./backend/secrets:/app/secrets
       - type: bind
         source: ./backend/mdm/tokens/web.token
         target: /run/secrets/web_token

@@ -35,9 +35,12 @@ flowchart LR
     TRACE[("Trace store (logs/traces.db)<br/>header không token, body đã che,<br/>span + bước con (detector; ảnh: resize,<br/>OCR, NER, VLM, redact, recheck),<br/>phát hiện bằng gì")]
     REJ["Từ chối 401 / 403"]
     WEB["Frontend (frontend/, nginx)<br/>đăng nhập, chat, quản lý người dùng,<br/>trace request + policy masking (admin)"]
-    WEB_AUTH["Web backend (backend/web/app.py)<br/>phiên đăng nhập, không giữ key"]
+    WEB_AUTH["Web backend (backend/web/app.py)<br/>phiên = token ký HMAC-SHA256 (web/sessions.py):<br/>v1.payload.chữ ký, hạn cố định 24h,<br/>so dấu mật khẩu mỗi request;<br/>không lưu phiên, không giữ key provider"]
+    SKEY[("Khoá ký phiên (backend/secrets/session.key)<br/>quyền 600, chỉ mount vào backend,<br/>dòng đầu ký, mọi dòng kiểm tra")]
+    SESSCLI["web.sessions (CLI)<br/>rotate: thêm khoá, phiên cũ vẫn dùng được<br/>revoke-all: mọi phiên hết hiệu lực"]
+    KMS["Secrets Manager / KMS<br/>khi triển khai thật"]
     ACCOUNTS[("company.db · users")]
-    CHATDB[("history/chat.db<br/>hội thoại, tin nhắn<br/>bản gốc + bản đã che")]
+    CHATDB[("history/chat.db<br/>hội thoại, tin nhắn<br/>bản gốc + bản đã che;<br/>phiên thu hồi sớm (không chứa token):<br/>đăng xuất, đổi tên / xoá / đặt lại mật khẩu")]
     ANT["Anthropic API"]
     OAI["OpenAI API"]
     FW["Firewall (network/firewall/)<br/>lối ra web duy nhất của laptop,<br/>chặn theo tên miền (rules.json)"]
@@ -57,9 +60,12 @@ flowchart LR
 
     AUTH -->|"gói cá nhân / key riêng /<br/>token lạ / máy bị thu hồi /<br/>tài khoản web không tồn tại"| REJ
     AUTH -->|"hợp lệ"| PATH
-    WEB -->|"/api: đăng nhập, chat,<br/>quản lý tài khoản"| WEB_AUTH
-    WEB_AUTH <-->|"xác thực và kiểm tra quyền admin"| ACCOUNTS
-    WEB_AUTH <-->|"lịch sử của chính tài khoản;<br/>giao diện nhận bản gốc"| CHATDB
+    WEB -->|"/api + cookie token ký (HttpOnly):<br/>đăng nhập, chat, quản lý tài khoản"| WEB_AUTH
+    WEB_AUTH <-->|"mật khẩu, quyền admin"| ACCOUNTS
+    WEB_AUTH <-->|"lịch sử của chính tài khoản<br/>(bản gốc); phiên đã thu hồi"| CHATDB
+    SKEY -->|"ký / kiểm tra token<br/>(hỏng -> 503)"| WEB_AUTH
+    SESSCLI -->|"đổi khoá, không cần restart"| SKEY
+    KMS -.->|"thay file khoá"| SKEY
     WEB_AUTH -->|"prompt + service token<br/>+ X-Auth-User + X-Conversation-Id"| AUTH
     ACCOUNTS -->|"phòng ban của tài khoản web,<br/>tài khoản của laptop"| AUTH
     PATH -->|"không"| REJ

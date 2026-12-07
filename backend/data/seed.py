@@ -9,8 +9,8 @@ dữ liệu nhạy cảm từ cả hai nơi. Cột nào nhạy cảm được kh
 
 Tài khoản web UI: hr1..hr2, it1..it5, sales1..sales4 (theo nhân viên trong mdm/enroll.py),
 mật khẩu mặc định "password" (chỉ lưu hash). it1 là admin, còn lại là user.
-Chạy lại seed sẽ đặt lại toàn bộ mật khẩu về mặc định và xoá lịch sử chat web (history/chat.db),
-vì lịch sử gắn với tài khoản theo username.
+Chạy lại seed sẽ đặt lại toàn bộ mật khẩu về mặc định (mọi phiên đăng nhập hết hiệu lực vì hash mật khẩu đổi)
+và xoá lịch sử chat web (history/chat.db), vì lịch sử gắn với tài khoản theo username.
 """
 import csv
 import sqlite3

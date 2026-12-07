@@ -5,6 +5,8 @@ backend/mdm/devices.json
 
 # Lịch sử chat web: chứa câu hỏi gốc chưa che - không bao giờ commit
 backend/history/
+# Khoá ký phiên đăng nhập web: có nó là tạo được phiên cho mọi tài khoản - không bao giờ commit
+backend/secrets/
 
 # Key / cấu hình local - không bao giờ commit
 .env

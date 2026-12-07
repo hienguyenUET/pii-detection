@@ -19,6 +19,10 @@ Tệp đính kèm (bảng attachments) cũng giữ hai bản: tên và nội dun
 che và (với tệp chữ) nội dung đã che. Ảnh và PDF được gửi nguyên lên provider vì proxy không quét được, nên không có bản che nội dung.
 
 WEB_CHAT_RETENTION_DAYS: số ngày giữ hội thoại kể từ lần cập nhật cuối; 0 (mặc định) = giữ mãi.
+
+Phiên đăng nhập là token ký (web/sessions.py), backend không lưu phiên; ở đây chỉ có phần thu hồi sớm:
+revoked_sessions (id phiên đã đăng xuất, giữ đến khi token hết hạn) và session_epochs (token của username phát
+hành trước not_before không còn dùng được: tài khoản bị đổi tên / xoá).
 """
 import os
 import secrets
@@ -69,6 +73,18 @@ CREATE TABLE IF NOT EXISTS attachments (
     masked_content   TEXT                   -- tệp chữ: nội dung đã che; ảnh / PDF: NULL (gửi nguyên, không quét)
 );
 CREATE INDEX IF NOT EXISTS attachments_by_message ON attachments (message_id, id);
+
+-- Thu hồi phiên sớm (phiên là token ký, xem web/sessions.py). Không có token hay dữ liệu đăng nhập nào ở đây.
+CREATE TABLE IF NOT EXISTS revoked_sessions (
+    id          TEXT PRIMARY KEY,           -- id phiên (claim i) đã đăng xuất
+    expires_at  INTEGER NOT NULL            -- epoch ms = hạn của token; quá hạn thì xoá dòng
+);
+CREATE INDEX IF NOT EXISTS revoked_sessions_by_expiry ON revoked_sessions (expires_at);
+CREATE TABLE IF NOT EXISTS session_epochs (
+    username    TEXT PRIMARY KEY,
+    not_before  INTEGER NOT NULL            -- epoch ms: token của username phát hành trước mốc này bị từ chối
+);
+DROP TABLE IF EXISTS sessions;              -- bảng phiên cũ (trước khi chuyển sang token ký)
 """
 
 
@@ -185,6 +201,31 @@ def delete_user(path: Path, username: str) -> None:
     with connect(path) as db:
         db.execute('DELETE FROM conversations WHERE username = ?', (username,))
 
+
+
+def revoke_session(path: Path, session_id: str, expires_at: int) -> None:
+    """Đăng xuất một phiên: id bị chặn đến khi token hết hạn. Dọn luôn các dòng đã quá hạn."""
+    now = now_ms()
+    with connect(path) as db:
+        db.execute('DELETE FROM revoked_sessions WHERE expires_at <= ?', (now,))
+        db.execute('INSERT OR IGNORE INTO revoked_sessions (id, expires_at) VALUES (?, ?)', (session_id, expires_at))
+
+
+def revoke_user_sessions(path: Path, username: str, max_age_ms: int) -> None:
+    """Mọi token của username phát hành từ trước đến giờ hết hiệu lực. Mốc quá max_age_ms (= hạn token) thì
+    không còn token nào cũ hơn nó, dòng bị dọn."""
+    now = now_ms()
+    with connect(path) as db:
+        db.execute('DELETE FROM session_epochs WHERE not_before <= ?', (now - max_age_ms,))
+        db.execute('INSERT INTO session_epochs (username, not_before) VALUES (?, ?) '
+                   'ON CONFLICT (username) DO UPDATE SET not_before = excluded.not_before', (username, now))
+
+
+def session_revoked(path: Path, session_id: str, username: str, issued_at: int) -> bool:
+    with connect(path) as db:
+        row = db.execute('SELECT EXISTS (SELECT 1 FROM revoked_sessions WHERE id = ?), '
+                         '(SELECT not_before FROM session_epochs WHERE username = ?)', (session_id, username)).fetchone()
+    return bool(row[0]) or (row[1] is not None and issued_at < row[1])
 
 class Turn:
     """Một lượt hỏi - đáp. start() khi proxy đã nhận và che câu hỏi; finish() khi luồng trả lời kết thúc."""

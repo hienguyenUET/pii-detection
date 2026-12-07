@@ -20,14 +20,15 @@ người dùng đã gõ); bản đã che chỉ nằm trong history/chat.db và t
 Biến môi trường: WEB_HOST (127.0.0.1), WEB_PORT (8000), PROXY_URL (http://127.0.0.1:8080),
 WEB_SERVICE_TOKEN_FILE (mdm/tokens/web.token), WEB_SECURE_COOKIE=1 (chạy sau HTTPS), WEB_TRUST_FORWARDED=1 (đứng sau
 nginx của frontend: lấy IP người dùng từ X-Real-IP để giới hạn đăng nhập theo từng người),
-WEB_CHAT_DB (history/chat.db), WEB_CHAT_RETENTION_DAYS (0 = giữ hội thoại mãi).
+WEB_CHAT_DB (history/chat.db), WEB_CHAT_RETENTION_DAYS (0 = giữ hội thoại mãi),
+WEB_SESSION_KEY_FILE (secrets/session.key: khoá ký phiên đăng nhập), WEB_SESSION_TTL_HOURS (24). Phiên là token ký
+HMAC (web/sessions.py), backend không lưu phiên nên khởi động lại không phải đăng nhập lại.
 """
 import base64
 import codecs
 import json
 import os
 import re
-import secrets
 import socket
 import sqlite3
 import sys
@@ -46,7 +47,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 ROOT = Path(__file__).resolve().parent.parent  # backend/
 if __package__ in (None, ""):  # chạy thẳng file: python web/app.py
     sys.path.insert(0, str(ROOT))
-from web import history  # noqa: E402
+from web import history, sessions  # noqa: E402
 from web.auth import ITERATIONS, ROLES, hash_password, verify_password  # noqa: E402
 
 HOST = os.environ.get('WEB_HOST', '127.0.0.1')
@@ -59,7 +60,6 @@ TRUST_FORWARDED = os.environ.get('WEB_TRUST_FORWARDED') == '1'
 SYSTEM = ('Bạn là trợ lý nội bộ của công ty. Trả lời theo ngôn ngữ người dùng. '
           'Giữ nguyên các placeholder như [EMAIL_1]; không đoán giá trị gốc.')
 COOKIE = 'dept_session'
-SESSION_TTL = 8 * 3600
 MAX_BODY = 1024 * 1024
 # Tệp đính kèm của một câu hỏi. Body chat chứa tệp ở dạng base64 nên lớn hơn tổng dung lượng tệp khoảng 1/3.
 MAX_FILES = 5
@@ -84,9 +84,10 @@ TRACE_FILTERS = ('q', 'deep', 'action', 'method', 'label', 'department', 'source
 USERNAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 DUMMY_HASH = f'pbkdf2_sha256${ITERATIONS}${"0" * 32}${"0" * 64}'
 
-# shortcut: phiên và giới hạn đăng nhập nằm trong một tiến trình, dùng kho dùng chung khi chạy nhiều tiến trình.
-_sessions = {}
+# shortcut: giới hạn đăng nhập nằm trong một tiến trình, dùng kho dùng chung khi chạy nhiều tiến trình.
+# Phiên đăng nhập là token ký (web/sessions.py), không nằm trong tiến trình: khởi động lại vẫn còn.
 _attempts = {}
+KEYRING = sessions.Keyring(sessions.KEY_FILE)
 _lock = Lock()
 
 
@@ -410,28 +411,33 @@ class WebApp:
         row = lookup(db, username.strip())
         valid = verify_password(password, row['password_hash'] if row else DUMMY_HASH)
         require(valid and row is not None, 401, 'invalidCredentials')
-        token = secrets.token_urlsafe(32)
-        with _lock:
-            current = lookup(db, row['username'])
-            require(current is not None and current['password_hash'] == row['password_hash'], 401, 'invalidCredentials')
-            expired = [key for key, (_, _, until) in _sessions.items() if until <= now]
-            for key in expired:
-                _sessions.pop(key)
-            _sessions.pop(self.session_cookie(), None)
-            _sessions[token] = (row['username'], row['password_hash'], now + SESSION_TTL)
-        self.respond(200, {'user': public_user(current)}, self.set_cookie(token, SESSION_TTL))
+        current = lookup(db, row['username'])
+        require(current is not None and current['password_hash'] == row['password_hash'], 401, 'invalidCredentials')
+        keys = self.session_keys()
+        # Mật khẩu đổi ngay sau bước trên thì token vẫn được cấp nhưng không dùng được: signed_in so lại dấu mật khẩu.
+        token, session = sessions.issue(keys, row['username'], row['password_hash'])
+        self.end_session(keys)  # đăng nhập lại trên trình duyệt này: phiên cũ (nếu có) hết hiệu lực
+        self.respond(200, {'user': public_user(current)}, self.set_cookie(token, sessions.TTL))
+
+    def session_keys(self):
+        try:
+            return KEYRING.keys()
+        except (OSError, sessions.SessionKeyError) as error:
+            print(f'[web] không đọc được khoá ký phiên: {error}', flush=True)
+            raise APIError(503, 'serviceUnavailable') from error
+
+    def end_session(self, keys):
+        session = sessions.verify(keys, self.session_cookie())
+        if session is not None:
+            history.revoke_session(self.chat_db, session.id, session.expires_at)
 
     def signed_in(self, db):
-        token = self.session_cookie()
-        with _lock:
-            session = _sessions.get(token)
+        session = sessions.verify(self.session_keys(), self.session_cookie())
         require(session is not None, 401, 'signInRequired')
-        username, password_hash, until = session
-        row = lookup(db, username) if time.monotonic() < until else None
-        if row is None or row['password_hash'] != password_hash:
-            with _lock:
-                _sessions.pop(token, None)
-            raise APIError(401, 'signInRequired')
+        row = lookup(db, session.username)
+        require(row is not None and session.matches(row['password_hash'])
+                and not history.session_revoked(self.chat_db, session.id, session.username, session.issued_at),
+                401, 'signInRequired')
         return row
 
     def api(self, path, method):
@@ -439,8 +445,7 @@ class WebApp:
             # Trình duyệt không thể gửi header này từ origin khác nếu không có CORS preflight.
             require(self.http.headers.get('X-Dept-Web') == '1', 403, 'forbidden')
         if path == '/api/logout' and method == 'POST':
-            with _lock:
-                _sessions.pop(self.session_cookie(), None)
+            self.end_session(self.session_keys())
             return self.respond(200, {}, self.set_cookie('', 0))
         with closing(sqlite3.connect(self.db_file.as_uri() + '?mode=rw', uri=True)) as db:
             db.row_factory = sqlite3.Row
@@ -574,11 +579,8 @@ class WebApp:
             history.delete_user(self.chat_db, username)
         elif not reset and invalidate:
             history.rename_user(self.chat_db, username, new_username)
-        if invalidate:
-            with _lock:
-                expired = [key for key, (owner, _, _) in _sessions.items() if owner == username]
-                for key in expired:
-                    _sessions.pop(key)
+        if invalidate:  # đổi tên / xoá / đặt lại mật khẩu: mọi phiên đang mở của tài khoản hết hiệu lực
+            history.revoke_user_sessions(self.chat_db, username, sessions.TTL * 1000)
         return self.respond(200, {})
 
     def chat(self, user):
@@ -715,6 +717,10 @@ def main():
     if not SERVICE_TOKEN_FILE.is_file():
         sys.exit(f'Thiếu service token {SERVICE_TOKEN_FILE}: chạy mdm/enroll.py (hoặc docker compose run --rm init).')
     history.ensure(history.CHAT_DB)
+    try:
+        KEYRING.keys()  # tạo khoá ký khi chưa có, file hỏng thì dừng ngay
+    except (OSError, sessions.SessionKeyError) as error:
+        sys.exit(f'Khoá ký phiên đăng nhập: {error}')
     Thread(target=purge_history, daemon=True).start()
     print(f'[web] listening on http://{HOST}:{PORT}  proxy: {PROXY_URL}  db: {DB_FILE}  '
           f'chat: {history.CHAT_DB} (giữ {f"{history.RETENTION_DAYS} ngày" if history.RETENTION_DAYS > 0 else "mãi"})',

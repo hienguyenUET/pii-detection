@@ -6,14 +6,16 @@ import base64
 import copy
 import hashlib
 import http.client
+import io
 import itertools
 import json
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
 import unittest
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from select import select
@@ -28,7 +30,7 @@ from ner_client import NerClient  # noqa: E402
 from policy_store import PolicyStore  # noqa: E402
 from vision_client import VisionClient  # noqa: E402
 from web import app as web  # noqa: E402
-from web import history  # noqa: E402
+from web import history, sessions  # noqa: E402
 from web.auth import USERS_SCHEMA, hash_password  # noqa: E402
 
 SERVICE_TOKEN = 'svc-web-test'
@@ -170,6 +172,8 @@ class WebTests(unittest.TestCase):
                                                PROXY_URL=f'http://127.0.0.1:{cls.proxy_server.server_port}'))
         cls.chat_db = cls.tmp / 'chat.db'
         resources.enter_context(patch.object(history, 'CHAT_DB', cls.chat_db))
+        cls.key_file = cls.tmp / 'secrets' / 'session.key'  # tạo ở lần đăng nhập đầu, không đụng backend/secrets/
+        resources.enter_context(patch.object(web, 'KEYRING', sessions.Keyring(cls.key_file)))
         cls.server = cls.start_server(resources, web.Handler)
         upstream = cls.upstream = cls.start_server(resources, Upstream)
         upstream.finish_stream = threading.Event()
@@ -274,6 +278,65 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.request('DELETE', '/api/users/it1', cookie=admin)[0], 409)
         self.assertEqual(self.request('POST', '/api/logout', cookie=admin)[0], 200)
         self.assertEqual(self.request('GET', '/api/session', cookie=admin)[0], 401)
+
+    def session(self, cookie, server=None):
+        with closing(http.client.HTTPConnection('127.0.0.1', (server or self.server).server_port, timeout=5)) as conn:
+            conn.request('GET', '/api/session', headers={'Cookie': cookie})
+            response = conn.getresponse()
+            data = json.loads(response.read())
+            return response.status, data.get('user', {}).get('username')
+
+    def test_signed_session_survives_restart_and_expires(self):
+        status, _, header = self.request('POST', '/api/login', {'username': 'hr1', 'password': self.password})
+        self.assertEqual(status, 200)
+        self.assertIn(f'Max-Age={24 * 3600}', header)
+        cookie = header.split(';')[0]
+        token = cookie.split('=', 1)[1]
+        self.assertEqual(token.split('.')[0], 'v1')
+        self.assertEqual(stat.S_IMODE(self.key_file.stat().st_mode), 0o600)
+        # Backend không lưu phiên: chat.db không có token, backend khởi động lại (handler mới) vẫn nhận.
+        self.assertNotIn(token.encode(), self.chat_db.read_bytes())
+        with ExitStack() as resources:
+            self.assertEqual(self.session(cookie, self.start_server(resources, web.Handler)), (200, 'hr1'))
+        # Sửa payload (đổi username) hoặc chữ ký: không dùng được.
+        version, payload, signature = token.split('.')
+        claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+        forged = base64.urlsafe_b64encode(json.dumps({**claims, 'u': 'it1'}).encode()).rstrip(b'=').decode()
+        self.assertEqual(self.session(f'dept_session={version}.{forged}.{signature}')[0], 401)
+        self.assertEqual(self.session(f'dept_session={version}.{payload}.{signature[:-2]}AA')[0], 401)
+        # Quá 24 giờ kể từ lúc đăng nhập: phải đăng nhập lại.
+        keys = web.KEYRING.keys()
+        old, _ = sessions.issue(keys, 'hr1', self.password_hash, sessions.now_ms() - sessions.TTL * 1000 - 1)
+        self.assertEqual(self.session(f'dept_session={old}')[0], 401)
+        # Đăng xuất chỉ chặn phiên đó; phiên khác của cùng tài khoản vẫn dùng được.
+        other = self.login('hr1')
+        self.assertEqual(self.request('POST', '/api/logout', cookie=cookie)[0], 200)
+        self.assertEqual(self.session(cookie)[0], 401)
+        self.assertEqual(self.session(other), (200, 'hr1'))
+        # Đổi khoá (rotate): phiên cũ vẫn dùng được; thay toàn bộ khoá (revoke-all): mọi phiên hết hiệu lực.
+        with patch.object(sessions, 'KEY_FILE', self.key_file), redirect_stdout(io.StringIO()):
+            sessions.main(['rotate'])
+            self.assertEqual(len(web.KEYRING.keys()), 2)
+            self.assertEqual(self.session(other), (200, 'hr1'))
+            rotated = self.login('hr1')
+            sessions.main(['revoke-all'])
+        self.assertEqual(self.session(other)[0], 401)
+        self.assertEqual(self.session(rotated)[0], 401)
+        # File khoá hỏng hoặc quyền rộng: từ chối (fail closed), không bỏ qua kiểm tra.
+        fresh = self.login('hr1')
+        self.key_file.chmod(0o644)
+        try:
+            self.assertEqual(self.session(fresh)[0], 503)
+        finally:
+            self.key_file.chmod(0o600)
+        self.assertEqual(self.session(fresh), (200, 'hr1'))
+        # Đổi tên rồi đổi lại tên cũ (cùng mật khẩu): token phát hành trước đó không sống lại.
+        admin = self.login('it1')
+        profile = {'full_name': 'Nhân viên', 'department': 'HR', 'role': 'user'}
+        self.assertEqual(self.request('PUT', '/api/users/hr1', {**profile, 'username': 'hr9'}, admin)[0], 200)
+        self.assertEqual(self.request('PUT', '/api/users/hr9', {**profile, 'username': 'hr1'}, admin)[0], 200)
+        self.assertEqual(self.session(fresh)[0], 401)
+        self.assertEqual(self.session(self.login('hr1')), (200, 'hr1'))
 
     def test_user_lifecycle_and_role_changes(self):
         admin = self.login('it1')

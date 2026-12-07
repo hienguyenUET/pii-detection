@@ -52,7 +52,7 @@ backend/                 web API, dữ liệu, MDM giả lập, laptop giả l�
   web/app.py               web API: đăng nhập, quản lý người dùng, chat (gọi proxy qua HTTP, không giữ key)
   web/auth.py              schema bảng users, băm / kiểm tra mật khẩu
   web/history.py           lịch sử hội thoại web: schema và truy vấn của history/chat.db
-  history/chat.db          lịch sử chat web (backend tự tạo; không commit, không mount vào laptop / proxy)
+  history/chat.db          lịch sử chat web + danh sách phiên đã thu hồi (backend tự tạo; không commit, không mount vào laptop / proxy)
   data/seed.py             tạo mock data: company.db (SQLite) + customers.csv + contracts.csv + bảng users
   data/catalog.json        cột nào nhạy cảm, gắn nhãn gì
   mdm/enroll.py            đăng ký 11 laptop, cấp device token + service token của web -> devices.json (chỉ lưu hash)
@@ -180,7 +180,7 @@ Proxy tự đọc `network/.env` khi khởi động; biến đặt sẵn trong s
 
 ## Web backend và proxy
 
-Backend không giữ key Anthropic / OpenAI nào. Mỗi lượt chat trên web, backend kiểm tra phiên đăng nhập rồi gọi proxy qua HTTP bằng service token (`backend/mdm/tokens/web.token`, `devices.json` chỉ lưu hash trong `services`) kèm header `X-Auth-User` là tài khoản đang đăng nhập. Proxy tra bảng `users` để lấy phòng ban, áp policy, che, ghi audit, bỏ `X-Auth-User` rồi mới gửi lên provider. Tài khoản không tồn tại → 403, thiếu `X-Auth-User` → 401. Danh sách model do proxy quyết định: backend gọi `GET /internal/models` (chỉ service token, kèm `X-Auth-User`) rồi chuyển nguyên kết quả cho giao diện. Proxy đọc `network/proxy/models.json` và đánh dấu một model là dùng được khi bên đó có key tổ chức, phòng ban của tài khoản được gọi path chat của bên đó trong `policy.json`, và provider xác nhận model còn tồn tại. Key không rời proxy. Sửa `models.json` có hiệu lực ngay ở request kế tiếp. Phiên đăng nhập lưu trong bộ nhớ backend, hết khi backend khởi động lại.
+Backend không giữ key Anthropic / OpenAI nào. Mỗi lượt chat trên web, backend kiểm tra phiên đăng nhập rồi gọi proxy qua HTTP bằng service token (`backend/mdm/tokens/web.token`, `devices.json` chỉ lưu hash trong `services`) kèm header `X-Auth-User` là tài khoản đang đăng nhập. Proxy tra bảng `users` để lấy phòng ban, áp policy, che, ghi audit, bỏ `X-Auth-User` rồi mới gửi lên provider. Tài khoản không tồn tại → 403, thiếu `X-Auth-User` → 401. Danh sách model do proxy quyết định: backend gọi `GET /internal/models` (chỉ service token, kèm `X-Auth-User`) rồi chuyển nguyên kết quả cho giao diện. Proxy đọc `network/proxy/models.json` và đánh dấu một model là dùng được khi bên đó có key tổ chức, phòng ban của tài khoản được gọi path chat của bên đó trong `policy.json`, và provider xác nhận model còn tồn tại. Key không rời proxy. Sửa `models.json` có hiệu lực ngay ở request kế tiếp. Phiên đăng nhập là token ký HMAC-SHA256 giống phiên console AWS (`backend/web/sessions.py`): cookie chứa tài khoản, hạn và chữ ký; backend không lưu phiên, chỉ giữ khoá ký `backend/secrets/session.key` (tự tạo lần đầu, quyền 600, không commit, chỉ mount vào backend). Khởi động lại backend không phải đăng nhập lại. Phiên hết hạn sau 24 giờ kể từ lúc đăng nhập (`WEB_SESSION_TTL_HOURS`), hoặc sớm hơn khi đăng xuất, đổi / đặt lại mật khẩu, đổi tên hoặc xoá tài khoản. Đổi khoá: `uv run python -m web.sessions rotate` (phiên cũ vẫn dùng được), đăng xuất tất cả: `uv run python -m web.sessions revoke-all`. Triển khai thật thì lấy khoá từ Secrets Manager / KMS thay cho file.
 
 ### Lịch sử hội thoại
 

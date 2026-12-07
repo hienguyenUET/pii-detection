@@ -19,7 +19,7 @@ Web xác thực bằng bảng `users` trong `backend/data/company.db`. Chat dùn
 
 Sau khi đăng nhập, frontend gọi `GET /api/models`. BFF chuyển nguyên danh sách do proxy trả về: proxy giữ key tổ chức trong `network/.env` và tự quyết định model nào dùng được với phòng ban của tài khoản. Frontend chỉ nhận thông tin model và cờ `available`. `PROXY_DRY_RUN=1` dùng danh sách local của provider đã cấu hình, nên có thể dùng giá trị `demo-only` để thử luồng OpenAI. Để gọi API thật, cấu hình key tổ chức trong `network/.env` rồi chạy lại proxy.
 
-Môi trường ngoài máy local cần HTTPS, `WEB_SECURE_COOKIE=1` và mật khẩu riêng cho tài khoản mẫu. Phiên đăng nhập hết hạn sau 8 giờ hoặc khi web backend khởi động lại. Luồng Docker vẫn phục vụ cả client MDM.
+Môi trường ngoài máy local cần HTTPS, `WEB_SECURE_COOKIE=1` và mật khẩu riêng cho tài khoản mẫu. Phiên đăng nhập là token ký, hết hạn sau 24 giờ kể từ lúc đăng nhập (`WEB_SESSION_TTL_HOURS`), không mất khi web backend khởi động lại. Luồng Docker vẫn phục vụ cả client MDM.
 
 ## Model và effort
 
