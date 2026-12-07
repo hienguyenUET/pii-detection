@@ -9,6 +9,7 @@ import { AddRounded, CloseRounded, DataObjectRounded, DownloadRounded, KeyboardA
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { api } from './api.js';
+import FixedLabel from './FixedLabel.jsx';
 import { conversationOf, curlOf, download, formatDuration, methodByPlaceholder, parseJson, prettyBody, readResponse,
   rehypePlaceholders, splitPlaceholders, structuralDiff, toolsOf } from './traces.js';
 import { CopyButton, formatTime, MethodChip, numbers, StatusChip, tokenText, typing } from './traceUi.jsx';
@@ -304,7 +305,7 @@ function SpanFlow({ t, tree, total, selected, onSelect, expanded, onExpand }) {
         <Tooltip title={t('zoomOut')}><IconButton size="small" aria-label={t('zoomOut')} onClick={() => zoomCenter(1 / ZOOM_STEP)}
           disabled={view.k <= ZOOM_MIN}><RemoveRounded fontSize="small" /></IconButton></Tooltip>
         <Tooltip title={t('zoomReset')}><Button size="small" className="span-flow-zoom" onClick={home}>
-          {Math.round(view.k * 100)}%</Button></Tooltip>
+          <FixedLabel texts={[`${ZOOM_MAX * 100}%`]}>{Math.round(view.k * 100)}%</FixedLabel></Button></Tooltip>
         <Tooltip title={t('zoomIn')}><IconButton size="small" aria-label={t('zoomIn')} onClick={() => zoomCenter(ZOOM_STEP)}
           disabled={view.k >= ZOOM_MAX}><AddRounded fontSize="small" /></IconButton></Tooltip>
         <Tooltip title={t('zoomFit')}><IconButton size="small" aria-label={t('zoomFit')}
@@ -354,7 +355,8 @@ function SpanBreakdown({ t, spans, selected, onSelect }) {
   const span = spans[selected];
   return <Section title={t('spans')} aside={<ToggleButtonGroup size="small" exclusive value={view} onChange={choose}
     aria-label={t('spanView')}>
-    {SPAN_VIEWS.map(option => <ToggleButton key={option} value={option}>{t(`spanView_${option}`)}</ToggleButton>)}
+    {SPAN_VIEWS.map(option => <ToggleButton key={option} value={option}>
+      <FixedLabel keys={[`spanView_${option}`]}>{t(`spanView_${option}`)}</FixedLabel></ToggleButton>)}
   </ToggleButtonGroup>}>
     {view === 'list' ? <SpanList {...props} /> : <SpanFlow {...props} onExpand={() => setExpanded(true)} />}
     <Dialog open={expanded && view === 'graph'} onClose={() => setExpanded(false)} fullWidth maxWidth="xl"
@@ -433,7 +435,8 @@ function Conversation({ t, trace, response, methods }) {
   return <Stack spacing={1.5}>
     <Box className="conversation-head">
       <ToggleButtonGroup size="small" exclusive value={view} onChange={choose} aria-label={t('conversationView')}>
-        {VIEWS.map(option => <ToggleButton key={option} value={option}>{t(`view_${option}`)}</ToggleButton>)}
+        {VIEWS.map(option => <ToggleButton key={option} value={option}>
+          <FixedLabel keys={[`view_${option}`]}>{t(`view_${option}`)}</FixedLabel></ToggleButton>)}
       </ToggleButtonGroup>
     </Box>
     {turns.map((turn, index) => <Box key={index} className={`turn turn--${turn.role}`}>
@@ -517,7 +520,7 @@ function DiffTab({ t, trace, methods, onNavigate, onExpired }) {
   const { full } = numbers();
   return <Stack spacing={2.5}>
     <Alert severity="info" variant="outlined" action={<Button color="inherit" size="small" onClick={() => onNavigate(previous.id)}>
-      {t('openPrevious')}</Button>}>
+      <FixedLabel keys={['openPrevious']}>{t('openPrevious')}</FixedLabel></Button>}>
       {t('diffAgainst', { id: previous.id, time: formatTime(previous.ts, true) })}
     </Alert>
     {!diff ? <Alert severity="warning">{t('diffUnavailable')}</Alert> : <>
@@ -688,6 +691,8 @@ export default function TraceDetail({ t, id, position, onStep, onNavigate, onClo
   const methods = useMemo(() => methodByPlaceholder(trace?.findings), [trace]);
   const tools = useMemo(() => toolsOf(parseJson(trace?.request?.body)), [trace]);
   const selectedSpan = trace?.spans?.[span];
+  const tabLabel = (key, count) => <span><FixedLabel keys={[key]}>{t(key)}</FixedLabel>
+    {count ? <b className="tab-count">{count}</b> : null}</span>;
   const { full } = numbers();
   const cache = trace && (trace.cache_read_tokens || trace.cache_write_tokens)
     ? t('cacheValue', { read: full.format(trace.cache_read_tokens || 0), write: full.format(trace.cache_write_tokens || 0) }) : null;
@@ -756,13 +761,12 @@ export default function TraceDetail({ t, id, position, onStep, onNavigate, onClo
       <Box className="trace-main">
         <Tabs value={tab} onChange={(event, value) => setTab(value)} variant="scrollable" allowScrollButtonsMobile
           aria-label={t('traceDetail')} className="trace-tabs">
-          <Tab value="conversation" label={t('tabConversation')} />
-          <Tab value="diff" label={t('tabDiff')} />
-          <Tab value="tools" label={<span>{t('tabTools')}{tools.length ? <b className="tab-count">{tools.length}</b> : null}</span>} />
-          <Tab value="detections" label={<span>{t('tabDetections')}{trace.findings?.length
-            ? <b className="tab-count">{trace.findings.length}</b> : null}</span>} />
-          <Tab value="request" label={t('tabRequest')} />
-          <Tab value="response" label={t('tabResponse')} />
+          <Tab value="conversation" label={tabLabel('tabConversation')} />
+          <Tab value="diff" label={tabLabel('tabDiff')} />
+          <Tab value="tools" label={tabLabel('tabTools', tools.length)} />
+          <Tab value="detections" label={tabLabel('tabDetections', trace.findings?.length)} />
+          <Tab value="request" label={tabLabel('tabRequest')} />
+          <Tab value="response" label={tabLabel('tabResponse')} />
         </Tabs>
         <Box className="trace-tab-panel" role="tabpanel">
           {tab === 'conversation' && <Conversation {...{ t, trace, response, methods }} />}

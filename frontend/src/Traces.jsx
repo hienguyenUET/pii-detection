@@ -10,6 +10,7 @@ import { Alert, Box, Button, Chip, CircularProgress, Drawer, IconButton, InputAd
 import { ChevronRightRounded, DownloadRounded, ExpandMoreRounded, ManageSearchRounded, RefreshRounded,
   SearchRounded } from '@mui/icons-material';
 import { api } from './api.js';
+import FixedLabel from './FixedLabel.jsx';
 import { ChartCard, DataTable, Legend, StackedBars, StackedColumns } from './charts.jsx';
 import TraceDetail from './TraceDetail.jsx';
 import { bucketLabel, bucketRange, download, formatDuration, METHODS } from './traces.js';
@@ -78,7 +79,8 @@ function TokensByGroup({ t, kit, tokensBy, wide }) {
   return <ChartCard t={t} title={t('chartTokensBy')} subtitle={t('chartTokensByHint')} wide={wide}
     actions={<ToggleButtonGroup size="small" exclusive value={group} aria-label={t('groupBy')}
       onChange={(event, value) => value && setGroup(value)}>
-      {GROUPS.map(key => <ToggleButton key={key} value={key}>{t(`groupBy_${key}`)}</ToggleButton>)}
+      {GROUPS.map(key => <ToggleButton key={key} value={key}>
+        <FixedLabel keys={[`groupBy_${key}`]}>{t(`groupBy_${key}`)}</FixedLabel></ToggleButton>)}
     </ToggleButtonGroup>}
     legend={<Legend series={tokens} />}
     table={<DataTable columns={[{ key: 'key', label: t(`groupBy_${group}`), render: groupName }, ...kit.numeric(tokens),
@@ -156,7 +158,8 @@ function Sensitive({ t, analytics, onShowRequests }) {
           <TableCell align="right" className="num">{kit.format(rule.count)}</TableCell>
           <TableCell align="right" className="num">{kit.format(rule.requests)}</TableCell>
           <TableCell align="right"><Button size="small" endIcon={<ChevronRightRounded />}
-            onClick={() => onShowRequests({ label: rule.label, method: rule.method })}>{t('viewRequests')}</Button></TableCell>
+            onClick={() => onShowRequests({ label: rule.label, method: rule.method })}>
+              <FixedLabel keys={['viewRequests']}>{t('viewRequests')}</FixedLabel></Button></TableCell>
         </TableRow>)}</TableBody>
       </Table></TableContainer> : <Typography color="text.secondary" sx={{ p: 3 }}>{t('noDetectionsYet')}</Typography>}
     </Paper>
@@ -323,7 +326,8 @@ function Requests({ t, data, open, onOpen, loadMore, more }) {
         onOpen={() => onOpen(row.id, data.traces.map(item => item.id))} />)}
       {!data.traces.length && <EmptyRow t={t} />}
     </TraceTable>
-    {data.next && <Box className="trace-more"><Button onClick={loadMore} loading={more}>{t('loadMore')}</Button></Box>}
+    {data.next && <Box className="trace-more"><Button onClick={loadMore} loading={more}>
+      <FixedLabel keys={['loadMore']}>{t('loadMore')}</FixedLabel></Button></Box>}
   </Paper>;
 }
 
@@ -429,8 +433,9 @@ function RangeFilter({ t, filters, options, label, allLabel, onChange }) {
         {field('to')}
         {invalid && <Typography variant="caption" color="error">{t('rangeInvalid')}</Typography>}
         <Stack direction="row" spacing={1} sx={{ justifyContent: 'flex-end' }}>
-          <Button color="inherit" onClick={() => setDraft(null)}>{t('cancel')}</Button>
-          <Button type="submit" variant="contained" disabled={invalid || (!draft.from && !draft.to)}>{t('applyRange')}</Button>
+          <Button color="inherit" onClick={() => setDraft(null)}><FixedLabel keys={['cancel']}>{t('cancel')}</FixedLabel></Button>
+          <Button type="submit" variant="contained" disabled={invalid || (!draft.from && !draft.to)}>
+            <FixedLabel keys={['applyRange']}>{t('applyRange')}</FixedLabel></Button>
         </Stack>
       </Box>}
     </Popover>
@@ -571,17 +576,17 @@ export default function Traces({ t, onExpired }) {
         <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
           {section === 'requests' && <ToggleButtonGroup size="small" exclusive value={sessionView ? 'sessions' : 'list'}
             aria-label={t('traceView')} onChange={(event, value) => value && setParams(value === 'list' ? { view: 'list' } : {})}>
-            <ToggleButton value="sessions">{t('traceView_sessions')}</ToggleButton>
-            <ToggleButton value="list">{t('traceView_list')}</ToggleButton>
+            <ToggleButton value="sessions"><FixedLabel keys={['traceView_sessions']}>{t('traceView_sessions')}</FixedLabel></ToggleButton>
+            <ToggleButton value="list"><FixedLabel keys={['traceView_list']}>{t('traceView_list')}</FixedLabel></ToggleButton>
           </ToggleButtonGroup>}
           {section === 'requests' && <Button color="inherit" startIcon={<DownloadRounded />} onClick={exportTraces}
-            loading={exporting} loadingPosition="start">{t('exportTraces')}</Button>}
+            loading={exporting} loadingPosition="start"><FixedLabel keys={['exportTraces']}>{t('exportTraces')}</FixedLabel></Button>}
           <Button variant="outlined" color="inherit" startIcon={<RefreshRounded />}
-            onClick={() => setVersion(value => value + 1)}>{t('refresh')}</Button>
+            onClick={() => setVersion(value => value + 1)}><FixedLabel keys={['refresh']}>{t('refresh')}</FixedLabel></Button>
         </Stack>
       </Box>
       {error && <Alert severity="error" sx={{ mb: 2 }} action={<Button color="inherit"
-        onClick={() => setVersion(value => value + 1)}>{t('retry')}</Button>}>{t(error)}</Alert>}
+        onClick={() => setVersion(value => value + 1)}><FixedLabel keys={['retry']}>{t('retry')}</FixedLabel></Button>}>{t(error)}</Alert>}
       {notice && <Alert severity="info" sx={{ mb: 2 }} onClose={() => setNotice('')}>{notice}</Alert>}
       <Paper variant="outlined" className="directory trace-filters">
         <Box className="directory-toolbar trace-toolbar">
@@ -603,7 +608,7 @@ export default function Traces({ t, onExpired }) {
             {options[key].map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
           </TextField>)}
           {active > 0 && <Button color="inherit" size="small" onClick={() => { setSearch(''); setFilters(EMPTY_FILTERS); }}>
-            {t('clearFilters', { count: active })}</Button>}
+            <FixedLabel keys={['clearFilters']} values={{ count: 88 }}>{t('clearFilters', { count: active })}</FixedLabel></Button>}
         </Box>
       </Paper>
       {!data ? !error && <Box className="directory-loading"><CircularProgress size={24} aria-label={t('load')} /></Box>

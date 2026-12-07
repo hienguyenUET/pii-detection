@@ -11,6 +11,7 @@ import { AddRounded, AutoAwesomeRounded, CheckRounded, CloseRounded, DarkModeOut
 import { ThemeProvider } from '@mui/material/styles';
 import { api } from './api.js';
 import { languages, translator } from './i18n.js';
+import FixedLabel from './FixedLabel.jsx';
 import { workspaceTheme } from './theme.js';
 import './styles.css';
 
@@ -40,13 +41,15 @@ function Brand({ t }) {
   </Box>;
 }
 
+const LANGUAGE_SHORT = { en: 'EN', vi: 'VI', ja: '日本語' };
+
 function Preferences({ t, language, setLanguage, mode, setMode }) {
   const [anchor, setAnchor] = useState(null);
   const modeLabel = t(mode === 'dark' ? 'themeLight' : 'themeDark');
   return <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center' }}>
     <Button color="inherit" aria-label={t('language')} aria-haspopup="menu" aria-expanded={Boolean(anchor)}
       startIcon={<TranslateRounded fontSize="small" />} onClick={event => setAnchor(event.currentTarget)}>
-      {language === 'vi' ? 'VI' : language === 'ja' ? '日本語' : 'EN'}
+      <FixedLabel texts={Object.values(LANGUAGE_SHORT)}>{LANGUAGE_SHORT[language]}</FixedLabel>
     </Button>
     <Menu anchorEl={anchor} open={Boolean(anchor)} onClose={() => setAnchor(null)}
       anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }} transformOrigin={{ vertical: 'top', horizontal: 'right' }}

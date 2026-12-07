@@ -4,6 +4,7 @@ import { Alert, Avatar, Box, Button, Chip, CircularProgress, Dialog, DialogActio
   Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography } from '@mui/material';
 import { AddRounded, DeleteOutlineRounded, EditOutlined, KeyOutlined, MoreHorizRounded } from '@mui/icons-material';
 import { api } from './api.js';
+import FixedLabel from './FixedLabel.jsx';
 
 const operations = [
   { kind: 'edit', title: 'editUser', icon: EditOutlined },
@@ -21,6 +22,7 @@ function UserDialog({ dialog, onClose, departments, current, t, onDone }) {
   const remove = kind === 'delete';
   const reset = kind === 'reset';
   const title = add ? 'addUser' : operations.find(action => action.kind === kind).title;
+  const submitKey = remove ? 'delete' : add ? 'addUser' : 'save';
   async function submit(event) {
     event.preventDefault();
     if (busy) return;
@@ -68,9 +70,10 @@ function UserDialog({ dialog, onClose, departments, current, t, onDone }) {
       </Stack>
     </DialogContent>
     <DialogActions sx={{ px: 3, pb: 2.5 }}>
-      <Button color="inherit" onClick={onClose} disabled={busy} autoFocus={remove}>{t('cancel')}</Button>
+      <Button color="inherit" onClick={onClose} disabled={busy} autoFocus={remove}>
+        <FixedLabel keys={['cancel']}>{t('cancel')}</FixedLabel></Button>
       <Button type="submit" variant="contained" color={remove ? 'error' : 'primary'} disabled={busy}>
-        {t(busy ? 'load' : remove ? 'delete' : add ? 'addUser' : 'save')}
+        <FixedLabel keys={['load', submitKey]}>{t(busy ? 'load' : submitKey)}</FixedLabel>
       </Button>
     </DialogActions>
   </Dialog>;
@@ -125,11 +128,11 @@ export default function Users({ t, user, onUser, onExpired }) {
         <Box><Typography component="h1" className="section-title">{t('users')}</Typography>
           <Typography color="text.secondary">{t('userIntro')}</Typography></Box>
         <Button variant="contained" startIcon={<AddRounded />} disabled={!departments.length}
-          onClick={() => openDialog('add')}>{t('addUser')}</Button>
+          onClick={() => openDialog('add')}><FixedLabel keys={['addUser']}>{t('addUser')}</FixedLabel></Button>
       </Box>
       {notice && <Alert severity="success" onClose={() => setNotice('')} sx={{ mb: 2 }}>{t(notice)}</Alert>}
       {error && <Alert severity="error" sx={{ mb: 2 }} action={<Button color="inherit"
-        onClick={() => setVersion(value => value + 1)}>{t('retry')}</Button>}>{t(error)}</Alert>}
+        onClick={() => setVersion(value => value + 1)}><FixedLabel keys={['retry']}>{t('retry')}</FixedLabel></Button>}>{t(error)}</Alert>}
       <Paper variant="outlined" className="directory">
         <Box className="directory-toolbar">
           <TextField select size="small" label={t('department')} value={department} disabled={!data}

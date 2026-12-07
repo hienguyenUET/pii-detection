@@ -9,6 +9,7 @@ import { api } from './api.js';
 import { addAttachments, formatSize, MAX_FILES } from './attachments.js';
 import { ScrollJump, TurnNav } from './ChatNav.jsx';
 import { chatDeltas, paceReply } from './chatStream.js';
+import FixedLabel from './FixedLabel.jsx';
 import PromptEditor from './PromptEditor.jsx';
 import { composerSelectMenu } from './theme.js';
 
@@ -22,7 +23,8 @@ function Markdown({ children }) {
 function Choice({ label, value, onChange, icon, children, renderValue, disabled, className = '' }) {
   const { transitions } = useTheme();
   return <Select size="small" value={value} onChange={onChange} disabled={disabled} displayEmpty
-    renderValue={selected => <span className="composer-choice-label">{icon}{renderValue(selected)}</span>}
+    renderValue={selected => <span className="composer-choice-label">{icon}
+      <span className="composer-choice-text">{renderValue(selected)}</span></span>}
     inputProps={{ 'aria-label': label }}
     MenuProps={{ ...composerSelectMenu, transitionDuration: transitions.duration.short }}
     className={`composer-select ${className}`}>{children}</Select>;
@@ -350,7 +352,7 @@ export default function Chat({ t, hidden, onExpired, conversation, updateConvers
       {(modelError || (models.length > 0 && !model)) && <Alert severity={modelError ? 'error' : 'warning'}
         action={<Button color="inherit" onClick={() => {
         setModelError(''); setModelReload(value => value + 1);
-      }}>{t('retry')}</Button>}>{t(modelError || 'noAvailableModels')}</Alert>}
+      }}><FixedLabel keys={['retry']}>{t('retry')}</FixedLabel></Button>}>{t(modelError || 'noAvailableModels')}</Alert>}
       {error && <Alert severity="error" onClose={() => updateConversation(id, { error: '' })}>{t(error)}</Alert>}
       <Box component="form" className="composer" onSubmit={send} {...fileEvents}>
         <Attachments items={attachments} t={t}
