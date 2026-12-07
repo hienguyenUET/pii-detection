@@ -5,7 +5,7 @@
 ## Cách dùng
 
 - **Web UI**: đăng nhập tài khoản phòng IT (`it1`..`it5`), đính kèm file (file chữ UTF-8 được proxy che như câu hỏi) hoặc dán nội dung, gửi. Xem kết quả ở **Traces → Sensitive** (lọc method `ner` / `regex` / `dictionary`).
-- **Không cần proxy**: `cd network && uv run proxy/detector.py "$(cat ../samples/mock_masking_ner.md)"`, thêm `PROXY_NER_URL=http://127.0.0.1:8090` ở đầu lệnh để bật NER (service `network/ner` phải đang chạy).
+- **Không cần proxy**: `cd network && uv run proxy/detector.py "$(cat ../backend/data/samples/mock_masking_ner.md)"`, thêm `PROXY_NER_URL=http://127.0.0.1:8090` ở đầu lệnh để bật NER (service `network/ner` phải đang chạy).
 - Chạy hai lần, NER tắt và NER bật, rồi so sánh mục 3–5.
 
 Phòng HR và Sale sẽ bị **chặn cả request (403)**, không thấy kết quả che: file có `BANK_ACCOUNT`, `CREDIT_CARD`, `CONTRACT_VALUE` (nhãn bị chặn của HR) và `NATIONAL_ID`, `CREDIT_CARD` (nhãn bị chặn của Sale). Dùng chính file này để test việc chặn; muốn xem che thì dùng tài khoản IT.

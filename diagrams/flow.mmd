@@ -1,4 +1,5 @@
-%% Luồng chi tiết của hệ thống: từng bước, nhánh từ chối, log. Bản tổng quan: overview.mmd
+%% Sơ đồ kiến trúc duy nhất của hệ thống: từng service kèm model, từng bước, nhánh từ chối, log.
+%% Câu trả lời stream về theo đường ngược lại.
 %% Nét liền = đã implement, nét đứt = khuyến nghị / chưa implement
 flowchart LR
     subgraph Users["Người dùng (11 laptop MDM)"]
@@ -8,13 +9,15 @@ flowchart LR
     end
 
     subgraph Laptop["Laptop MDM"]
-        APP["Chatbot / Claude Code / tool dùng SDK OpenAI<br/>chỉ giữ device token,<br/>không có key Anthropic / OpenAI"]
+        APP["CLI chat.py / Claude Code / tool dùng SDK<br/>chỉ giữ device token,<br/>không có key Anthropic / OpenAI"]
+        BROWSER["Trình duyệt<br/>UI web"]
     end
 
-    subgraph Data["Dữ liệu công ty (VN + JP)"]
+    subgraph Data["Dữ liệu giả (backend/data/, VN + JP)"]
         DB[("company.db<br/>khách hàng, hợp đồng")]
         CSV[("CSV<br/>khách hàng, hợp đồng")]
         CAT["catalog<br/>cột nào nhạy cảm"]
+        SAMPLES["samples/<br/>file test che + NER<br/>(không nạp vào từ điển)"]
     end
 
     subgraph Proxy["Reverse proxy (network/)"]
@@ -30,7 +33,7 @@ flowchart LR
     MDM["MDM<br/>danh sách thiết bị,<br/>device token, managed settings"]
     LOG[("Audit log<br/>chỉ ghi bản đã che")]
     VISION["Service vision (network/vision)<br/>mạng nội bộ, không ra internet,<br/>resize Pillow · OCR PP-OCRv6 Small · VLM Qwen3.5-2B"]
-    NER["Service NER (network/ner)<br/>mạng nội bộ, không ra internet,<br/>tên người / địa chỉ + điểm"]
+    NER["Service NER (network/ner)<br/>gliner2.5-multi-v1,<br/>mạng nội bộ, không ra internet,<br/>tên người / địa chỉ + điểm"]
     TRACE[("Trace store (logs/traces.db)<br/>header không token, body đã che,<br/>span + bước con (detector; ảnh: resize,<br/>OCR, NER, VLM, redact, recheck),<br/>phát hiện bằng gì")]
     REJ["Từ chối 401 / 403"]
     WEB["Frontend (frontend/, nginx)<br/>đăng nhập, chat, quản lý người dùng,<br/>trace request + policy masking (admin)"]
@@ -45,8 +48,8 @@ flowchart LR
     end
     PGSETUP["db/setup.py<br/>database, role, schema, quyền;<br/>chuỗi kết nối từng service<br/>(secrets/database.url, quyền 600)"]
     PGMIGRATE["Chuyển một lần từ SQLite cũ<br/>web.migrate_sqlite (users + chat.db),<br/>policy_store.py import-sqlite"]
-    ANT["Anthropic API"]
-    OAI["OpenAI API"]
+    ANT["Anthropic API<br/>Claude Opus 5.5 · Claude Sonnet 4.6"]
+    OAI["OpenAI API<br/>GPT-5.5 · GPT-5.4 mini"]
     FW["Firewall (network/firewall/)<br/>lối ra web duy nhất của laptop,<br/>chặn theo tên miền (rules.json)"]
     FWLOG[("Firewall log<br/>máy nào mở / bị chặn trang nào")]
     NET["Web được phép"]
@@ -55,6 +58,9 @@ flowchart LR
     HR --> APP
     IT --> APP
     SALE --> APP
+    Users --> BROWSER
+    BROWSER -->|"http://127.0.0.1:3000"| WEB
+    SAMPLES -->|"đính kèm / dán để test"| BROWSER
     DB -.->|"/sql, /csv"| APP
     CSV -.->|"/sql, /csv"| APP
 
