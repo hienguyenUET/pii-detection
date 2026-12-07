@@ -4,22 +4,34 @@
     "gpt-5.5": {
       "label": "GPT-5.5",
       "provider": "openai",
-      "efforts": ["low", "medium", "high", "xhigh"]
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "image": {"patch": 32, "sizes": {
+        "low": {"max_edge": 512},
+        "high": {"max_edge": 2048, "max_patches": 2500},
+        "original": {"max_edge": 6000, "max_patches": 10000},
+        "auto": {"max_edge": 6000, "max_patches": 10000}}}
     },
     "gpt-5.4-mini": {
       "label": "GPT-5.4 mini",
       "provider": "openai",
-      "efforts": ["low", "medium", "high", "xhigh"]
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "image": {"patch": 32, "sizes": {
+        "low": {"max_edge": 2048, "max_patches": 6144},
+        "high": {"max_edge": 2048, "max_patches": 2500},
+        "original": {"max_edge": 6000, "max_patches": 10000},
+        "auto": {"max_edge": 2048, "max_patches": 2500}}}
     },
     "claude-opus-5-5": {
       "label": "Claude Opus 5.5",
       "provider": "anthropic",
-      "efforts": ["low", "medium", "high", "xhigh", "max"]
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "image": {"patch": 28, "sizes": {"auto": {"max_edge": 2576, "max_patches": 4784}}}
     },
     "claude-sonnet-4-6": {
       "label": "Claude Sonnet 4.6",
       "provider": "anthropic",
-      "efforts": ["low", "medium", "high", "max"]
+      "efforts": ["low", "medium", "high", "max"],
+      "image": {"patch": 28, "sizes": {"auto": {"max_edge": 1568, "max_patches": 1568}}}
     }
   }
 }

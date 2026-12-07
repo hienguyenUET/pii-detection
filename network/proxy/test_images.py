@@ -14,7 +14,8 @@ from threading import Thread
 
 from proxy import detector
 from proxy.detector import Detector, detection_config
-from proxy.images import ImageScan, has_latin, image_blocks, image_data, replace_image, skeleton
+from proxy.images import (ImageScan, check_image_config, has_latin, image_blocks, image_data, image_limits,
+                          replace_image, skeleton)
 from proxy.ner_client import NerClient
 from proxy.vision_client import VisionClient
 
@@ -31,10 +32,13 @@ def b64(data: bytes) -> str:
 
 class FakeVision:
     """Service ảnh giả: `ocr` / `vlm` = {bytes ảnh: (mã HTTP, payload)}; ảnh không có trong bảng -> 500.
-    /redact trả PNG giả và ghi các ô vào `redactions` (`redact_status` != 200 -> lỗi). `calls` ghi endpoint đã gọi."""
+    /redact trả PNG giả và ghi các ô vào `redactions` (`redact_status` != 200 -> lỗi). `calls` ghi endpoint quét đã
+    gọi (không gồm /resize). /resize ghi giới hạn vào `resizes`, trả `resize[ảnh]` nếu có (đã thu nhỏ), không thì giữ
+    nguyên ảnh; `resize_status` != 200 -> lỗi."""
 
     def __init__(self):
         self.ocr, self.vlm, self.calls, self.redactions, self.redact_status = {}, {}, [], [], 200
+        self.resize, self.resizes, self.resize_status = {}, [], 200
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -43,9 +47,20 @@ class FakeVision:
 
             def do_POST(self):
                 kind = self.path.strip("/")
-                fake.calls.append(kind)
                 body = json.loads(self.rfile.read(int(self.headers["content-length"])))
                 image = base64.b64decode(body["image"])
+                if kind == "resize":
+                    fake.resizes.append(body["limits"])
+                    out = fake.resize.get(image)
+                    status, payload = fake.resize_status, {"model": "fake-resize", "resized": out is not None,
+                                                           "width": 1, "height": 1, **({"image": b64(out)} if out else {})}
+                    data = json.dumps(payload).encode()
+                    self.send_response(status)
+                    self.send_header("content-length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                fake.calls.append(kind)
                 if kind == "redact":
                     fake.redactions.append(body["boxes"])
                     status, payload = fake.redact_status, {"model": "fake-redact",
@@ -76,7 +91,8 @@ class FakeVision:
     def reset(self):
         self.calls.clear()
         self.redactions.clear()
-        self.redact_status = 200
+        self.resizes.clear()
+        self.redact_status = self.resize_status = 200
 
     def close(self):
         self.server.shutdown()
@@ -156,6 +172,41 @@ class ImageBlocksTest(unittest.TestCase):
             self.assertEqual(image_data(block), data)
 
 
+class ImageLimitsTest(unittest.TestCase):
+    GPT = {"patch": 32, "sizes": {"low": {"max_edge": 512}, "high": {"max_edge": 2048, "max_patches": 2500},
+                                  "auto": {"max_edge": 6000, "max_patches": 10000}}}
+
+    def test_limits_follow_the_detail_of_each_image_block(self):
+        cases = [({"type": "image", "source": {"type": "base64"}}, "auto"),       # Anthropic: không có detail
+                 ({"type": "input_image", "image_url": "data:...", "detail": "low"}, "low"),   # Responses
+                 ({"type": "image_url", "image_url": {"url": "data:...", "detail": "high"}}, "high"),  # Chat Completions
+                 ({"type": "input_image", "image_url": "data:..."}, "auto")]
+        for block, detail in cases:
+            with self.subTest(block=block):
+                self.assertEqual(image_limits(self.GPT, block), {**self.GPT["sizes"][detail], "patch": 32})
+        # detail lạ, hoặc model không khai báo kích thước: không thu nhỏ (quét và gửi ảnh nguyên cỡ).
+        self.assertIsNone(image_limits(self.GPT, {"type": "input_image", "detail": "original"}))
+        self.assertIsNone(image_limits(None, {"type": "image"}))
+
+    def test_bad_image_config_is_refused(self):
+        check_image_config(self.GPT)
+        for bad in (None, {}, {"patch": 32}, {"patch": 0, "sizes": {"auto": {"max_edge": 512}}},
+                    {"patch": 32, "sizes": {}}, {"patch": 32, "sizes": {"auto": {"max_edge": 8}}},
+                    {"patch": 32, "sizes": {"auto": {"max_edge": 512, "max_patches": 0}}},
+                    {"patch": 32, "sizes": {"auto": {"max_edge": 512, "extra": 1}}}, {"patch": 32, "x": 1, "sizes": {}}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check_image_config(bad)
+
+    def test_replaced_image_keeps_its_own_media_type(self):
+        jpeg = b"\xff\xd8\xff" + b"small"
+        anthropic = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64(png("a"))}}
+        responses = {"type": "input_image", "image_url": "data:image/png;base64," + b64(png("a"))}
+        replace_image(anthropic, jpeg)
+        replace_image(responses, jpeg)
+        self.assertEqual(anthropic["source"], {"type": "base64", "media_type": "image/jpeg", "data": b64(jpeg)})
+        self.assertEqual(responses["image_url"], "data:image/jpeg;base64," + b64(jpeg))
+
+
 class ImageScanTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -191,7 +242,7 @@ class ImageScanTest(unittest.TestCase):
         scan, results = self.scan(image)
         self.assertEqual(results, [("clean", None)])
         self.assertEqual(self.fake.calls, ["ocr"])
-        self.assertEqual(scan.summary()["models"], {"ocr": "fake-ocr"})
+        self.assertEqual(scan.summary()["models"], {"resize": "fake-resize", "ocr": "fake-ocr"})
 
     def test_data_found_by_ocr_is_covered_on_its_line_with_the_request_placeholders(self):
         image = png("phone")
@@ -306,6 +357,33 @@ class ImageScanTest(unittest.TestCase):
                 self.assertEqual(results[0][0], "masked")
                 self.assertEqual(scan.summary()["covered"], {"line": 1} if fallback else {"word": 1})
 
+    def test_ner_and_the_recheck_on_images_are_timed_apart_from_the_text_of_the_request(self):
+        class StubNer:  # NER giả: không thấy tên nào, chỉ để đếm số lần gọi
+            enabled = True
+
+            def entities(self, text):
+                return "stub-ner", [], False
+
+        saved, detector.NER = detector.NER, StubNer()
+        self.addCleanup(setattr, detector, "NER", saved)
+        image = png("timed")
+        self.fake.set(image, [("電話 090-4821-3307 まで", 0.99, [10, 10, 400, 40], True)])
+        self.fake.set(PNG + b"redacted:" + image, [("電話 [PHONE_1] まで", 0.99)])
+        sess = self.det.session()
+        scan, results = self.scan(image, sess=sess)
+        self.assertEqual(results[0][0], "masked")
+        self.assertEqual({k: scan.calls[k] for k in ("ocr", "redact", "recheck_ocr")},
+                         {"ocr": 1, "redact": 1, "recheck_ocr": 1})
+        # NER trên chữ của ảnh và của lần kiểm tra lại đếm riêng, không cộng vào NER của phần chữ (span "mask").
+        self.assertIsNone(sess.ner_stats.as_dict())
+        self.assertEqual((scan.layers.ner.calls, scan.rechecks.ner.calls), (1, 1))
+        self.assertEqual([name for name, _, _ in scan.layers.stages], ["dictionary", "regex", "ner", "names"])
+        self.assertEqual(scan.layers.texts, 1)
+        summary = scan.summary()
+        self.assertEqual((summary["ner"]["model"], summary["ner"]["texts"]), ("stub-ner", 1))
+        self.assertEqual({k: summary["recheck"][k] for k in ("runs", "failed")}, {"runs": 1, "failed": 0})
+        self.assertEqual(summary["recheck"]["ner"]["texts"], 1)
+
     def test_data_seen_by_both_ocr_and_vlm_is_counted_once_per_place_on_the_image(self):
         for lines, expected in ((["Call 0912 345 678"], 1), (["Call 0912 345 678", "Again 0912 345 678"], 2)):
             with self.subTest(lines=len(lines)):
@@ -388,14 +466,51 @@ class ImageScanTest(unittest.TestCase):
         scan, results = self.scan(image, broken)  # lượt sau của hội thoại gửi lại cùng ảnh
         self.assertEqual([status for status, _ in results], ["masked", "inconclusive"])
         self.assertEqual(self.fake.calls, ["ocr"])  # chỉ ảnh lỗi được gọi lại; OCR và ảnh đã che lấy từ cache
-        self.assertEqual(scan.calls["cached"], 2)
+        self.assertEqual(self.fake.resizes, [])  # bước chuẩn bị ảnh của cả hai ảnh cũng lấy từ cache
+        self.assertEqual(scan.calls["cached"], 4)  # resize của 2 ảnh + OCR và redact của ảnh đọc được
+
+    def test_the_shrunk_image_is_the_one_scanned_redacted_and_sent(self):
+        limits = {"max_edge": 1568, "max_patches": 1568, "patch": 28}
+        clean, leaked = png("big-clean"), png("big-leaked")
+        small_clean, small_leaked = b"\xff\xd8\xff" + b"small-clean", png("small-leaked")
+        self.fake.resize.update({clean: small_clean, leaked: small_leaked})
+        # Chỉ ảnh đã thu nhỏ có kết quả OCR: gọi OCR với ảnh gốc sẽ lỗi (500).
+        self.fake.set(small_clean, [("第3四半期の売上報告", 0.98)])
+        self.fake.set(small_leaked, [("電話 090-4821-3307", 0.99)])
+        scan = ImageScan(self.det.session(), [], self.client)
+        clean_result = scan.check("messages[0].content[0]", clean, limits)
+        leaked_result = scan.check("messages[1].content[0]", leaked, limits)
+        self.assertEqual(clean_result, ("clean", small_clean))  # ảnh sạch cũng gửi bản đã quét
+        self.assertEqual(leaked_result, ("masked", PNG + b"redacted:" + small_leaked))
+        self.assertEqual(self.fake.resizes, [limits, limits])
+        self.assertEqual(scan.summary()["resized"], 2)
+
+    def test_an_image_already_small_enough_is_sent_unchanged(self):
+        image = png("fits")
+        self.fake.set(image, [("第3四半期の売上報告", 0.98)])
+        scan, results = self.scan(image)
+        self.assertEqual(results, [("clean", None)])
+        self.assertEqual((self.fake.resizes, scan.summary()["resized"]), ([None], 0))
+
+    def test_a_failed_or_bad_resize_is_inconclusive_and_nothing_is_scanned(self):
+        image, gif = png("resize-fails"), png("resize-gif")
+        self.fake.set(image, [("電話 090-4821-3307", 0.99)])
+        self.fake.resize[gif] = b"GIF89a" + b"x"  # service trả ảnh không phải PNG / JPEG
+        for target, status in ((image, 500), (gif, 200)):
+            with self.subTest(status=status):
+                self.fake.reset()
+                self.fake.resize_status = status
+                scan, results = self.scan(target)
+                self.assertEqual(results, [("inconclusive", None)])
+                self.assertEqual((scan.reasons, self.fake.calls), ({"resize_error": 1}, []))
 
     def test_refuses_a_public_scanner_address_without_sending_the_image(self):
         client = VisionClient("http://8.8.8.8:9", timeout=1)
         with self.assertRaisesRegex(ValueError, "nội bộ"):
             client.ocr(png("x"))
         scan, results = self.scan(png("x"), client=client)
-        self.assertEqual((results, dict(scan.reasons)), ([("inconclusive", None)], {"ocr_error": 1}))
+        # Bước đầu tiên (chuẩn bị ảnh) đã bị từ chối: không có gì được gửi đi, ảnh chưa kết luận.
+        self.assertEqual((results, dict(scan.reasons)), ([("inconclusive", None)], {"resize_error": 1}))
         self.assertFalse(VisionClient(None).enabled)
 
     def test_client_rejects_bad_boxes(self):

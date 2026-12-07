@@ -2,7 +2,7 @@
   "_comment": [
     "Danh sách từ cho lớp ứng viên tên người (proxy/names.py), nhãn PERSON_NAME. So sánh ở dạng chữ thường (NFC).",
     "Không có điểm: mỗi ứng viên khớp một rule chắc chắn (luôn che) hoặc dự phòng (chỉ che khi chưa bật NER), xem names.py.",
-    "Sửa file có hiệu lực ở request kế tiếp; file sai thì mọi request bị chặn (500)."
+    "Đây là file nguồn: sửa xong phải import vào kho policy có version (uv run proxy/policy_store.py import --author <tên> --activate) mới có hiệu lực; file sai thì import báo lỗi, không ghi gì."
   ],
   "vn_family": {
     "note": "Họ Việt phổ biến, có dấu: cụm >= 2 từ có dấu bắt đầu bằng họ này là tên (rule name_vn).",

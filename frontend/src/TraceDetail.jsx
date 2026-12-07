@@ -603,7 +603,7 @@ function Detections({ t, trace }) {
       </Table>
     </TableContainer> : <Alert severity="success">{t('noFindings')}</Alert>}
     <Alert severity="info" variant="outlined">{t('nerPending')}</Alert>
-    {policy && <Section title={`${t('policyApplied')} · ${trace.department || '—'}`}>
+    {policy && <Section title={`${t('policyApplied')} · ${trace.department || '—'}${policy.version ? ` · v${policy.version}` : ''}`}>
       <Box component="dl" className="header-table header-table--plain">
         <Box className="header-row"><dt>{t('allowLabels')}</dt><dd>{labels(policy.allow_labels)}</dd></Box>
         <Box className="header-row"><dt>{t('blockLabels')}</dt><dd>{labels(policy.block_labels)}</dd></Box>

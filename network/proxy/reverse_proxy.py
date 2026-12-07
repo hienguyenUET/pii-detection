@@ -42,6 +42,11 @@ GET /internal/models (chỉ service token, kèm X-Auth-User) trả danh sách mo
 với cờ available do proxy quyết định: bên đó có key tổ chức, phòng ban của tài khoản được gọi path
 chat của bên đó, và provider xác nhận model còn dùng được. Key không bao giờ rời proxy.
 GET /internal/traces[/<request_id>] (service token, X-Auth-User là admin) trả trace cho trang Traces của web.
+GET /internal/policy[?version=N] (admin) trả bộ policy masking (policy_store.py, có version) cho trang Policy;
+GET /internal/departments (service token) trả danh sách phòng ban của version đang kích hoạt.
+Policy phòng ban và mọi rule che (policy.json, regex / names / dictionary.json) nằm trong kho policy_store (SQLite):
+nạp lúc khởi động, giữ trong RAM, mỗi request dùng đúng một version cho mọi lớp (chữ lẫn ảnh) và ghi version vào
+audit / trace.
 Chỉ dùng thư viện chuẩn.
 """
 import hashlib
@@ -97,8 +102,9 @@ load_env_file(ENV_FILE)
 import images  # noqa: E402
 import traces  # noqa: E402
 from detector import Detector, MaskSession  # noqa: E402
+from policy_store import PolicyStore  # noqa: E402
+from rules_loader import DETECTION_DEFAULTS  # noqa: E402
 
-POLICY_FILE = ROOT / "proxy" / "policy.json"
 MODELS_FILE = ROOT / "proxy" / "models.json"  # model của web, mức effort; đọc lại mỗi request
 DATA_DIR = Path(os.environ.get("PROXY_DATA_DIR", BACKEND / "data"))  # catalog, company.db, CSV (chỉ đọc)
 DB_FILE = DATA_DIR / "company.db"  # bảng users: phòng ban của tài khoản, tài khoản của từng máy
@@ -173,8 +179,16 @@ CONVERSATION_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 # Path chat mà web backend gọi cho từng bên; phòng ban không được gọi path này thì model của bên đó bị tắt.
 WEB_CHAT_PATHS = {"anthropic": "/v1/messages", "openai": "/openai/v1/responses"}
 TRACE_ROUTE = re.compile(r"/internal/traces(?:/([0-9a-f]{12}|sessions|export))?")
+INTERNAL_ROUTES = {"/internal/models", "/internal/policy", "/internal/departments"}
 
-DETECTOR = Detector(DATA_DIR)
+POLICY = PolicyStore()  # PROXY_POLICY_DB, mặc định network/policy/policy.db
+DETECTOR = Detector(DATA_DIR, source=POLICY)
+
+
+def active_policy():
+    """(Snapshot, policy.json của version đó). Kho lỗi -> ValueError."""
+    snapshot = DETECTOR.snapshot()
+    return snapshot, snapshot.policy
 
 
 def load_json(path: Path) -> dict:
@@ -187,7 +201,19 @@ def load_models() -> dict:
     for model, conf in config["models"].items():
         if conf["provider"] not in PROVIDERS or default not in conf["efforts"]:
             raise ValueError(f"models.json: {model} sai provider hoặc không hỗ trợ defaultEffort {default}")
+        if "image" in conf:
+            try:
+                images.check_image_config(conf["image"])
+            except ValueError as error:
+                raise ValueError(f"models.json: {model}: {error}") from None
     return config
+
+
+def image_config(provider: str, model) -> dict | None:
+    """models.json "image" (kích thước ảnh model xử lý) của model trong body, None nếu model không có trong danh
+    sách, thuộc provider khác hoặc không khai báo: ảnh không bị thu nhỏ."""
+    conf = load_models()["models"].get(model) if isinstance(model, str) else None
+    return conf.get("image") if conf and conf["provider"] == provider else None
 
 
 def path_allowed(policy: dict, path: str) -> bool:
@@ -321,23 +347,62 @@ def ms(seconds: float) -> float:
     return round(seconds * 1000, 1)
 
 
-def mask_steps(started: float, prepared: float, sess: MaskSession) -> list[dict]:
-    """Bước con của span "mask" cho trace: nạp rule / từ điển, rồi từng lớp của detector theo thứ tự chạy.
+def layer_steps(at: float, stages, texts: int, ner: dict | None, candidates) -> list[dict]:
+    """Bước con cho từng lớp của detector (dictionary, regex, ner, names) theo thứ tự chạy, bắt đầu từ `at`.
 
-    Mỗi lớp chạy lần lượt trên từng đoạn chữ của body, nên thời gian của một lớp là tổng qua mọi đoạn và các
-    bước được xếp nối nhau (aggregated: true), không phải thời điểm thật của từng lần chạy."""
-    steps = [{"name": "prepare", "start": started, "end": prepared, "attributes": {}}]
-    at, ner = prepared, sess.ner_stats.as_dict() or {}
-    for name, seconds, hits in sess.stages:
-        attributes = {"aggregated": True, "texts": sess.texts}
+    Mỗi lớp chạy lần lượt trên từng đoạn chữ, nên thời gian của một lớp là tổng qua mọi đoạn và các bước được xếp
+    nối nhau (aggregated: true), không phải thời điểm thật của từng lần chạy."""
+    steps, ner = [], ner or {}
+    for name, seconds, hits in stages:
+        attributes = {"aggregated": True, "texts": texts}
         if name == "ner":  # NER chỉ trả span; giá trị được che ở bước names (gộp với ứng viên tên)
             attributes.update(model=ner.get("model"), requests=ner.get("texts", 0), cached=ner.get("cached", 0))
         else:
             attributes["hits"] = hits
         if name == "names":
-            attributes["candidates"] = dict(sess.name_stats)
+            attributes["candidates"] = dict(candidates)
         steps.append({"name": name, "start": at, "end": at + seconds, "attributes": attributes})
         at += seconds
+    return steps
+
+
+def mask_steps(started: float, prepared: float, sess: MaskSession) -> list[dict]:
+    """Bước con của span "mask" cho trace: nạp rule / từ điển, rồi từng lớp của detector (layer_steps)."""
+    return [{"name": "prepare", "start": started, "end": prepared, "attributes": {}},
+            *layer_steps(prepared, sess.stages, sess.texts, sess.ner_stats.as_dict(), sess.name_stats)]
+
+
+def image_steps(started: float, scan: "images.ImageScan") -> list[dict]:
+    """Bước con của span "images": thu nhỏ / chuẩn bị ảnh (resize), OCR, các lớp detector trên chữ OCR / VLM (có NER), VLM, che (/redact), kiểm tra
+    lại ảnh đã che (_recheck: OCR + detector + NER). Cộng qua mọi ảnh, xếp nối nhau (aggregated: true); thứ tự chạy
+    thật của một ảnh là resize -> OCR -> detector -> VLM -> detector -> redact -> recheck (-> redact cả dòng)."""
+    steps, at = [], started
+
+    def add(name: str, seconds: float, **attributes):
+        nonlocal at
+        steps.append({"name": name, "start": at, "end": at + seconds, "attributes": {"aggregated": True, **attributes}})
+        at += seconds
+
+    if scan.calls["resize"] or scan.seconds["resize"]:
+        add("resize", scan.seconds["resize"], calls=scan.calls["resize"], resized=scan.resized)
+    if scan.calls["ocr"] or scan.seconds["ocr"]:
+        add("ocr", scan.seconds["ocr"], calls=scan.calls["ocr"], model=scan.models.get("ocr"))
+    layers = scan.layers
+    for step in layer_steps(at, layers.stages, layers.texts, layers.ner.as_dict(), layers.names):
+        step["attributes"]["source"] = "image"
+        steps.append(step)
+        at = step["end"]
+    if scan.calls["vlm"] or scan.seconds["vlm"]:
+        add("vlm", scan.seconds["vlm"], calls=scan.calls["vlm"], model=scan.models.get("vlm"))
+    if scan.calls["redact"] or scan.seconds["redact"]:
+        add("redact", scan.seconds["redact"], calls=scan.calls["redact"], fallback=scan.reasons["word_fallback"])
+    if scan.recheck_runs:
+        rechecks = scan.rechecks
+        detect = sum(seconds for name, seconds, _ in rechecks.stages if name != "ner")
+        ner = rechecks.ner.as_dict() or {}
+        add("recheck", scan.recheck_seconds, runs=scan.recheck_runs, failed=scan.reasons["word_fallback"],
+            ocr_ms=ms(scan.seconds["recheck_ocr"]), detect_ms=ms(detect), texts=rechecks.texts,
+            ner_ms=ner.get("ms", 0), ner_requests=ner.get("texts", 0), ner_cached=ner.get("cached", 0))
     return steps
 
 
@@ -345,6 +410,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"  # đóng kết nối = hết body, đủ cho streaming SSE
     trace = None  # dict của request đang xử lý; None với /internal và HEAD
     detection = None  # "detection" của policy.json cho request đang xử lý
+    snapshot = None  # bộ policy masking (rules_loader.Snapshot) của request đang xử lý
 
     def log_message(self, *_):  # đã có audit()
         pass
@@ -489,7 +555,8 @@ class Handler(BaseHTTPRequestHandler):
         for finding in self.trace["findings"]:
             finding["blocked"] = finding["label"] in blocked
         try:
-            self.trace["body"] = DETECTOR.session(detection=self.detection).mask_fields(original, fields)
+            self.trace["body"] = DETECTOR.session(detection=self.detection,
+                                                  snapshot=self.snapshot).mask_fields(original, fields)
         except Exception:  # không che được thì không lưu body
             self.trace["body"] = None
         self.trace["body_note"] = "unsent"
@@ -554,11 +621,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(405, {"error": "methodNotAllowed"})
         if not token or not self.is_service(hashlib.sha256(token.encode()).hexdigest(), load_json(DEVICES_FILE)):
             return self.reply_json(401, {"error": "serviceTokenRequired"})
-        if path != "/internal/models" and not TRACE_ROUTE.fullmatch(path):
+        if path not in INTERNAL_ROUTES and not TRACE_ROUTE.fullmatch(path):
             return self.reply_json(404, {"error": "notFound"})
+        if path == "/internal/departments":  # backend cần khi tạo / sửa tài khoản; không cần X-Auth-User
+            try:
+                return self.reply_json(200, {"departments": list(active_policy()[1]["departments"]),
+                                             "version": active_policy()[0].version})
+            except ValueError as error:
+                print(f"[proxy] /internal/departments: {error}", flush=True)
+                return self.reply_json(503, {"error": "serviceUnavailable"})
         identity, code, why = self.web_identity()
         if code:
             return self.reply_json(code, {"error": why})
+        if path == "/internal/policy":
+            return self.handle_policy(identity["username"])
         if path != "/internal/models":
             return self.handle_traces(path, identity["username"])
         try:
@@ -578,7 +654,7 @@ class Handler(BaseHTTPRequestHandler):
         if target in (None, "sessions"):
             # Bộ lọc phòng ban luôn có đủ các phòng trong policy.json, kể cả phòng chưa có request nào.
             try:
-                departments = list(load_json(POLICY_FILE)["departments"])
+                departments = list(active_policy()[1]["departments"])
             except (OSError, ValueError, KeyError, TypeError) as error:
                 print(f"[proxy] /internal/traces lỗi cấu hình: {error}", flush=True)
                 return self.reply_json(500, {"error": "serviceUnavailable"})
@@ -599,11 +675,35 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(404, {"error": "notFound"})
         self.reply_json(200, {"trace": found})
 
+    def handle_policy(self, username: str):
+        """Bộ policy masking cho trang Policy (chỉ admin: dictionary.json có thể chứa từ khoá nhạy cảm). ?version=N
+        xem một version cũ; mặc định version đang kích hoạt. Kèm danh sách version và lịch sử kích hoạt."""
+        row = user_row("username", username)
+        if row is None or row["role"] != "admin":
+            return self.reply_json(403, {"error": "forbidden"})
+        raw = parse_qs(urlsplit(self.path).query).get("version", [None])[-1]
+        if raw is not None and not re.fullmatch(r"[1-9][0-9]{0,8}", raw):
+            return self.reply_json(400, {"error": "invalidRequest"})
+        try:
+            item = POLICY.get(int(raw) if raw else None)
+            versions, events = POLICY.versions(), POLICY.events()
+            try:
+                loaded = DETECTOR.snapshot().version  # version proxy đang dùng (đã nạp vào RAM)
+            except ValueError:
+                loaded = None
+        except (ValueError, sqlite3.Error) as error:
+            print(f"[proxy] /internal/policy: {error}", flush=True)
+            return self.reply_json(503, {"error": "serviceUnavailable"})
+        if item is None:
+            return self.reply_json(404, {"error": "notFound"})
+        self.reply_json(200, {"policy": item, "versions": versions, "events": events, "loaded_version": loaded,
+                              "detection_defaults": dict(DETECTION_DEFAULTS)})
+
     def web_models(self, department: str) -> list[dict]:
         """Model của web cho một phòng ban. available: bên đó có key tổ chức (dry-run với key giả vẫn
         tính), phòng ban được gọi path chat của bên đó, và provider xác nhận model (dry-run: bỏ qua)."""
         config = load_models()
-        policies = load_json(POLICY_FILE)
+        policies = active_policy()[1]
         policy = policies["departments"].get(department, policies["default"])
         usable = {name for name, p in PROVIDERS.items()
                   if p["key"].strip() and path_allowed(policy, WEB_CHAT_PATHS[name])}
@@ -623,13 +723,20 @@ class Handler(BaseHTTPRequestHandler):
         ctx = self.request_context(path, provider, identity)
         department = identity["department"]
 
-        policies = load_json(POLICY_FILE)
+        policy_span = self.begin("policy", department=department)
+        try:
+            # Một version cho cả request: policy phòng ban, ngưỡng và mọi lớp che (chữ lẫn ảnh).
+            self.snapshot, policies = active_policy()
+        except ValueError as e:  # kho policy hỏng / chưa có version -> không gửi gì (fail closed)
+            return self.reject(500, "api_error", f"Policy masking lỗi, request bị chặn: {e}", ctx)
         policy = policies["departments"].get(department, policies["default"])
         self.detection = policies.get("detection")  # ngưỡng ứng viên tên / NER, dùng chung mọi phòng
-        self.begin("policy", department=department,
-                   policy=department if department in policies["departments"] else "default")
+        ctx["policy_version"] = self.snapshot.version
+        policy_span["attributes"].update(policy=department if department in policies["departments"] else "default",
+                                         version=self.snapshot.version)
         self.trace["policy"] = {key: policy.get(key) for key in ("allow_labels", "block_labels",
                                                                  "allow_unscanned_files")}
+        self.trace["policy"].update(version=self.snapshot.version, sha256=self.snapshot.sha256)
         if not path_allowed(policy, path):
             return self.reject(403, "permission_error",
                                f"Phòng {department} không được gọi path {path}", ctx)
@@ -649,7 +756,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reject(400, "invalid_request_error", "Body không phải JSON object", ctx)
             mask_span = self.begin("mask", fields=list(fields))
             try:
-                sess = DETECTOR.session(policy.get("allow_labels", []), self.detection)
+                sess = DETECTOR.session(policy.get("allow_labels", []), self.detection, snapshot=self.snapshot)
                 prepared = time.monotonic()
                 original, body = body, sess.mask_fields(body, fields)
             except Exception as e:  # lỗi khi che -> không gửi đi (fail closed)
@@ -676,19 +783,25 @@ class Handler(BaseHTTPRequestHandler):
             if found and (allow_files or len(found) == files):
                 image_span = self.begin("images", images=len(found))
                 try:
+                    sizes = image_config(provider, body.get("model"))
+                except Exception as e:  # models.json lỗi: không biết thu nhỏ thế nào -> không gửi (fail closed)
+                    ctx.update(masked=masked)
+                    return self.reject(500, "api_error", f"models.json lỗi, request có ảnh bị chặn: {e}", ctx)
+                try:
                     # Cùng session với phần chữ: cùng giá trị -> cùng placeholder trong chữ và trên ảnh.
                     scan = images.ImageScan(sess, policy.get("block_labels", []))
                     for image_path, data, block in found:
-                        status, redacted = scan.check(image_path, data)
+                        status, replaced = scan.check(image_path, data, images.image_limits(sizes, block))
                         if status == "blocked":
                             break  # một ảnh bị chặn là cả request bị chặn: không quét / gọi VLM thêm
-                        if redacted is not None:
-                            images.replace_image(block, redacted)
+                        if replaced is not None:  # ảnh đã che hoặc đã thu nhỏ: gửi đúng ảnh đã quét
+                            images.replace_image(block, replaced)
                 except Exception as e:  # lỗi detector trên chữ của ảnh -> không gửi đi (fail closed)
                     ctx.update(masked=masked)
                     return self.reject(500, "api_error", f"Lỗi detection trên ảnh, request bị chặn: {e}", ctx)
                 summary = scan.summary()
                 image_span["attributes"].update(summary)
+                image_span["children"] = image_steps(image_span["start"], scan)
                 masked, allowed = dict(sess.masked), dict(sess.allowed)  # gồm cả dữ liệu che / cho qua trên ảnh
                 self.trace["findings"] = sess.findings
                 ctx.update(images=summary)
@@ -857,7 +970,22 @@ class Handler(BaseHTTPRequestHandler):
                        for i, (name, data) in enumerate(events)], prelude)
 
 
+def load_policy() -> None:
+    """Lúc khởi động: kho trống -> import proxy/policy.json + proxy/rules/ thành version 1; rồi nạp version đang kích
+    hoạt vào RAM. Không nạp được -> dừng (không chạy với policy thiếu)."""
+    try:
+        created = POLICY.bootstrap()
+        snapshot = DETECTOR.snapshot()
+        DETECTOR.dictionary(snapshot)
+    except (ValueError, OSError, sqlite3.Error) as error:
+        sys.exit(f"[proxy] không nạp được policy masking ({POLICY.path}): {error}")
+    if created:
+        print(f"[proxy] kho policy trống: đã nạp policy.json + rules/ thành v{created}", flush=True)
+    print(f"[proxy] policy masking v{snapshot.version} ({snapshot.sha256[:12]}) từ {POLICY.path}", flush=True)
+
+
 def main():
+    load_policy()
     for name, p in PROVIDERS.items():
         mode = "DRY-RUN (không gửi gì ra ngoài)" if p["dry_run"] else "LIVE -> " + p["upstream"]
         print(f"[proxy] {name:<9} {p['prefix']}/v1/...  {mode}", flush=True)

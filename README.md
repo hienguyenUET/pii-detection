@@ -27,16 +27,18 @@ network/                 proxy và firewall, chỉ dùng thư viện chuẩn; l�
   proxy/reverse_proxy.py   reverse proxy: xác thực, policy, che, đổi key, audit log, trace
   proxy/detector.py        bộ phát hiện + che (dictionary, regex, ứng viên tên, NER)
   proxy/names.py           ứng viên tên người: rule chung (regex + ngữ cảnh, không chấm điểm), không cần tên có trong data
-  proxy/rules/             rule tuỳ chỉnh, sửa là có hiệu lực: regex.json, names.json, dictionary.json (rules_loader.py nạp)
+  proxy/rules/             nguồn rule tuỳ chỉnh: regex.json, names.json, dictionary.json (rules_loader.py kiểm tra)
+  proxy/policy_store.py    kho policy masking có version (policy/policy.db): import / kích hoạt / quay lại version
   proxy/ner_client.py      gọi service NER (chỉ thư viện chuẩn), cache theo hash
   proxy/images.py          quét ảnh base64 trong body (cả lịch sử): OCR -> detector, VLM khi OCR chưa đủ căn cứ
   proxy/vision_client.py   gọi service vision (chỉ thư viện chuẩn, chỉ địa chỉ nội bộ), cache theo hash ảnh
   proxy/traces.py          kho trace cho trang Traces của web (logs/traces.db)
-  proxy/policy.json        bộ policy riêng cho từng phòng ban
-  proxy/models.json        model của giao diện web và các mức effort
+  proxy/policy.json        nguồn policy phòng ban + ngưỡng detection (import vào kho cùng rules/)
+  proxy/models.json        model của giao diện web, các mức effort và kích thước ảnh model xử lý ("image")
   firewall/forward_proxy.py  firewall: lối ra web duy nhất của laptop, chặn trang web theo tên miền
   firewall/rules.json      luật chặn / cho phép trang web
   .env.example             mẫu file .env chứa key tổ chức
+  policy/policy.db         kho policy masking (SQLite, có version, không commit); proxy tạo v1 từ file khi kho trống
   logs/audit.jsonl         audit log
   logs/traces.db           trace từng request: header, body đã che, span, phát hiện bằng gì
   logs/firewall.jsonl      log của firewall: máy nào mở / bị chặn trang nào
@@ -83,7 +85,7 @@ Không nhạy cảm (gửi bình thường): mã KH/HĐ, quốc tịch, thành p
 | `it2`..`it5` | IT | user |
 | `sales1`..`sales4` | Sale | user |
 
-Cột: `username`, `password_hash`, `role` (`user` / `admin`, có ràng buộc CHECK), `department` (trùng tên phòng trong `policy.json`), `full_name`, `device_id` (laptop MDM của người đó). Mật khẩu mặc định của mọi tài khoản là `password`, chỉ lưu hash PBKDF2-SHA256 có salt riêng. Chạy lại `data/seed.py` sẽ đặt lại toàn bộ mật khẩu về mặc định. Bảng này không nằm trong `catalog.json`, và `/sql` trong chatbot không đọc được bảng này, nên hash mật khẩu không bao giờ bị gửi lên AI.
+Cột: `username`, `password_hash`, `role` (`user` / `admin`, có ràng buộc CHECK), `department` (trùng tên phòng trong policy đang kích hoạt), `full_name`, `device_id` (laptop MDM của người đó). Mật khẩu mặc định của mọi tài khoản là `password`, chỉ lưu hash PBKDF2-SHA256 có salt riêng. Chạy lại `data/seed.py` sẽ đặt lại toàn bộ mật khẩu về mặc định. Bảng này không nằm trong `catalog.json`, và `/sql` trong chatbot không đọc được bảng này, nên hash mật khẩu không bao giờ bị gửi lên AI.
 
 ## Chạy trên máy (uv)
 
@@ -161,7 +163,7 @@ docker compose down
 
 | Service | Mạng | Có gì |
 |---|---|---|
-| `proxy` | `egress` + `office` + `ner` + `vision` | key tổ chức (`network/.env`), `devices.json` (chỉ hash), `policy.json`, `models.json`, data (chỉ đọc) |
+| `proxy` | `egress` + `office` + `ner` + `vision` | key tổ chức (`network/.env`), `devices.json` (chỉ hash), kho policy `network/policy/` (ghi được), `policy.json` + `rules/` (chỉ đọc, nguồn import), `models.json`, data (chỉ đọc) |
 | `ner` | chỉ `ner` (internal) | model NER nằm sẵn trong image (tải lúc build); nhận chữ chưa che nên chỉ proxy thấy, không ra internet, không ghi chữ ra log |
 | `vision` | chỉ `vision` (internal) | PP-OCRv6 small_det + small_rec và Qwen3.5-2B nằm sẵn trong image (tải lúc build); nhận ảnh chưa quét nên chỉ proxy thấy, không ra internet, không ghi ảnh hay chữ đọc được ra log |
 | `firewall` | `egress` + `office` | `firewall/rules.json` (chỉ đọc); không giữ key hay token nào |
@@ -244,6 +246,7 @@ Proxy bỏ credential của client (`x-api-key`, `Authorization`, `OpenAI-Organi
    Đã thử hai model trên câu tiếng Việt / Nhật: `gliner2.5-multi-v1` và `gliner2-privacy-filter-PII-multi` đều bắt được `anh Hiển`, `chị Lan`, `太郎`, `山田太郎`, nhưng bản `2.5-multi` bắt thêm địa chỉ (`25 Lý Thường Kiệt`, `東京都港区六本木1-1`) và không nhận nhầm `Hà Lan`. Model card của bản PII chỉ ghi 7 ngôn ngữ châu Âu. Khoảng 40–60 ms mỗi câu ngắn trên CPU (Apple Silicon). Chữ Nhật được tách thành từng ký tự, chữ Latin / tiếng Việt giữ nguyên từ (splitter `char` có sẵn của gliner2 cắt `Mở` thành `M` + `ở`).
 
 5. **Ảnh** (`proxy/images.py`, service `network/vision`): bật khi đặt `PROXY_VISION_URL`. Mọi ảnh base64 trong các trường được che (`image` của Anthropic, `input_image` của Responses, `image_url` của Chat Completions, cả ảnh của các lượt cũ trong lịch sử) được quét và **che ngay trên ảnh** trước khi gửi:
+   - Chuẩn bị ảnh trước khi quét (`POST /resize` của service, khoảng 0,1 s với ảnh 12 MP): ảnh lớn hơn mức model đích xử lý được **thu nhỏ** về đúng mức đó, vì provider đằng nào cũng thu nhỏ ảnh lớn hơn trước khi model đọc, quét phần dư chỉ tốn thời gian OCR / VLM. Mức của từng model nằm ở khoá `image` trong `proxy/models.json`: `patch` và `sizes` theo `detail` của khối ảnh (`{"max_edge": 2576, "max_patches": 4784}`: cạnh dài tối đa và số ô `ceil(w / patch) × ceil(h / patch)` tối đa); khối không ghi `detail` (Anthropic, hoặc OpenAI để mặc định) dùng `auto`. Giá trị hiện tại lấy từ tài liệu: Claude Opus 5.5 2576 px / 4784 ô 28 px, Claude Sonnet 4.6 1568 px / 1568 ô; GPT-5.5 `auto` = `original` 6000 px / 10.000 ô 32 px (gần như không thu nhỏ), `high` 2048 px / 2500 ô, `low` 512 px; GPT-5.4 mini `auto` = `high`. Model không có trong `models.json` (laptop gọi model khác) hoặc `detail` lạ thì không thu nhỏ. Ảnh có hướng EXIF được xoay thẳng, ảnh có phần trong suốt được phủ nền trắng (đúng như OCR / VLM đọc). **Proxy quét và gửi lên provider đúng ảnh đã chuẩn bị**, kể cả ảnh sạch, để ảnh gửi đi luôn là ảnh đã quét: chỉ thu nhỏ bản để quét mà vẫn gửi ảnh gốc thì chữ nhỏ OCR không đọc được ở bản thu nhỏ vẫn tới provider. JPEG ra JPEG chất lượng 95, còn lại ra PNG. Lỗi ở bước này: ảnh chưa kết luận. Lịch sử chat vẫn giữ ảnh gốc của người dùng.
    - OCR (`PP-OCRv6_small_det` + `PP-OCRv6_small_rec`) trả chữ, điểm và toạ độ của từng vùng chữ (thường là một dòng). Chữ của từng vùng qua đúng detector và policy ở trên (dictionary, regex, tên, NER), kể cả vùng điểm thấp.
    - VLM nội bộ `Qwen/Qwen3.5-2B` đọc lại ảnh khi OCR không thấy vùng chữ, có vùng rỗng / thiếu kết quả, một vùng có điểm dưới `ocr_min_score`, hoặc **có chữ Latin**. Lý do của điều kiện cuối: bộ chữ của `PP-OCRv6_small_rec` (cả `medium_rec` và `latin_PP-OCRv5_mobile_rec`) chỉ có 23 / 67 chữ thường có dấu tiếng Việt, thiếu ả ạ ầ ấ ậ ế ệ ị ọ ố ổ ộ ớ ờ ợ ụ ứ ừ ự…, nên OCR bỏ hoặc đổi chữ mà điểm vẫn cao (`Gặp chị Lan lúc 9 giờ` → `Gp ch Lan lúc 9 gi`, điểm 0,999) và tên lọt detector. VLM chép lại chữ (cho biết đọc được hết chưa: `legible`, có phải giấy tờ / thẻ / ảnh người không: `sensitive`); từng dòng của bản chép qua detector, dòng có dữ liệu được khớp với vùng OCR theo khung chữ (bỏ dấu, chữ thường, chỉ chữ và số; một dòng VLM có thể trùm nhiều vùng OCR).
    - Dữ liệu phải che (nhãn không thuộc `allow_labels`) được service phủ một ô trắng viền đen ghi placeholder (`[PHONE_1]`), **theo từ** khi biết chắc vị trí, rồi ảnh PNG đã che thay ảnh gốc trong body: `Gặp chị Lan lúc 9 giờ` thành `Gặp chị [PERSON_NAME_1] lúc 9 giờ`. Placeholder dùng chung với phần chữ của request: cùng số điện thoại trong câu hỏi và trong ảnh là cùng `[PHONE_1]`.
@@ -254,7 +257,7 @@ Proxy bỏ credential của client (`x-api-key`, `Authorization`, `OpenAI-Organi
    - **Chặn cả request** (403) khi: nhãn thuộc `block_labels` (không gọi VLM, không quét các ảnh sau), hoặc có dữ liệu phải che mà không che được: VLM thấy dữ liệu nhưng không khớp được dòng đó với vùng OCR nào (ví dụ OCR không thấy vùng chữ nào), vùng không có toạ độ, hoặc service lỗi khi che.
    - **Chưa kết luận**: VLM đọc không rõ hoặc thấy giấy tờ nhạy cảm, OCR / VLM lỗi, quá `PROXY_VISION_TIMEOUT` hay trả sai định dạng, service tắt VLM, ảnh không giải mã được hoặc là ảnh nhiều khung (GIF động). Ảnh chưa kết luận tính như tệp không quét được: `allow_unscanned_files` quyết định; phần dữ liệu đã tìm thấy vẫn được che trước khi gửi. Lỗi scanner không bao giờ được coi là ảnh sạch.
 
-   Ảnh chưa che chỉ được gửi tới địa chỉ nội bộ: host của `PROXY_VISION_URL` phân giải ra IP công khai thì proxy không gửi (ảnh thành chưa kết luận). Kết quả OCR / VLM và ảnh đã che được cache trong RAM của proxy theo sha256 của ảnh, nên ảnh trong lịch sử không phải chạy model lại; lỗi không được cache. Chữ đọc từ ảnh không vào audit, trace hay log của proxy và service: audit có `images` (số ảnh sạch / đã che / bị chặn / chưa kết luận, số ô đã phủ theo từ / cả dòng (`covered`), lý do, số lần gọi OCR / VLM / redact / cache, thời gian, model) và `masked` gồm cả dữ liệu che trên ảnh; trace có span `images` và các phát hiện với trường kết thúc bằng `#ocr` / `#vlm` (`input[4].content[1]#ocr`). `masked` và số lần trong findings đếm theo chỗ trên ảnh: OCR và VLM cùng đọc thấy một giá trị ở cùng một dòng thì tính một lần, cùng giá trị ở hai dòng thì tính hai. Ngưỡng `ocr_min_score` (0.9), ngưỡng khớp dòng VLM với vùng OCR (`REGION_MATCH`, `LINE_COVER` = 0.6 trong `images.py`), `WORD_MATCH` (0.5) và khoảng trắng tối thiểu 15% chiều cao dòng là giá trị tạm, **chưa có benchmark** (xem `REPORT-NER-VLM.md`). Test (không cần model): `uv run python -m unittest proxy.test_images`.
+   Ảnh chưa che chỉ được gửi tới địa chỉ nội bộ: host của `PROXY_VISION_URL` phân giải ra IP công khai thì proxy không gửi (ảnh thành chưa kết luận). Kết quả OCR / VLM và ảnh đã che được cache trong RAM của proxy theo sha256 của ảnh, nên ảnh trong lịch sử không phải chạy model lại; lỗi không được cache. Chữ đọc từ ảnh không vào audit, trace hay log của proxy và service: audit có `images` (số ảnh sạch / đã che / bị chặn / chưa kết luận, số ô đã phủ theo từ / cả dòng (`covered`), lý do, số lần gọi OCR / VLM / redact / cache, thời gian, model) và `masked` gồm cả dữ liệu che trên ảnh; trace có span `images` và các phát hiện với trường kết thúc bằng `#ocr` / `#vlm` (`input[4].content[1]#ocr`). `masked` và số lần trong findings đếm theo chỗ trên ảnh: OCR và VLM cùng đọc thấy một giá trị ở cùng một dòng thì tính một lần, cùng giá trị ở hai dòng thì tính hai. Ngưỡng `ocr_min_score` (0.9), ngưỡng khớp dòng VLM với vùng OCR (`REGION_MATCH`, `LINE_COVER` = 0.6 trong `images.py`), `WORD_MATCH` (0.5) và khoảng trắng tối thiểu 15% chiều cao dòng là giá trị tạm, **chưa có benchmark** (xem `REPORT-NER-VLM.md`). Test (không cần model): `uv run python -m unittest proxy.test_images` (trong `network/`) và `uv run python -m unittest test_server` (trong `network/vision/`: tính kích thước, xoay, phần trong suốt).
 
 Mỗi lớp chỉ thấy phần chữ chưa được lớp trước xử lý: giá trị đã che hay được `allow_labels` cho gửi nguyên văn không bị lớp sau quét lại (Sale gửi nguyên `Nguyễn Văn An` thì lớp tên không che lại thành `PERSON_NAME`).
 
@@ -262,9 +265,30 @@ Mỗi lần phát hiện được ghi lại cho trace: nhãn, phương pháp (`d
 
 Mọi cách viết của cùng một bản ghi đều về cùng một placeholder (`山田 太郎`, `Yamada Taro`, `ヤマダ タロウ` → `[CUSTOMER_NAME_1]`), nên model vẫn hiểu dòng nào thuộc khách nào và placeholder giữ nguyên qua các lượt hội thoại. Thinking block (Anthropic) và reasoning item (OpenAI) không bị đụng tới vì có chữ ký / mã hoá. Ảnh, file, id, tên tool cũng được giữ nguyên; `arguments` của tool call và kết quả tool thì vẫn được che. Nếu detector lỗi thì request bị chặn, không gửi đi.
 
+### Policy masking có version
+
+Toàn bộ policy masking (policy phòng ban + ngưỡng trong `policy.json`, và ba file rule `regex.json`, `names.json`, `dictionary.json`) là **một bộ có version**, lưu trong SQLite `network/policy/policy.db` (`PROXY_POLICY_DB`, `proxy/policy_store.py`). Mọi lớp che của proxy (dictionary, regex, ứng viên tên, NER, OCR / VLM trên ảnh) dùng chung bộ này, và mỗi request dùng đúng một version từ đầu tới cuối (chữ và ảnh không bao giờ lệch nhau). Version được ghi vào audit log (`policy_version`) và trace (span `policy`, mục "Policy áp dụng").
+
+- Proxy nạp version đang kích hoạt lúc khởi động và giữ trong RAM; kho trống thì tự import `proxy/policy.json` + `proxy/rules/` thành v1. Không nạp được thì proxy không chạy.
+- Version đã ghi không sửa, không xoá được. Muốn đổi thì tạo version mới rồi kích hoạt; kích hoạt có hiệu lực trong vài giây, không cần khởi động lại. Chỉ bộ hợp lệ mới ghi / kích hoạt được.
+- Version đang kích hoạt bị hỏng (ví dụ sửa tay vào DB) thì mọi request bị chặn (500), không dùng tạm bản cũ.
+- Sửa file trong `proxy/rules/` hay `proxy/policy.json` **chưa có hiệu lực** cho tới khi import:
+
+```sh
+cd network
+uv run proxy/policy_store.py list                         # các version, * = đang kích hoạt
+uv run proxy/policy_store.py export --out /tmp/policy     # lấy bản đang dùng ra 4 file để sửa
+uv run proxy/policy_store.py import --from /tmp/policy --author it1 --note "thêm mã nhân viên" --activate
+uv run proxy/policy_store.py activate 1 --author it1 --note "quay lại"   # quay lại version cũ
+uv run proxy/policy_store.py show --section regex         # xem một phần của version đang dùng
+# Docker: docker compose exec proxy python proxy/policy_store.py ...
+```
+
+`import` không có `--from` đọc `proxy/rules/` và `proxy/policy.json`. Nội dung trùng version mới nhất thì không tạo version mới. Admin xem bộ đang dùng, các version cũ và lịch sử kích hoạt ở trang **Trace request → Policy masking** (`/traces/policy`, chỉ xem). Test: `uv run python -m unittest proxy.test_policy_store`.
+
 ### Tuỳ chỉnh rule
 
-Rule của detector nằm trong `network/proxy/rules/` (Docker mount thư mục này vào proxy, chỉ đọc). Sửa file có hiệu lực ở request kế tiếp, không cần khởi động lại. Mỗi file có `_comment` giải thích các khoá.
+Nguồn rule của detector nằm trong `network/proxy/rules/`; sửa xong thì import thành version mới (mục trên). Mỗi file có `_comment` giải thích các khoá.
 
 | File | Lớp | Thêm / xoá gì |
 |---|---|---|
@@ -272,25 +296,25 @@ Rule của detector nằm trong `network/proxy/rules/` (Docker mount thư mục 
 | `names.json` | Ứng viên tên | Họ Việt, xưng hô, từ đứng sau tên (`ơi`, `san`), từ chỉ địa danh, cụm không phải tên (`latin_stop`, `jp_stop`, `generic_stop`), kính ngữ / chức danh Nhật, trợ từ. Không có trọng số / điểm. |
 | `dictionary.json` | Dictionary | Từ khoá tự thêm ngoài dữ liệu DB / CSV, ví dụ tên dự án nội bộ: `label`, `rule`, `values`. Mỗi giá trị được sinh biến thể như dữ liệu trong DB (không dấu, hiragana…). Dữ liệu khách hàng / hợp đồng vẫn khai báo trong `backend/data/catalog.json`. |
 
-Nhãn mới (ví dụ `EMPLOYEE_ID`, `PROJECT_NAME`) dùng được ngay trong `allow_labels` / `block_labels` của `policy.json`; không có trong hai danh sách đó thì bị che. File sai (JSON hỏng, regex không biên dịch được, thiếu khoá, `rule` trùng, nhãn không phải CHỮ_HOA, regex khớp chuỗi rỗng) thì mọi request bị chặn (500) cho tới khi sửa lại, lỗi in ra log của proxy. Thử nhanh sau khi sửa: `uv run proxy/detector.py "câu thử"`. Test: `uv run python -m unittest proxy.test_rules`.
+Nhãn mới (ví dụ `EMPLOYEE_ID`, `PROJECT_NAME`) dùng được ngay trong `allow_labels` / `block_labels` của `policy.json`; không có trong hai danh sách đó thì bị che. File sai (JSON hỏng, regex không biên dịch được, thiếu khoá, `rule` trùng, nhãn không phải CHỮ_HOA, regex khớp chuỗi rỗng) thì `import` báo lỗi và không ghi gì. Thử nhanh trước khi import: `uv run proxy/detector.py "câu thử"` (lệnh này đọc thẳng `proxy/rules/`, không qua kho). Test: `uv run python -m unittest proxy.test_rules`.
 
 ## Policy phòng ban
 
-`network/proxy/policy.json`, mỗi phòng một bộ riêng. Sửa file có hiệu lực ngay.
+Nằm trong phần `policy` của version đang kích hoạt (nguồn: `network/proxy/policy.json`, sửa xong import như mục Policy masking có version), mỗi phòng một bộ riêng. Backend lấy danh sách phòng ban từ proxy (`GET /internal/departments`), không đọc file.
 
 - `allow_labels`: nhãn được gửi nguyên văn.
-- `block_labels`: gặp nhãn này là chặn cả request (403), không gửi gì đi.
+- `block_labels`: gặp nhãn này là chặn cả request (403), không gửi gì đi. Hiện mọi phòng để trống cả `allow_labels` lẫn `block_labels`: mọi dữ liệu phát hiện được đều bị che, không request nào bị chặn vì nhãn (vẫn chặn khi detector lỗi, path không được phép, tệp không quét được mà phòng không cho, hoặc dữ liệu trên ảnh không che được).
 - `allow_unscanned_files`: `true` thì được gửi ảnh, PDF, tệp (base64 / URL / file id) mà proxy không quét được nên không che. Thiếu hoặc `false` thì request có tệp như vậy bị chặn (403), kể cả tệp nằm trong lịch sử. HR, IT, Sale đang để `true`, `default` để `false`. Tệp chữ đính kèm trên web không tính, vì được gửi như chữ và che như câu hỏi. Khi bật quét ảnh, ảnh đã đọc chắc (sạch hoặc đã che) cũng không tính; ảnh chưa kết luận thì vẫn tính. Phòng không được gửi tệp không quét được mà request có PDF / tệp khác thì proxy chặn luôn, không quét ảnh.
 - `allowed_paths`: path phòng đó được gọi tới proxy (`/v1/...` là Anthropic, `/openai/v1/...` là OpenAI). Bỏ hết path của một bên là phòng đó không dùng được bên đó.
 - Nhãn không nằm trong hai danh sách trên thì bị che. Phòng không có trong file dùng bộ `default`.
 - `detection` (dùng chung mọi phòng): `ner_min_score` (0.5), ngưỡng confidence của model NER, và `ocr_min_score` (0.9, chưa có benchmark), điểm nhận dạng tối thiểu của mỗi vùng chữ OCR trước khi phải gọi VLM; xem mục Phát hiện. Giá trị sai hoặc khoá lạ (kể cả `name_mask_score` / `name_review_score` cũ) thì mọi request bị chặn (500). Confidence của từng phát hiện NER, số ứng viên tên che theo rule / che vì chưa bật NER / che vì NER cũng thấy / không che vì NER không thấy (`name_candidates`: `masked`, `masked_without_ner`, `masked_with_ner`, `rejected_by_ner`), số đoạn NER đã chạy / lấy từ cache (`ner`) có trong trace, để chỉnh ngưỡng.
-- Tên người không có trong data mang nhãn `PERSON_NAME`, khác `CUSTOMER_NAME`: Sale cho gửi tên khách trong data nhưng `anh Hiển` vẫn bị che. Muốn cho gửi thì thêm `PERSON_NAME` vào `allow_labels`.
+- Tên người không có trong data mang nhãn `PERSON_NAME`, khác `CUSTOMER_NAME`: một phòng cho gửi `CUSTOMER_NAME` (tên khách trong data) thì `anh Hiển` vẫn bị che. Muốn cho gửi thì thêm `PERSON_NAME` vào `allow_labels`.
 
 | Phòng | Gửi nguyên văn | Chặn cả request | Path |
 |---|---|---|---|
-| HR | (không) | `BANK_ACCOUNT`, `CREDIT_CARD`, `CONTRACT_VALUE` | Anthropic + OpenAI |
+| HR | (không) | (không) | Anthropic + OpenAI |
 | IT | (không) | (không) | Anthropic + OpenAI |
-| Sale | `CUSTOMER_NAME`, `EMAIL`, `PHONE` | `NATIONAL_ID`, `CREDIT_CARD` | Anthropic + OpenAI |
+| Sale | (không) | (không) | Anthropic + OpenAI |
 
 Anthropic: messages, count_tokens, models. OpenAI: chat/completions, responses, models.
 
@@ -358,7 +382,7 @@ Admin mở **Trace request** (`/traces`) trên web để xem mọi request đi q
 
 - Bộ lọc ở đầu trang dùng chung cho mọi trang con, lọc trước rồi mới tính biểu đồ / gom phiên: khoảng thời gian (1 giờ / 24 giờ / 7 ngày / 30 ngày / toàn bộ), kết quả, che dữ liệu (có che / bị chặn vì dữ liệu nhạy cảm / không phát hiện gì), phương pháp (từ điển / regex / NER), loại dữ liệu, phòng ban, nguồn, model, path. Ô tìm kiếm tìm theo id, tài khoản, path, model, câu hỏi (đã che); bật nút **tìm toàn văn** bên phải ô để tìm cả trong body request / response, công cụ và header đã lưu. Trang luôn tự tải lại mỗi 5 giây để bắt request mới (tạm dừng khi tab ẩn hoặc sau khi bấm "Tải thêm"; nút **Làm mới** tải lại ngay). Độ rộng mỗi cột thời gian tự chọn theo khoảng (tối đa 36 cột); mỗi biểu đồ có tooltip và nút xem dạng bảng.
 - Token lấy từ `usage` mà provider trả về trong phản hồi (Messages: `message_start` / `message_delta`; Responses: `response.completed`; Chat Completions: `usage` của JSON hoặc chunk cuối khi client bật `stream_options.include_usage`). Token vào luôn gồm cả phần cache; đọc cache lấy từ `cache_read_input_tokens` (Anthropic) hoặc `*_tokens_details.cached_tokens` (OpenAI), ghi cache từ `cache_creation_input_tokens` (chỉ Anthropic). Request bị chặn hay lỗi không có usage thì để trống và không tính vào tổng; dry-run không gọi provider nên ghi 0.
-- Bấm một request mở chi tiết; phím **j / k** chuyển sang request sau / trước trong danh sách đang xem (bảng Request hoặc một phiên), **Esc** đóng. Bên trái: thông tin người gửi, token (kèm cache), các bước xử lý dạng graph (xác thực → policy → phát hiện & che → chờ provider → trả phản hồi / dry-run; mũi tên = chạy sau, khung "Song song" = các bước chồng thời gian, bước con nằm trong bước cha) với thuộc tính của từng bước. Bước phát hiện & che có các bước con: nạp rule & từ điển → từ điển → regex → NER (khi bật) → ứng viên tên & gộp kết quả; mỗi lớp chạy lần lượt trên từng đoạn chữ nên thời gian là tổng qua mọi đoạn. Hiện proxy chạy mọi bước nối tiếp nên graph là một chuỗi; nhánh song song chỉ hiện khi hai bước thật sự chồng thời gian. Các tab:
+- Bấm một request mở chi tiết; phím **j / k** chuyển sang request sau / trước trong danh sách đang xem (bảng Request hoặc một phiên), **Esc** đóng. Bên trái: thông tin người gửi, token (kèm cache), các bước xử lý dạng graph (xác thực → policy → phát hiện & che → chờ provider → trả phản hồi / dry-run; mũi tên = chạy sau, khung "Song song" = các bước chồng thời gian, bước con nằm trong bước cha) với thuộc tính của từng bước. Bước phát hiện & che có các bước con: nạp rule & từ điển → từ điển → regex → NER (khi bật) → ứng viên tên & gộp kết quả; mỗi lớp chạy lần lượt trên từng đoạn chữ nên thời gian là tổng qua mọi đoạn. Bước quét ảnh (khi có ảnh) cũng có bước con, cộng qua mọi ảnh: OCR → các lớp detector trên chữ đọc từ ảnh (NER ở đây chỉ tính chữ trên ảnh, NER của bước phát hiện & che chỉ tính chữ của request) → VLM → che trên ảnh → kiểm tra lại ảnh đã che (OCR + detector + NER, thuộc tính tách thời gian từng phần). Hiện proxy chạy mọi bước nối tiếp nên graph là một chuỗi; nhánh song song chỉ hiện khi hai bước thật sự chồng thời gian. Các tab:
   - **Hội thoại**: system + các lượt + câu trả lời ghép từ SSE, kể cả lời gọi công cụ (`tool_use`, `tool_calls`, `function_call`) và kết quả công cụ; placeholder tô màu theo phương pháp phát hiện. Nút chọn cách hiển thị (trình duyệt nhớ lựa chọn): **Plain** (chữ nguyên văn), **Markdown** (dựng tiêu đề, danh sách, bảng, code; không chạy HTML và không tải ảnh từ ngoài, placeholder vẫn được tô) và **JSON** (đúng phần JSON của từng lượt trong body request; câu trả lời là body JSON của provider, hoặc phần ghép từ luồng SSE).
   - **So sánh**: diff có cấu trúc với request trước của cùng người gửi tới cùng path (như "Structural diff" của claude-tap): tham số đổi (model, `max_tokens`…), system prompt (tô từng từ thêm / bỏ; tiếng Nhật theo từng ký tự), tin nhắn (số tin nhắn giống nhau ở đầu, tin nhắn thêm / bỏ / sửa), công cụ thêm / bỏ / đổi, token vào trước → sau. Nút mở request trước đó.
   - **Công cụ**: các công cụ khai báo trong request (tên, mô tả, schema tham số; công cụ có sẵn như `web_search` được đánh dấu).

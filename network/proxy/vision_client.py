@@ -11,7 +11,8 @@ Lỗi, timeout hay phản hồi sai định dạng đều raise; images.py coi �
 
 Cache theo sha256 của ảnh: lịch sử hội thoại gửi lại ảnh của các lượt cũ mỗi lượt. Cache chỉ nằm trong RAM của
 proxy và giữ chữ nhận dạng (phải quét lại theo policy của từng phòng ban), không ghi ra đĩa, log hay trace.
-Ảnh đã che (redact) cũng được cache theo ảnh + các ô che, ít mục hơn vì mỗi mục là cả một ảnh. Lỗi không được cache.
+Ảnh đã che (redact) và ảnh đã thu nhỏ (resize) cũng được cache theo ảnh + các ô che / giới hạn, ít mục hơn vì mỗi mục
+là cả một ảnh. Lỗi không được cache.
 """
 import base64
 import hashlib
@@ -26,6 +27,7 @@ from urllib.parse import urlsplit
 
 MAX_TEXT = 50_000  # ký tự tối đa của một vùng OCR / bản chép của VLM
 PNG = b"\x89PNG\r\n\x1a\n"
+JPEG = b"\xff\xd8\xff"
 
 
 class VisionClient:
@@ -35,6 +37,7 @@ class VisionClient:
         self.cache_size = cache_size
         self._cache: OrderedDict[tuple[str, bytes], tuple[str, object]] = OrderedDict()
         self._redacted: OrderedDict[bytes, tuple[str, bytes]] = OrderedDict()
+        self._resized: OrderedDict[bytes, tuple[str, bytes | None]] = OrderedDict()
         self.redact_cache_size = 32
         self._lock = Lock()
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -77,6 +80,34 @@ class VisionClient:
             while len(self._redacted) > self.redact_cache_size:
                 self._redacted.popitem(last=False)
         return model[:100], png, False
+
+    def resize(self, image: bytes, limits: dict | None) -> tuple[str, bytes, bool]:
+        """(tên, ảnh sẽ quét và gửi đi, lấy từ cache?): ảnh thu nhỏ theo `limits` ({"max_edge", "max_patches", "patch"}
+        của model, None = không thu nhỏ), xoay theo EXIF, bỏ trong suốt; chính `image` khi không phải đổi gì."""
+        key = hashlib.sha256(image + json.dumps(limits, sort_keys=True).encode()).digest()
+        with self._lock:
+            hit = self._resized.get(key)
+            if hit:
+                self._resized.move_to_end(key)
+                return hit[0], hit[1] if hit[1] is not None else image, True
+        payload = self._post("/resize", image, limits=limits)
+        model = payload.get("model") if isinstance(payload, dict) else None
+        resized = payload.get("resized") if isinstance(payload, dict) else None
+        if not isinstance(model, str) or not isinstance(resized, bool):
+            raise ValueError("service ảnh trả sai định dạng")
+        out = None
+        if resized:
+            encoded = payload.get("image")
+            if not isinstance(encoded, str):
+                raise ValueError("service ảnh trả sai định dạng")
+            out = base64.b64decode(encoded, validate=True)
+            if not out.startswith((PNG, JPEG)):
+                raise ValueError("ảnh đã thu nhỏ không phải PNG / JPEG")
+        with self._lock:
+            self._resized[key] = (model[:100], out)  # None = giữ nguyên ảnh gốc (không giữ bản sao)
+            while len(self._resized) > self.redact_cache_size:
+                self._resized.popitem(last=False)
+        return model[:100], out if out is not None else image, False
 
     def _cached(self, kind: str, image: bytes, parse):
         key = (kind, hashlib.sha256(image).digest())

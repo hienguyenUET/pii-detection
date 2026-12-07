@@ -13,12 +13,13 @@ flowchart LR
     subgraph Network["Network"]
         subgraph Proxy["Reverse proxy"]
             AUTH["Xác thực"]
+            POLICY[("Policy masking<br/>có version")]
             subgraph Detector["Detector"]
                 DICT["Dictionary"]
                 RGX["Regex<br/>mẫu cố định + tên người"]
                 NER["NER<br/>gliner2.5-multi-v1"]
             end
-            IMG["Quét + che ảnh<br/>OCR PP-OCRv6 Small · VLM Qwen3.5-2B"]
+            IMG["Quét + che ảnh<br/>resize theo model đích<br/>OCR PP-OCRv6 Small · VLM Qwen3.5-2B"]
             ROUTE["Router + API key tổ chức"]
             LOGS[("Audit + trace")]
         end
@@ -40,8 +41,10 @@ flowchart LR
     DATA --> DICT
     DICT --> RGX
     RGX --> NER
-    NER -->|"đã che"| IMG
-    IMG -->|"ảnh sạch / đã che"| ROUTE
+    POLICY -->|"một version / request"| Detector
+    POLICY --> IMG
+    Detector <-->|"chữ đã che xong ·<br/>chữ đọc từ ảnh"| IMG
+    IMG -->|"ảnh đã quét: sạch / đã che"| ROUTE
     ROUTE --> ANT
     ROUTE --> OAI
     ROUTE --> LOGS

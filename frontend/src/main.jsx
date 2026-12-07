@@ -18,14 +18,16 @@ import './styles.css';
 const Chat = lazy(() => import('./Chat.jsx'));
 const Users = lazy(() => import('./Users.jsx'));
 const Traces = lazy(() => import('./Traces.jsx'));
+const Policy = lazy(() => import('./Policy.jsx'));
 
 // Trang quản trị (chỉ admin): đường dẫn -> tiêu đề, biểu tượng và trang con (submenu) trong điều hướng.
-// Trace request có các trang con /traces/<mục>; danh sách phải khớp TRACE_SECTIONS trong Traces.jsx.
+// Trace request có các trang con /traces/<mục>; danh sách phải khớp TRACE_SECTIONS trong Traces.jsx
+// (riêng /traces/policy là trang Policy.jsx, không dùng bộ lọc trace).
 const ADMIN_PAGES = {
   '/users': { label: 'users', icon: GroupsOutlined },
   '/traces': { label: 'traces', icon: TimelineOutlined, children: [
     ['/traces', 'tracesNav_overview'], ['/traces/requests', 'tracesNav_requests'], ['/traces/sensitive', 'tracesNav_sensitive'],
-    ['/traces/tokens', 'tracesNav_tokens'],
+    ['/traces/tokens', 'tracesNav_tokens'], ['/traces/policy', 'tracesNav_policy'],
   ] },
 };
 
@@ -414,7 +416,8 @@ function Workspace({ t, preferences, user, onUser, onExpired }) {
         <Chat t={t} hidden={Boolean(adminPage)} onExpired={onExpired}
           conversation={conversation} updateConversation={updateConversation} />
         {adminPage === '/users' && <Users t={t} user={user} onUser={onUser} onExpired={onExpired} />}
-        {adminPage === '/traces' && <Traces t={t} onExpired={onExpired} />}
+        {adminPage === '/traces' && (pathname.replace(/\/+$/, '') === '/traces/policy'
+          ? <Policy t={t} onExpired={onExpired} /> : <Traces t={t} onExpired={onExpired} />)}
       </Suspense>
     </Box>
   </Box>;

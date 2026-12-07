@@ -1,13 +1,18 @@
-"""Nạp các file rule của detector trong proxy/rules/ (đổi thư mục bằng PROXY_RULES_DIR):
+"""Bộ policy masking: kiểm tra và parse, dùng chung cho mọi lớp phát hiện của proxy (dictionary, regex, ứng viên tên,
+NER, OCR / VLM trên ảnh). Một bộ gồm bốn phần, mỗi phần là nội dung JSON của một file nguồn:
 
-    regex.json       regex che dữ liệu (email, SĐT, mã KH / HĐ, CCCD...), chạy theo thứ tự trong file
-    names.json       danh sách từ và trọng số của lớp ứng viên tên người (names.py)
-    dictionary.json  từ khoá tự thêm cho lớp dictionary (ngoài DB / CSV theo backend/data/catalog.json)
+    policy      policy.json      policy phòng ban (allow / block labels, path, tệp không quét được) và ngưỡng
+                                 detection (ner_min_score, ocr_min_score) dùng chung
+    regex       regex.json       regex che dữ liệu (email, SĐT, mã KH / HĐ, CCCD...), chạy theo thứ tự trong file
+    names       names.json       danh sách từ của lớp ứng viên tên người (names.py)
+    dictionary  dictionary.json  từ khoá tự thêm cho lớp dictionary (ngoài DB / CSV theo backend/data/catalog.json)
 
-Mỗi file được đọc lại khi mtime đổi, nên sửa là có hiệu lực ở request kế tiếp. File sai (JSON hỏng, regex
-không biên dịch được, thiếu / sai khoá) thì raise ValueError mỗi lần dùng: proxy chặn request (fail closed)
-cho tới khi file được sửa, không bao giờ chạy tiếp với bộ rule thiếu.
+build_snapshot kiểm tra cả bộ và trả một Snapshot bất biến. Proxy lấy Snapshot từ policy_store (SQLite, đánh số
+version, cache trong RAM); FileSource đọc thẳng các file (proxy/policy.json + proxy/rules/, đổi thư mục rule bằng
+PROXY_RULES_DIR): là nguồn để import thành version mới, và dùng trong test. Bộ sai (JSON hỏng, regex không biên dịch
+được, thiếu / sai khoá) -> ValueError: không bao giờ chạy tiếp với bộ rule thiếu (fail closed).
 """
+import hashlib
 import json
 import os
 import re
@@ -16,6 +21,15 @@ from threading import Lock
 from typing import NamedTuple
 
 RULES_DIR = Path(os.environ.get("PROXY_RULES_DIR", Path(__file__).resolve().parent / "rules"))
+POLICY_FILE = Path(__file__).resolve().parent / "policy.json"
+SECTIONS = {"policy": "policy.json", "regex": "regex.json", "names": "names.json", "dictionary": "dictionary.json"}
+DEPARTMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .-]{0,39}")
+DEPARTMENT_KEYS = {"allow_labels", "block_labels", "allow_unscanned_files", "allowed_paths"}
+
+# Ngưỡng mặc định; policy.json "detection" ghi đè từng khoá. ner_min_score so với confidence của model NER.
+# ocr_min_score: vùng chữ OCR (images.py) có điểm nhận dạng dưới mức này thì ảnh được chuyển cho VLM. 0.9 là giá trị
+# tạm, CHƯA có benchmark trên ảnh Việt / Nhật của dự án (xem REPORT-NER-VLM.md).
+DETECTION_DEFAULTS = {"ner_min_score": 0.5, "ocr_min_score": 0.9}
 LABEL = re.compile(r"[A-Z][A-Z0-9_]{1,40}")
 RULE_NAME = re.compile(r"[A-Za-z0-9_.+-]{1,60}")
 
@@ -92,43 +106,147 @@ def parse_dictionary(data) -> list[Term]:
     return terms
 
 
-class RuleFile:
-    """Một file JSON, parse lại khi mtime đổi. Lỗi cũng được nhớ theo mtime và raise lại mỗi lần get()."""
+def detection_config(overrides: dict | None) -> dict:
+    """Ngưỡng 0..1 đã kiểm tra; giá trị sai -> ValueError (proxy chặn request, không đoán)."""
+    config = dict(DETECTION_DEFAULTS)
+    if overrides is not None and not isinstance(overrides, dict):
+        raise ValueError("policy.json detection phải là object")
+    for key, value in (overrides or {}).items():
+        if key.startswith("_"):
+            continue
+        if key not in config or isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+            raise ValueError(f"policy.json detection.{key} không hợp lệ")
+        config[key] = float(value)
+    return config
 
-    def __init__(self, path: Path, parse):
-        self.path, self.parse = path, parse
+
+def _department(name: str, data) -> None:
+    if not isinstance(data, dict):
+        raise ValueError(f"{name}: phải là object")
+    unknown = {k for k in data if not k.startswith("_")} - DEPARTMENT_KEYS
+    if unknown:
+        raise ValueError(f"{name}: khoá lạ {', '.join(sorted(unknown))}")
+    for key in ("allow_labels", "block_labels"):
+        labels = data.get(key, [])
+        if not isinstance(labels, list) or not all(isinstance(v, str) and LABEL.fullmatch(v) for v in labels):
+            raise ValueError(f"{name}.{key}: phải là danh sách nhãn CHỮ_HOA")
+    if not isinstance(data.get("allow_unscanned_files", False), bool):
+        raise ValueError(f"{name}.allow_unscanned_files: phải là true / false")
+    paths = data.get("allowed_paths", [])
+    if not isinstance(paths, list) or not all(isinstance(p, str) and p.startswith("/") for p in paths):
+        raise ValueError(f"{name}.allowed_paths: phải là danh sách path bắt đầu bằng /")
+
+
+def parse_policy(data) -> dict:
+    """policy.json: {"detection": {...}, "departments": {"HR": {...}}, "default": {...}}. Trả lại chính data."""
+    if not isinstance(data, dict):
+        raise ValueError("phải là object")
+    unknown = {k for k in data if not k.startswith("_")} - {"detection", "departments", "default"}
+    if unknown:
+        raise ValueError(f"khoá lạ: {', '.join(sorted(unknown))}")
+    detection_config(data.get("detection"))
+    departments = data.get("departments")
+    if not isinstance(departments, dict) or not departments:
+        raise ValueError("thiếu departments")
+    for name, department in departments.items():
+        if not isinstance(name, str) or not DEPARTMENT.fullmatch(name):
+            raise ValueError(f"tên phòng ban không hợp lệ: {name!r}")
+        _department(f"departments.{name}", department)
+    if "default" not in data:
+        raise ValueError("thiếu default")
+    _department("default", data["default"])
+    return data
+
+
+def content_hash(content: dict) -> str:
+    return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                          .encode()).hexdigest()
+
+
+class Snapshot(NamedTuple):
+    """Một bộ policy masking đã kiểm tra, dùng nguyên cho cả một request (chữ và ảnh)."""
+    version: int | None   # số version trong policy_store; None = đọc thẳng từ file
+    sha256: str
+    content: dict         # nội dung gốc từng phần (đúng như đã lưu / đọc)
+    policy: dict | None   # None khi nguồn file không có policy.json (test detector)
+    patterns: list[Pattern]
+    names: object         # names.NameRules
+    terms: list[Term]
+
+
+def build_snapshot(content, parse_names, version: int | None = None, require_policy: bool = True) -> Snapshot:
+    """Kiểm tra cả bộ; sai ở đâu thì ValueError ghi tên file nguồn của phần đó. `parse_names` là
+    names.NameRules.from_config (truyền vào để tránh import vòng)."""
+    if not isinstance(content, dict):
+        raise ValueError("bộ policy phải là object")
+    needed = set(SECTIONS) if require_policy else set(SECTIONS) - {"policy"}
+    missing, unknown = needed - set(content), set(content) - set(SECTIONS)
+    if missing or unknown:
+        raise ValueError(f"bộ policy thiếu {sorted(missing)} / thừa {sorted(unknown)}")
+    parsed = {}
+    for section, parse in (("policy", parse_policy), ("regex", parse_patterns), ("names", parse_names),
+                           ("dictionary", parse_dictionary)):
+        if section not in content:
+            parsed[section] = None
+            continue
+        try:
+            parsed[section] = parse(content[section])
+        except ValueError as e:
+            raise ValueError(f"{SECTIONS[section]}: {e}") from None
+    return Snapshot(version, content_hash(content), content, parsed["policy"], parsed["regex"], parsed["names"],
+                    parsed["dictionary"])
+
+
+def read_files(rules_dir: Path = RULES_DIR, policy_file: Path | None = POLICY_FILE) -> dict:
+    """Nội dung các file nguồn thành một bộ (để import thành version mới). Thiếu / hỏng file -> ValueError."""
+    files = {section: Path(rules_dir) / name for section, name in SECTIONS.items() if section != "policy"}
+    if policy_file is not None:
+        files["policy"] = Path(policy_file)
+    content = {}
+    for section, path in files.items():
+        try:
+            content[section] = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raise ValueError(f"không tìm thấy {path}") from None
+        except (ValueError, OSError) as e:  # JSONDecodeError là ValueError
+            raise ValueError(f"{path.name}: {e}") from None
+    return content
+
+
+class FileSource:
+    """Bộ policy đọc thẳng từ file, đọc lại khi mtime / cỡ của file nào đổi. Lỗi được nhớ theo mtime và raise lại
+    mỗi lần current() (chặn mọi request cho tới khi file được sửa). policy_file None: chỉ ba file rule."""
+
+    def __init__(self, parse_names, rules_dir: Path = RULES_DIR, policy_file: Path | None = None):
+        self.parse_names, self.rules_dir, self.policy_file = parse_names, Path(rules_dir), policy_file
         self._stamp, self._value, self._error = None, None, None
         self._lock = Lock()
 
-    def stamp(self):
-        try:
-            st = self.path.stat()
-        except FileNotFoundError:
-            return None
-        return st.st_mtime_ns, st.st_size
+    def _stamps(self):
+        paths = [self.rules_dir / name for section, name in SECTIONS.items() if section != "policy"]
+        if self.policy_file is not None:
+            paths.append(Path(self.policy_file))
+        out = []
+        for path in paths:
+            try:
+                st = path.stat()
+                out.append((str(path), st.st_mtime_ns, st.st_size))
+            except FileNotFoundError:
+                out.append((str(path), None, None))
+        return tuple(out)
 
-    def get(self):
-        stamp = self.stamp()
+    def current(self) -> Snapshot:
+        stamp = self._stamps()
         with self._lock:
-            if stamp != self._stamp or self._stamp is None:
+            if stamp != self._stamp:
                 try:
-                    if stamp is None:
-                        raise ValueError(f"không tìm thấy {self.path}")
-                    data = json.loads(self.path.read_text(encoding="utf-8"))
-                    self._value, self._error = self.parse(data), None
-                except (ValueError, OSError) as e:  # JSONDecodeError là ValueError
-                    self._value, self._error = None, ValueError(f"{self.path.name}: {e}")
+                    content = read_files(self.rules_dir, self.policy_file)
+                    self._value = build_snapshot(content, self.parse_names,
+                                                 require_policy=self.policy_file is not None)
+                    self._error = None
+                except ValueError as e:
+                    self._value, self._error = None, e
                 self._stamp = stamp
             if self._error:
                 raise self._error
             return self._value
-
-
-class RuleSet:
-    """Ba file rule của một thư mục. `parse_names` là names.NameRules.from_config (truyền vào để tránh import vòng)."""
-
-    def __init__(self, parse_names, directory: Path = RULES_DIR):
-        self.directory = Path(directory)
-        self.regex = RuleFile(self.directory / "regex.json", parse_patterns)
-        self.names = RuleFile(self.directory / "names.json", parse_names)
-        self.dictionary = RuleFile(self.directory / "dictionary.json", parse_dictionary)

@@ -1,7 +1,7 @@
 """Ứng viên tên người cho detector: rule chung (regex + ngữ cảnh), không cần tên có trong data. Không chấm điểm.
 
 Danh sách từ (họ, xưng hô, kính ngữ, từ loại trừ...) nằm trong proxy/rules/names.json, nạp thành NameRules
-(rules_loader.py đọc lại khi file đổi). Code ở đây chỉ có cách ghép chúng lại.
+(một phần của bộ policy có version, rules_loader.py kiểm tra, policy_store.py lưu). Code ở đây chỉ có cách ghép chúng lại.
 
 Mỗi ứng viên khớp đúng một rule, rule thuộc một trong hai loại:
   chắc chắn (sure=True)   -> luôn che (method regex), có NER hay không

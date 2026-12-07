@@ -26,6 +26,16 @@ POST /redact {"image": "<base64>", "boxes": [{"box": [x0, y0, x1, y1], "text": "
     mà proxy đã tính tới giữa khoảng trống) bằng nền trắng viền đen và ghi placeholder lên đó. Placeholder dài hơn ô
     thì phần còn lại của dòng được đẩy sang phải (ảnh rộng thêm). text chỉ là placeholder (chữ ASCII), không phải chữ
     gốc. Ảnh ra là PNG, không giữ metadata của ảnh gốc.
+POST /resize {"image": "<base64>", "limits": {"max_edge": 2576, "max_patches": 4784, "patch": 28} | null}
+    -> {"model": "pillow-resize", "resized": true, "width": 2576, "height": 1449, "image": "<base64>"}
+       | {"model": "pillow-resize", "resized": false, "width": 1920, "height": 1080}
+    Chuẩn bị ảnh trước khi quét: proxy quét và gửi lên provider đúng ảnh trả về ở đây, nên ảnh gửi đi luôn là ảnh đã
+    quét. Thu nhỏ (giữ tỉ lệ, không phóng to) về kích thước lớn nhất mà cạnh dài <= max_edge và
+    ceil(w / patch) * ceil(h / patch) <= max_patches: provider đằng nào cũng thu nhỏ ảnh lớn hơn mức model của nó
+    xử lý, quét phần dư chỉ tốn thời gian. Ảnh có hướng EXIF được xoay thẳng, ảnh có kênh trong suốt được phủ lên nền
+    trắng (đúng như OCR / VLM đọc nó), để provider không thấy khác ảnh đã quét. JPEG ra JPEG chất lượng 95, còn lại ra
+    PNG; không giữ metadata. Không phải đổi gì thì resized false, proxy giữ nguyên bytes gốc. limits null = chỉ
+    xoay / bỏ trong suốt.
 GET /healthz -> {"ocr": "...", "vlm": "..." | null, "ready": true}
 
 Ảnh nhiều khung (GIF / WebP động) trả 422: OCR chỉ đọc khung đầu, các khung sau có thể chứa dữ liệu.
@@ -45,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 HOST = os.environ.get("VISION_HOST", "127.0.0.1")
 PORT = int(os.environ.get("VISION_PORT", "8091"))
@@ -105,6 +115,80 @@ def load_models():
 
 
 def decode(encoded) -> Image.Image:
+    """Ảnh RGB để OCR / VLM / che, kênh trong suốt phủ lên nền trắng."""
+    return flatten(open_image(encoded))
+
+
+def has_alpha(image: Image.Image) -> bool:
+    return image.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in image.info
+
+
+def flatten(image: Image.Image) -> Image.Image:
+    """RGB; phần trong suốt thành nền trắng (convert("RGB") để lại màu ẩn dưới phần trong suốt, thường là đen: chữ
+    đen trên nền trong suốt thành đen trên đen, OCR không thấy mà provider thì có thể thấy)."""
+    if not has_alpha(image):
+        return image.convert("RGB")
+    out = Image.new("RGBA", image.size, "white")
+    out.alpha_composite(image.convert("RGBA"))
+    return out.convert("RGB")
+
+
+def fit_size(width: int, height: int, max_edge: int, max_patches: int | None = None, patch: int = 1) -> tuple[int, int]:
+    """Kích thước lớn nhất giữ tỉ lệ (không phóng to) có cạnh dài <= max_edge và
+    ceil(w / patch) * ceil(h / patch) <= max_patches: cách Claude và OpenAI tính khi tự thu nhỏ ảnh."""
+    longest = max(width, height)
+
+    def size(edge: int) -> tuple[int, int]:
+        return max(1, round(width * edge / longest)), max(1, round(height * edge / longest))
+
+    def fits(edge: int) -> bool:
+        w, h = size(edge)
+        return max(w, h) <= max_edge and (not max_patches or -(-w // patch) * -(-h // patch) <= max_patches)
+
+    if fits(longest):
+        return width, height
+    low, high = 1, min(longest, max_edge)  # số patch tăng theo cạnh: tìm cạnh dài lớn nhất còn vừa
+    while low < high:
+        mid = (low + high + 1) // 2
+        if fits(mid):
+            low = mid
+        else:
+            high = mid - 1
+    return size(low)
+
+
+def checked_limits(limits) -> dict | None:
+    if limits is None:
+        return None
+    if not isinstance(limits, dict) or set(limits) - {"max_edge", "max_patches", "patch"} or "max_edge" not in limits:
+        raise ValueError
+    for key, least in (("max_edge", 16), ("max_patches", 1), ("patch", 1)):
+        value = limits.get(key)
+        if key in limits and not (isinstance(value, int) and not isinstance(value, bool) and value >= least):
+            raise ValueError
+    return {"max_edge": limits["max_edge"], "max_patches": limits.get("max_patches"), "patch": limits.get("patch", 1)}
+
+
+def prepare(raw: Image.Image, limits: dict | None) -> tuple[bytes | None, int, int]:
+    """(ảnh mới hoặc None nếu giữ nguyên, rộng, cao) theo POST /resize."""
+    fmt, rotated = raw.format, raw.getexif().get(0x0112, 1) not in (None, 1)
+    upright = ImageOps.exif_transpose(raw) if rotated else raw
+    width, height = fit_size(upright.width, upright.height, **limits) if limits else upright.size
+    if (width, height) == upright.size and not rotated and not has_alpha(raw):
+        return None, width, height
+    image = flatten(upright)
+    if (width, height) != image.size:
+        image = image.resize((width, height), Image.Resampling.LANCZOS)
+    buffer = io.BytesIO()
+    if fmt == "JPEG":
+        image.save(buffer, "JPEG", quality=95, subsampling=0)  # 4:4:4: không làm nhoè màu quanh chữ
+    else:
+        image.save(buffer, "PNG")
+    return buffer.getvalue(), width, height
+
+
+def open_image(encoded) -> Image.Image:
+    """Ảnh đã giải mã, đúng chế độ màu và định dạng gốc."""
     if not isinstance(encoded, str):
         raise BadImage("badRequest")
     try:
@@ -122,7 +206,7 @@ def decode(encoded) -> Image.Image:
         raise
     except Exception as error:  # ảnh hỏng, định dạng lạ, quá số pixel cho phép
         raise BadImage("badImage") from error
-    return image.convert("RGB")
+    return image
 
 
 def ocr(image: Image.Image) -> list[dict]:
@@ -353,7 +437,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "notFound"})
 
     def do_POST(self):
-        if self.path not in ("/ocr", "/vlm", "/redact"):
+        if self.path not in ("/ocr", "/vlm", "/redact", "/resize"):
             return self.reply(404, {"error": "notFound"})
         if self.path == "/vlm" and VLM is None:
             return self.reply(503, {"error": "vlmDisabled"})
@@ -362,8 +446,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(413, {"error": "tooLarge"})
         try:
             body = json.loads(self.rfile.read(length))
-            image = decode(body.get("image"))
+            raw = open_image(body.get("image"))
+            image = raw if self.path == "/resize" else flatten(raw)
             boxes = checked_boxes(body.get("boxes")) if self.path == "/redact" else None
+            limits = checked_limits(body.get("limits")) if self.path == "/resize" else None
         except BadImage as error:
             return self.reply(413 if str(error) == "tooLarge" else 422 if str(error) == "multiFrame" else 400,
                               {"error": str(error)})
@@ -374,6 +460,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/ocr":
                 payload = {"model": OCR_NAME, "regions": ocr(image)}
                 found = f"{len(payload['regions'])} vùng, {sum(len(r['text']) for r in payload['regions'])} ký tự"
+            elif self.path == "/resize":
+                data, width, height = prepare(raw, limits)
+                payload = {"model": "pillow-resize", "resized": data is not None, "width": width, "height": height,
+                           **({"image": base64.b64encode(data).decode()} if data is not None else {})}
+                found = f"-> {width}x{height}" + ("" if data is not None else " (giữ nguyên)")
             elif self.path == "/redact":
                 payload = {"model": "pillow-redact", "image": base64.b64encode(redact(image, boxes)).decode()}
                 found = f"{len(boxes)} ô"

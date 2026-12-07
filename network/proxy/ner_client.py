@@ -85,6 +85,12 @@ class NerStats:
         self.cached += cached
         self.ms += seconds * 1000
 
+    def add(self, other: "NerStats"):
+        self.model = other.model or self.model
+        self.calls += other.calls
+        self.cached += other.cached
+        self.ms += other.ms
+
     def as_dict(self) -> dict | None:
         if not self.calls:
             return None

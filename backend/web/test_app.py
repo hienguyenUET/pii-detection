@@ -3,15 +3,17 @@
 Chạy proxy (network/) và web backend thành hai server riêng nói chuyện qua HTTP, đúng như khi triển khai.
 """
 import base64
+import copy
 import hashlib
 import http.client
+import itertools
 import json
 import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from select import select
@@ -23,6 +25,7 @@ from proxy import reverse_proxy as proxy  # noqa: E402
 import detector  # noqa: E402  (module proxy dùng: reverse_proxy thêm network/proxy vào sys.path)
 import images  # noqa: E402
 from ner_client import NerClient  # noqa: E402
+from policy_store import PolicyStore  # noqa: E402
 from vision_client import VisionClient  # noqa: E402
 from web import app as web  # noqa: E402
 from web import history  # noqa: E402
@@ -109,13 +112,18 @@ class Vision(BaseHTTPRequestHandler):
 
     def do_POST(self):
         kind = self.path.strip('/')
-        self.server.calls.append(kind)
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         image = base64.b64decode(body['image'])
-        if kind == 'redact':  # ảnh "đã che" giả: PNG + ảnh gốc, các ô che được ghi lại
+        if kind == 'resize':  # server.resize = {ảnh: ảnh đã thu nhỏ}; không có -> giữ nguyên. Không ghi vào calls.
+            self.server.resizes.append(body['limits'])
+            out = self.server.resize.get(image)
+            payload = {'resized': out is not None, 'width': 1, 'height': 1, **({'image': b64(out)} if out else {})}
+        elif kind == 'redact':  # ảnh "đã che" giả: PNG + ảnh gốc, các ô che được ghi lại
+            self.server.calls.append(kind)
             self.server.redactions.append(body['boxes'])
             payload = {'image': b64(PNG + b'redacted:' + image)}
         else:
+            self.server.calls.append(kind)
             payload = getattr(self.server, kind).get(image)
         data = json.dumps({'model': 'fake-' + kind, **payload} if payload else {'error': 'modelError'}).encode()
         self.send_response(200 if payload else 500)
@@ -142,6 +150,16 @@ class WebTests(unittest.TestCase):
         resources.enter_context(patch.multiple(proxy, DB_FILE=cls.db, AUDIT_LOG=cls.tmp / 'audit.jsonl',
                                                DEVICES_FILE=cls.inventory))
         resources.enter_context(patch.object(proxy.traces, 'TRACE_DB', cls.tmp / 'traces.db'))
+        # Kho policy tạm (v1 = proxy/policy.json + proxy/rules/), không đụng network/policy/policy.db.
+        cls.store = PolicyStore(cls.tmp / 'policy.db')
+        cls.store.bootstrap()
+        # Policy thật hiện không chặn nhãn nào; test chặn theo nhãn cần một phòng có block_labels: HR chặn thẻ,
+        # tài khoản, giá trị hợp đồng (như bản trước), các khoá khác giữ nguyên.
+        content = cls.store.get()['content']
+        content['policy']['departments']['HR']['block_labels'] = ['BANK_ACCOUNT', 'CREDIT_CARD', 'CONTRACT_VALUE']
+        cls.store.create(content, 'test', 'HR chặn nhãn để test', activate=True)
+        resources.enter_context(patch.object(proxy, 'POLICY', cls.store))
+        resources.enter_context(patch.object(proxy.DETECTOR, 'source', cls.store))
         # PROXY_NER_URL trong network/.env hoặc shell không được làm đổi kết quả test.
         resources.enter_context(patch.object(detector, 'NER', NerClient(None)))
         # Tương tự PROXY_VISION_URL: mặc định không quét ảnh, test quét ảnh tự bật service giả.
@@ -163,6 +181,18 @@ class WebTests(unittest.TestCase):
         cls.password = 'company-demo-password'
         cls.password_hash = hash_password(cls.password)
 
+    @contextmanager
+    def policy(self, change):
+        """Kích hoạt một version policy sửa từ version đang dùng (change nhận policy.json, sửa tại chỗ), rồi quay lại."""
+        base = self.store.get()
+        content = copy.deepcopy(base['content'])
+        change(content['policy'])
+        self.store.create(content, 'test', activate=True)
+        try:
+            yield
+        finally:
+            self.store.activate(base['version'], 'test')
+
     @classmethod
     def start_server(cls, resources, handler):
         server = resources.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), handler))
@@ -183,6 +213,7 @@ class WebTests(unittest.TestCase):
         history.ensure(self.chat_db)
         self.upstream.fail_stream = False
         self.vision.ocr, self.vision.vlm, self.vision.calls, self.vision.redactions = {}, {}, [], []
+        self.vision.resize, self.vision.resizes = {}, []
         web._attempts.clear()  # giới hạn 20 lần đăng nhập / phút / IP dùng chung cho cả bộ test
 
     def request(self, method, path, body=None, cookie='', *, csrf=True):
@@ -408,13 +439,57 @@ class WebTests(unittest.TestCase):
             models = self.request('GET', '/api/models', cookie=cookie)[1]['models']
             self.assertEqual([model['id'] for model in models if model['available']], ['claude-sonnet-4-6'])
 
+    def test_policy_versions_are_shown_to_admins_and_recorded_per_request(self):
+        admin, user = self.login('it1'), self.login('hr1')
+        self.assertEqual(self.request('GET', '/api/policy', cookie=user)[0], 403)
+        self.assertEqual(self.request('GET', '/api/policy?version=abc', cookie=admin)[0], 400)
+        self.assertEqual(self.request('GET', '/api/policy?version=999', cookie=admin)[0], 404)
+        status, data, _ = self.request('GET', '/api/policy', cookie=admin)
+        self.assertEqual(status, 200, data)
+        base = data['policy']['version']
+        self.assertTrue(data['policy']['active'])
+        self.assertEqual(data['loaded_version'], base)
+        self.assertEqual(set(data['policy']['content']), {'policy', 'regex', 'names', 'dictionary'})
+        self.assertIn(base, [v['version'] for v in data['versions']])
+        self.assertEqual(self.chat(user, {'model': 'gpt-5.5', 'content': 'Xin chào'})[0], 200)
+        self.assertEqual(self.audit_entries()[-1]['policy_version'], base)
+        # Version mới (thêm phòng Legal) có hiệu lực ngay cả với danh sách phòng ban của backend.
+        with self.policy(lambda p: p['departments'].update(Legal=p['default'])):
+            data = self.request('GET', '/api/policy', cookie=admin)[1]
+            new = data['policy']['version']
+            self.assertGreater(new, base)
+            self.assertEqual(data['loaded_version'], new)
+            self.assertIn('Legal', self.request('GET', '/api/users', cookie=admin)[1]['departments'])
+            self.assertEqual(self.chat(user, {'model': 'gpt-5.5', 'content': 'Xin chào'})[0], 200)
+            entry = self.audit_entries()[-1]
+            self.assertEqual(entry['policy_version'], new)
+            trace = self.request('GET', f"/api/traces/{entry['request_id']}", cookie=admin)[1]['trace']
+            self.assertEqual(trace['policy']['version'], new)
+            old = self.request('GET', f'/api/policy?version={base}', cookie=admin)[1]['policy']
+            self.assertFalse(old['active'])
+            self.assertNotIn('Legal', old['content']['policy']['departments'])
+        self.assertNotIn('Legal', self.request('GET', '/api/users', cookie=admin)[1]['departments'])
+
+    def test_broken_policy_store_blocks_requests(self):
+        cookie = self.login('hr1')
+        with patch.object(proxy.DETECTOR, 'source', PolicyStore(self.tmp / 'missing' / 'policy.db')):
+            # Web: không biết model nào dùng được -> 503, không chat.
+            self.assertEqual(self.request('GET', '/api/models', cookie=cookie)[0], 503)
+            # Gọi thẳng proxy: request bị chặn, có audit, không gửi gì lên provider.
+            con = http.client.HTTPConnection('127.0.0.1', self.proxy_server.server_port, timeout=10)
+            con.request('POST', '/openai/v1/responses', json.dumps({'model': 'gpt-5.5', 'input': 'Xin chào'}),
+                        {'Authorization': f'Bearer {SERVICE_TOKEN}', 'X-Auth-User': 'hr1',
+                         'Content-Type': 'application/json'})
+            response = con.getresponse()
+            error = json.loads(response.read())
+            con.close()
+            self.assertEqual(response.status, 500, error)
+            self.assertIn('Policy masking lỗi', error['error']['message'])
+            self.assertEqual(self.audit_entries()[-1]['action'], 'rejected')
+
     def test_model_availability_follows_department_policy(self):
         cookie = self.login('hr1')
-        policy = json.loads(proxy.POLICY_FILE.read_text(encoding='utf-8'))
-        policy['departments']['HR']['allowed_paths'].remove('/v1/messages')
-        policy_file = self.tmp / 'policy-no-anthropic.json'
-        policy_file.write_text(json.dumps(policy), encoding='utf-8')
-        with patch.object(proxy, 'POLICY_FILE', policy_file):
+        with self.policy(lambda p: p['departments']['HR']['allowed_paths'].remove('/v1/messages')):
             models = self.request('GET', '/api/models', cookie=cookie)[1]['models']
             self.assertEqual([model['id'] for model in models if model['available']], ['gpt-5.5', 'gpt-5.4-mini'])
             status, result, _ = self.request('POST', '/api/chat', {
@@ -547,12 +622,8 @@ class WebTests(unittest.TestCase):
         self.assertEqual(sent[1]['file_data'], 'data:application/pdf;base64,' + b64(b'%PDF-1.7\n'))
 
     def test_policy_can_block_files_the_proxy_cannot_scan(self):
-        policy = json.loads(proxy.POLICY_FILE.read_text(encoding='utf-8'))
-        policy['departments']['HR']['allow_unscanned_files'] = False
-        policy_file = self.tmp / 'policy-no-files.json'
-        policy_file.write_text(json.dumps(policy), encoding='utf-8')
         cookie = self.login('hr1')
-        with patch.object(proxy, 'POLICY_FILE', policy_file):
+        with self.policy(lambda p: p['departments']['HR'].update(allow_unscanned_files=False)):
             status, error = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Xem ảnh',
                                                'attachments': [{'name': 'a.png', 'data': b64(PNG)}]})
             self.assertEqual(status, 403)
@@ -585,13 +656,15 @@ class WebTests(unittest.TestCase):
                              'data:image/png;base64,' + b64(clean))
             entry = self.audit_entries()[-1]
             self.assertEqual((entry['unscanned_files'], entry['images']['clean'], entry['images']['calls']),
-                             (0, 1, {'ocr': 1, 'cached': 0}))
+                             (0, 1, {'resize': 1, 'ocr': 1, 'cached': 0}))
+            # gpt-5.5, khối ảnh không ghi detail -> "auto" (= original): giới hạn của model trong models.json.
+            self.assertEqual(self.vision.resizes, [{'max_edge': 6000, 'max_patches': 10000, 'patch': 32}])
 
             # Lượt sau gửi lại ảnh cũ trong lịch sử: vẫn được quét (từ cache, không gọi lại service).
             conversation = events[0]['conversation']['id']
             status, events = self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Tiếp', 'conversation_id': conversation})
             self.assertEqual(status, 200, events)
-            self.assertEqual(self.audit_entries()[-1]['images']['calls'], {'ocr': 1, 'cached': 1})
+            self.assertEqual(self.audit_entries()[-1]['images']['calls'], {'resize': 1, 'ocr': 1, 'cached': 2})
             self.assertEqual(self.vision.calls, ['ocr'])
 
             # Ảnh có tên và số điện thoại: che ngay trên ảnh rồi gửi; placeholder trùng với phần chữ.
@@ -617,10 +690,39 @@ class WebTests(unittest.TestCase):
                                           ('PHONE', 'input[4].content[1]#vlm')])
         images_span = next(span for span in trace['spans'] if span['name'] == 'images')
         self.assertEqual(images_span['attributes']['images'], 2)
+        # Bước con của span "images": các bước nằm trong span, xếp nối nhau (không có recheck: vùng OCR không có từ).
+        at = trace['spans'].index(images_span) + 1
+        children = list(itertools.takewhile(lambda span: span['depth'] == 2, trace['spans'][at:]))
+        self.assertEqual([c['name'] for c in children],
+                         ['resize', 'ocr', 'dictionary', 'regex', 'names', 'vlm', 'redact'])
+        self.assertTrue(all(c['attributes']['aggregated'] for c in children))
+        # OCR: 2 ảnh (ảnh sạch lấy từ cache vẫn tính); detector: 1 + 2 vùng OCR và 2 dòng VLM.
+        self.assertEqual((children[1]['attributes']['calls'], children[-1]['attributes']['calls']), (2, 1))
+        self.assertEqual(children[2]['attributes']['texts'], 5)
+        self.assertLessEqual(children[-1]['start_ms'] + children[-1]['duration_ms'],
+                             images_span['start_ms'] + images_span['duration_ms'] + 1)
         # Chữ đọc từ ảnh không có trong audit hay trace.
         for text in ((self.tmp / 'audit.jsonl').read_text(), detail):
             self.assertNotIn('0912', text)
             self.assertNotIn('chị Lan', text)
+
+    def test_large_image_is_shrunk_to_the_model_size_and_the_scanned_image_is_sent(self):
+        big, small = PNG + b'photo-12mp', b'\xff\xd8\xff' + b'photo-3mp'
+        self.vision.resize[big] = small  # service thu nhỏ (JPEG); chỉ ảnh nhỏ có kết quả OCR
+        self.vision.ocr[small] = {'regions': [{'text': '売上グラフ', 'score': 0.99, 'box': [0, 0, 90, 20]}]}
+        cookie = self.login('hr1')
+        with self.scanning():
+            status, events = self.chat(cookie, {'model': 'claude-sonnet-4-6', 'content': 'Nhận xét ảnh',
+                                                'attachments': [{'name': 'photo.png', 'data': b64(big)}]})
+        self.assertEqual(status, 200, events)
+        self.assertEqual(self.vision.resizes, [{'max_edge': 1568, 'max_patches': 1568, 'patch': 28}])
+        self.assertEqual(self.vision.calls, ['ocr'])
+        # Ảnh gửi lên provider là đúng ảnh đã quét (đã thu nhỏ, JPEG), không phải ảnh gốc.
+        sent = self.payload(events)['messages'][-1]['content']
+        image = next(block for block in sent if block.get('type') == 'image')
+        self.assertEqual(image['source'], {'type': 'base64', 'media_type': 'image/jpeg', 'data': b64(small)})
+        entry = self.audit_entries()[-1]
+        self.assertEqual((entry['images']['clean'], entry['images']['resized']), (1, 1))
 
     def test_history_image_with_data_blocks_the_request(self):
         leaked = PNG + b'old-card'
@@ -641,15 +743,12 @@ class WebTests(unittest.TestCase):
         unknown, blurry = PNG + b'scanner-error', PNG + b'blurry'
         self.vision.ocr[blurry] = {'regions': [{'text': 'S? t? kh?n', 'score': 0.31}]}
         self.vision.vlm[blurry] = {'text': '', 'legible': False, 'sensitive': False}
-        policy = json.loads(proxy.POLICY_FILE.read_text(encoding='utf-8'))
-        policy['departments']['HR']['allow_unscanned_files'] = False
-        strict = self.tmp / 'policy-strict-images.json'
-        strict.write_text(json.dumps(policy), encoding='utf-8')
+        strict = lambda p: p['departments']['HR'].update(allow_unscanned_files=False)  # noqa: E731
         cookie = self.login('hr1')
         send = lambda image: self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Xem',
                                                 'attachments': [{'name': 'a.png', 'data': b64(image)}]})
         with self.scanning():
-            with patch.object(proxy, 'POLICY_FILE', strict):
+            with self.policy(strict):
                 for image, reasons in ((unknown, {'ocr_error': 1}), (blurry, {'low_score': 1, 'vlm_unreadable': 1})):
                     status, error = send(image)
                     self.assertEqual(status, 403, error)
@@ -659,7 +758,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(status, 200, events)
             self.assertEqual(self.audit_entries()[-1]['unscanned_files'], 1)
         with patch.object(images, 'VISION', VisionClient('http://127.0.0.1:9', timeout=1)), \
-                patch.object(proxy, 'POLICY_FILE', strict):
+                self.policy(strict):
             self.assertEqual(send(PNG + b'service-down')[0], 403)  # service không chạy: không coi là ảnh sạch
 
     def test_history_is_private_and_follows_the_account(self):
@@ -826,8 +925,8 @@ class WebTests(unittest.TestCase):
         self.assertTrue(data['traces'])
         self.assertEqual({(t['path'], t['model']) for t in data['traces']}, {('/openai/v1/responses', 'gpt-5.5')})
         self.assertNotIn('paths', data['facets'])
-        # Phòng ban: luôn đủ các phòng của policy.json, kể cả phòng chưa có request.
-        departments = list(json.loads(proxy.POLICY_FILE.read_text(encoding='utf-8'))['departments'])
+        # Phòng ban: luôn đủ các phòng của policy đang kích hoạt, kể cả phòng chưa có request.
+        departments = list(self.store.get()['content']['policy']['departments'])
         self.assertEqual(data['facets']['departments'], departments)
         self.assertEqual(self.request('GET', '/api/traces/sessions', cookie=admin)[1]['facets']['departments'], departments)
         # Khoảng thời gian tự chọn: from / to (ISO 8601 có múi giờ, được bỏ một đầu); sai định dạng hoặc ngược → 400.

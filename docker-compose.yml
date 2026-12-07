@@ -76,9 +76,13 @@ services:
     volumes:
       - ./backend/data:/srv/data:ro  # từ điển che + bảng users của backend, proxy chỉ đọc
       - ./network/logs:/app/logs
-      - ./network/proxy/policy.json:/app/proxy/policy.json:ro
+      # Kho policy masking có version (policy.db, SQLite): nạp lúc khởi động, đổi version kích hoạt là có hiệu lực.
+      # Kho trống -> proxy import policy.json + rules/ (2 mount dưới) thành v1. Tạo / kích hoạt version mới:
+      #   docker compose exec proxy python proxy/policy_store.py import --author <tên> --activate
+      - ./network/policy:/app/policy
+      - ./network/proxy/policy.json:/app/proxy/policy.json:ro  # nguồn để import, proxy không đọc trực tiếp
+      - ./network/proxy/rules:/app/proxy/rules:ro  # nguồn để import (regex / tên / dictionary)
       - ./network/proxy/models.json:/app/proxy/models.json:ro  # danh sách model của web, sửa là có hiệu lực
-      - ./network/proxy/rules:/app/proxy/rules:ro  # rule regex / tên / dictionary tuỳ chỉnh, sửa là có hiệu lực
       - type: bind  # chỉ inventory (hash), không có token gốc
         source: ./backend/mdm/devices.json
         target: /srv/mdm/devices.json
@@ -154,14 +158,12 @@ services:
       WEB_PORT: "8000"
       PROXY_URL: http://proxy:8080
       WEB_SERVICE_TOKEN_FILE: /run/secrets/web_token
-      POLICY_FILE: /srv/policy.json
       WEB_TRUST_FORWARDED: "1"
       WEB_CHAT_RETENTION_DAYS: ${WEB_CHAT_RETENTION_DAYS:-0}  # 0 = giữ lịch sử chat mãi
     volumes:
       - ./backend/data:/app/data  # ghi được: quản lý tài khoản trong bảng users
       # Lịch sử chat (câu hỏi gốc chưa che): chỉ backend thấy, không mount vào laptop hay proxy.
       - ./backend/history:/app/history
-      - ./network/proxy/policy.json:/srv/policy.json:ro  # danh sách phòng ban
       - type: bind
         source: ./backend/mdm/tokens/web.token
         target: /run/secrets/web_token

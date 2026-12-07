@@ -605,3 +605,16 @@ code.diff-add, code.diff-del { padding: 1px 4px; overflow-wrap: anywhere; }
   *, *::before, *::after { animation-duration: 0ms !important; transition-duration: 0ms !important; }
   .thinking-shimmer { animation: none; background: none; color: inherit; }
 }
+
+/* Trang Policy masking (/traces/policy). */
+/* Ô chọn version rộng cố định: giá trị dài (v4 · ngày · tác giả · đang dùng) cắt bằng dấu …, nút cạnh bên không xê dịch. */
+.policy-version { width: 280px; flex: none; }
+.policy-summary.MuiPaper-root { background-image: none; border-radius: 16px; overflow: hidden; }
+.policy-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.policy-code-list { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.policy-paths { flex-direction: column; gap: 2px; }
+.policy-code-list code, .directory td code { font-family: var(--mono); font-size: .8rem; }
+.policy-pattern { max-width: 420px; }
+.policy-pattern code { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.policy-sample { color: var(--muted); font-size: .85rem; }
+.policy-disabled > td, .policy-disabled > th { opacity: .55; }

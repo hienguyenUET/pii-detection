@@ -4,7 +4,7 @@
     "Mỗi mục: label (nhãn, CHỮ_HOA, dùng trong policy.json allow_labels / block_labels), rule (tên duy nhất, hiện trong trace), pattern (regex Python; trong JSON viết \\\\d thay cho \\d).",
     "Tuỳ chọn: ignore_case (true/false), check (\"luhn\": chỉ che khi qua kiểm tra Luhn), canonical (\"lower\": viết thường trước khi đánh số placeholder; mặc định chuẩn hoá NFKC), enabled (false = tắt mà không xoá), note (ghi chú).",
     "Nhóm có tên (?P<v>...) thì chỉ che phần đó và giữ lại từ khoá phía trước.",
-    "Sửa file có hiệu lực ở request kế tiếp. File sai (JSON hỏng, regex không biên dịch được, thiếu khoá) thì mọi request bị chặn (500) cho tới khi sửa lại."
+    "Đây là file nguồn: sửa xong phải import vào kho policy có version (uv run proxy/policy_store.py import --author <tên> --activate) mới có hiệu lực; file sai thì import báo lỗi, không ghi gì."
   ],
   "patterns": [
     {

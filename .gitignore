@@ -14,6 +14,8 @@ backend/history/
 # Sinh ra khi chạy
 network/logs/*.jsonl
 network/logs/traces.db*
+# Kho policy masking (SQLite, có version): dữ liệu chạy, nguồn là network/proxy/policy.json + rules/
+network/policy/
 __pycache__/
 *.pyc
 .venv/

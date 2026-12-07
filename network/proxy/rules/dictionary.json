@@ -4,7 +4,7 @@
     "Mỗi mục: label (nhãn, CHỮ_HOA, dùng trong policy.json allow_labels / block_labels), rule (tên duy nhất, hiện trong trace là dictionary.json:<rule>), values (các giá trị cần che).",
     "Mỗi giá trị được sinh biến thể như dữ liệu trong DB: không dấu, không phân biệt hoa thường, katakana -> hiragana / half-width. Cùng một giá trị luôn ra cùng một placeholder.",
     "Tuỳ chọn: enabled (false = tắt mà không xoá), note (ghi chú).",
-    "Sửa file có hiệu lực ở request kế tiếp. File sai thì mọi request bị chặn (500) cho tới khi sửa lại."
+    "Đây là file nguồn: sửa xong phải import vào kho policy có version (uv run proxy/policy_store.py import --author <tên> --activate) mới có hiệu lực; file sai thì import báo lỗi, không ghi gì."
   ],
   "terms": [
     {

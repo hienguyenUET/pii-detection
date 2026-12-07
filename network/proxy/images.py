@@ -19,6 +19,11 @@ cuối: bộ chữ của PP-OCRv6 (cả small, medium) và latin_PP-OCRv5 chỉ 
 bỏ hoặc đổi chữ mà điểm vẫn cao ("Gọi chị Lan" -> "Goi ch Lan", 0,996) và tên người lọt detector. Bản chép của VLM qua
 detector từng dòng; dòng có dữ liệu được khớp với vùng OCR theo bộ khung chữ (bỏ dấu, chữ thường, chỉ chữ và số).
 
+Trước khi quét, service thu nhỏ ảnh về kích thước model đích thật sự xử lý (models.json "image", theo "detail" của
+khối ảnh với OpenAI), xoay theo EXIF và bỏ kênh trong suốt (POST /resize). Proxy quét và gửi lên provider đúng ảnh đó,
+kể cả khi ảnh sạch: ảnh gửi đi luôn là ảnh đã quét. Provider đằng nào cũng thu nhỏ ảnh lớn hơn mức model xử lý, nên
+quét phần độ phân giải dư chỉ tốn thời gian. Thu nhỏ lỗi -> ảnh chưa kết luận (như lỗi OCR).
+
 Chữ nhận dạng không vào audit, trace hay log: chỉ có số ảnh, số lần gọi, thời gian, model và findings (nhãn, rule,
 placeholder; field có hậu tố #ocr / #vlm) giống chữ thường.
 """
@@ -31,9 +36,11 @@ from difflib import SequenceMatcher
 
 try:
     from .detector import MaskSession
+    from .ner_client import NerStats
     from .vision_client import VisionClient
 except ImportError:  # import từ reverse_proxy (sys.path = proxy/)
     from detector import MaskSession
+    from ner_client import NerStats
     from vision_client import VisionClient
 
 # Service OCR / VLM nội bộ. Không đặt PROXY_VISION_URL thì tắt.
@@ -90,15 +97,52 @@ def image_data(block: dict) -> bytes | None:
     return data if is_image(data) else None
 
 
-def replace_image(block: dict, png: bytes) -> None:
-    """Thay ảnh của khối bằng ảnh PNG đã che. Gán đối tượng mới (không sửa tại chỗ): image_url của body đã che có
-    thể còn trỏ chung với body gốc."""
-    encoded = base64.b64encode(png).decode()
+def media_type(data: bytes) -> str:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/png"
+
+
+def replace_image(block: dict, data: bytes) -> None:
+    """Thay ảnh của khối bằng ảnh đã thu nhỏ / đã che (PNG hoặc JPEG). Gán đối tượng mới (không sửa tại chỗ): image_url
+    của body đã che có thể còn trỏ chung với body gốc."""
+    encoded, kind = base64.b64encode(data).decode(), media_type(data)
     if block.get("type") == "image":
-        block["source"] = {"type": "base64", "media_type": "image/png", "data": encoded}
+        block["source"] = {"type": "base64", "media_type": kind, "data": encoded}
         return
-    url = "data:image/png;base64," + encoded
+    url = f"data:{kind};base64," + encoded
     block["image_url"] = {**block["image_url"], "url": url} if isinstance(block.get("image_url"), dict) else url
+
+
+def check_image_config(config) -> None:
+    """models.json "image" của một model: {"patch": 28, "sizes": {"<detail>": {"max_edge": 2576, "max_patches": 4784}}}.
+    Khoá của sizes là giá trị "detail" của khối ảnh (OpenAI: low / high / original / auto); khối không có detail
+    (Anthropic, hoặc OpenAI không ghi) dùng "auto". Sai -> ValueError (models.json lỗi, request có ảnh bị chặn)."""
+    def positive(value, least=1):
+        return isinstance(value, int) and not isinstance(value, bool) and value >= least
+
+    if not (isinstance(config, dict) and set(config) <= {"patch", "sizes"} and positive(config.get("patch", 1))
+            and isinstance(config.get("sizes"), dict) and config["sizes"]):
+        raise ValueError("image phải có patch và sizes")
+    for detail, size in config["sizes"].items():
+        if not (isinstance(size, dict) and set(size) <= {"max_edge", "max_patches"} and positive(size.get("max_edge"), 16)
+                and ("max_patches" not in size or positive(size["max_patches"]))):
+            raise ValueError(f"image.sizes.{detail} phải có max_edge (>= 16) và max_patches tuỳ chọn")
+
+
+def image_limits(config: dict | None, block: dict) -> dict | None:
+    """Giới hạn kích thước cho POST /resize của một khối ảnh, theo "detail" của khối; None = không thu nhỏ (model
+    không có trong models.json, detail lạ)."""
+    if not config:
+        return None
+    url = block.get("image_url")
+    detail = block.get("detail") or (url.get("detail") if isinstance(url, dict) else None) or "auto"
+    size = config["sizes"].get(detail) if isinstance(detail, str) else None
+    return {**size, "patch": config.get("patch", 1)} if size else None
 
 
 def image_blocks(obj, path: str) -> list[tuple[str, bytes | None, dict]]:
@@ -112,6 +156,31 @@ def image_blocks(obj, path: str) -> list[tuple[str, bytes | None, dict]]:
     return [found for key, value in obj.items() for found in image_blocks(value, f"{path}.{key}")]
 
 
+class Layers:
+    """Thời gian và số giá trị của từng lớp detector (dictionary, regex, ner, names), số đoạn chữ, số liệu NER và ứng
+    viên tên, cộng qua các session đã quét chữ đọc từ ảnh. Cho các bước con của span "images" (không có chữ)."""
+
+    def __init__(self):
+        self._stages: dict[str, list] = {}  # lớp -> [giây, số giá trị], theo thứ tự chạy
+        self.texts = 0
+        self.ner = NerStats()
+        self.names = Counter()
+
+    @property
+    def stages(self) -> list[tuple[str, float, int]]:
+        """[(lớp, giây, số giá trị)] như MaskSession.stages."""
+        return [(name, seconds, hits) for name, (seconds, hits) in self._stages.items()]
+
+    def add(self, sess: MaskSession) -> None:
+        self.texts += sess.texts
+        for name, seconds, hits in sess.stages:
+            entry = self._stages.setdefault(name, [0.0, 0])
+            entry[0] += seconds
+            entry[1] += hits
+        self.ner.add(sess.ner_stats)
+        self.names.update(sess.name_stats)
+
+
 class ImageScan:
     """Quét và che các ảnh của một request với detector và policy của phòng ban. `sess` là MaskSession của chính
     request (allow_labels của phòng, placeholder dùng chung với phần chữ)."""
@@ -121,8 +190,12 @@ class ImageScan:
         self.min_score = sess.detection["ocr_min_score"]
         self.results = Counter()   # clean / masked / blocked / inconclusive
         self.reasons = Counter()   # vì sao gọi VLM, chưa kết luận, không che được, phải che cả dòng
-        self.calls = Counter()     # ocr, vlm, redact, cached, errors
-        self.seconds = Counter()   # ocr, vlm, redact
+        self.calls = Counter()     # ocr, vlm, redact, recheck_ocr, cached, errors
+        self.seconds = Counter()   # ocr, vlm, redact, recheck_ocr
+        self.layers = Layers()     # detector trên chữ OCR / VLM của ảnh gốc
+        self.rechecks = Layers()   # detector trên chữ OCR đọc lại ảnh đã che theo từ (_recheck)
+        self.recheck_runs, self.recheck_seconds = 0, 0.0
+        self.resized = 0           # số ảnh đã thu nhỏ / xoay / bỏ trong suốt trước khi quét
         self.models: dict[str, str] = {}
         self.covered = Counter()   # số ô đã phủ: word (theo từ) / line (cả vùng chữ)
         self.blocked_labels: set[str] = set()    # nhãn trong block_labels
@@ -132,19 +205,25 @@ class ImageScan:
     def blocked(self) -> bool:
         return bool(self.blocked_labels or self.unmaskable)
 
-    def check(self, path: str, data: bytes | None) -> tuple[str, bytes | None]:
-        """(kết quả, ảnh PNG đã che hoặc None). Findings và bộ đếm của ảnh được cộng vào session của request."""
+    def check(self, path: str, data: bytes | None, limits: dict | None = None) -> tuple[str, bytes | None]:
+        """(kết quả, ảnh phải thay vào body hoặc None = giữ ảnh gốc). Ảnh thay vào là ảnh đã che, hoặc ảnh đã thu nhỏ
+        (POST /resize theo `limits`) khi không có gì phải che: ảnh gửi đi luôn là ảnh đã quét. Findings và bộ đếm của
+        ảnh được cộng vào session của request."""
         img = _Image(self.sess.fork())
         try:
-            status, image = self._check(img, path, data)
+            status, image = self._check(img, path, data, limits)
+            if status != "blocked" and image is None:
+                image = img.prepared
         finally:  # chặn giữa chừng: cộng số lần thô (request không được gửi)
             self.sess.merge(img.sess, img.counts() if img.final else img.sess.finding_counts())
             self.sess.name_stats.update(img.sess.name_stats)
+            self.layers.add(img.sess)
         self.results[status] += 1
         return status, image
 
-    def _call(self, kind: str, *args):
-        started = time.monotonic()
+    def _call(self, kind: str, *args, step: str | None = None):
+        """Gọi service vision; `step` là tên ghi vào calls / seconds (mặc định = kind)."""
+        started, step = time.monotonic(), step or kind
         try:
             model, result, cached = getattr(self.client, kind)(*args)
         except Exception as error:  # không in chi tiết: có thể chứa phản hồi của service
@@ -152,8 +231,8 @@ class ImageScan:
             print(f"[proxy] quét ảnh lỗi ({kind}): {type(error).__name__}", flush=True)
             return None
         finally:
-            self.seconds[kind] += time.monotonic() - started
-        self.calls[kind] += 1
+            self.seconds[step] += time.monotonic() - started
+        self.calls[step] += 1
         self.calls["cached"] += cached
         self.models[kind] = model
         return result
@@ -177,10 +256,17 @@ class ImageScan:
             return [], [], blocked
         return masked_spans(text, out), list(dict.fromkeys(PLACEHOLDER.findall(out))), blocked
 
-    def _check(self, img: "_Image", path: str, data: bytes | None) -> tuple[str, bytes | None]:
+    def _check(self, img: "_Image", path: str, data: bytes | None, limits: dict | None) -> tuple[str, bytes | None]:
         if data is None:
             self.reasons["unsupported"] += 1
             return "inconclusive", None
+        prepared = self._call("resize", data, limits)
+        if prepared is None:  # không chuẩn bị được ảnh: không quét ảnh gốc thay (gửi đi sẽ khác ảnh đã quét)
+            self.reasons["resize_error"] += 1
+            return "inconclusive", None
+        if prepared != data:
+            self.resized += 1
+            img.prepared = data = prepared
         regions = self._call("ocr", data)
         if regions is None:
             self.reasons["ocr_error"] += 1
@@ -261,30 +347,41 @@ class ImageScan:
         """OCR đọc lại ảnh đã che theo từ: còn thấy dữ liệu phải che (ngoài các placeholder) thì False. Dictionary và
         regex chính xác nên thấy gì cũng tính; NER chỉ tính khi giá trị trùng hoặc lồng (theo khung chữ) với chữ vừa
         bị phủ, tức là phần còn lại của một tên: chạy thật, NER coi mẩu chữ còn lại "Goi ch" là tên người.
-        Session riêng: không thêm placeholder hay findings vào request."""
-        regions = self._call("ocr", redacted)
-        if regions is None:
-            return False
-        sess = img.sess
-        probe = MaskSession(sess.det, sess.allow, sess.detection, sess.patterns, sess.name_rules)
-        for text, _, _, _ in regions:
-            probe.scan_text(BRACKETED.sub(" ", text), "")
-        hidden = img.hidden_text()
-        for label, canonical, method, _ in probe.finding_counts():
-            if label in probe.allow:
-                continue
-            value = skeleton(canonical.split(":", 1)[-1])  # NER: "name:<tên>"
-            if method != "ner" or any(value in h or h in value for h in hidden if value and h):
+        Session riêng: không thêm placeholder hay findings vào request. Thời gian (OCR, từng lớp detector, NER) ghi
+        riêng vào recheck_* / rechecks, không lẫn với lần quét ảnh gốc."""
+        started, probe = time.monotonic(), None
+        try:
+            regions = self._call("ocr", redacted, step="recheck_ocr")
+            if regions is None:
                 return False
-        return True
+            sess = img.sess
+            probe = sess.sibling()
+            for text, _, _, _ in regions:
+                probe.scan_text(BRACKETED.sub(" ", text), "")
+            hidden = img.hidden_text()
+            for label, canonical, method, _ in probe.finding_counts():
+                if label in probe.allow:
+                    continue
+                value = skeleton(canonical.split(":", 1)[-1])  # NER: "name:<tên>"
+                if method != "ner" or any(value in h or h in value for h in hidden if value and h):
+                    return False
+            return True
+        finally:
+            self.recheck_runs += 1
+            self.recheck_seconds += time.monotonic() - started
+            if probe is not None:
+                self.rechecks.add(probe)
 
     def summary(self) -> dict:
         """Cho audit và span "images" của trace. Không có chữ nhận dạng."""
-        return {"images": sum(self.results.values()),
+        return {"images": sum(self.results.values()), "resized": self.resized,
                 **{k: self.results[k] for k in ("clean", "masked", "blocked", "inconclusive")},
                 "regions_masked": sum(self.covered.values()), "covered": dict(self.covered),
                 "reasons": dict(self.reasons), "calls": dict(self.calls),
                 "ms": {k: round(v * 1000) for k, v in self.seconds.items()}, "models": dict(self.models),
+                "ner": self.layers.ner.as_dict(),
+                "recheck": {"runs": self.recheck_runs, "failed": self.reasons["word_fallback"],
+                            "ms": round(self.recheck_seconds * 1000), "ner": self.rechecks.ner.as_dict()},
                 "blocked_labels": sorted(self.blocked_labels), "unmaskable_labels": sorted(self.unmaskable)}
 
 
@@ -293,6 +390,7 @@ class _Image:
 
     def __init__(self, sess: MaskSession):
         self.sess, self.regions, self.final = sess, [], False
+        self.prepared: bytes | None = None  # ảnh đã thu nhỏ (POST /resize), None = quét và gửi ảnh gốc
         self.covers: dict[int, list[tuple[tuple[int, int] | None, str]]] = {}  # vùng -> [(từ đầu..cuối | cả vùng, placeholder)]
         self.units: list[tuple[tuple, dict]] = []  # [((ocr | vlm, các vùng), {khoá finding: số lần})]
 

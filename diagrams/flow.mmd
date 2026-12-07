@@ -21,18 +21,20 @@ flowchart LR
         AUTH{"Xác thực<br/>device token / service token"}
         PATH{"Path được phép?"}
         DET["Detect + mask<br/>dictionary + regex + rule tên + NER<br/>NER: span tự tìm cần điểm ≥ ner_min_score,<br/>ứng viên tên dự phòng che khi NER cũng thấy (mọi điểm)<br/>(ghi phương pháp, rule, điểm NER)"]
-        IMG["Quét + che ảnh base64 (images.py, cả lịch sử)<br/>OCR (chữ + toạ độ) -> detector + policy;<br/>OCR thiếu / rỗng / điểm < ocr_min_score /<br/>có chữ Latin -> VLM (GPU mps);<br/>dữ liệu -> phủ placeholder theo từ<br/>(không chắc vị trí -> cả dòng), OCR đọc lại;<br/>block_labels / không định vị được -> chặn;<br/>chưa kết luận / lỗi -> allow_unscanned_files"]
-        POL["Policy riêng từng phòng<br/>gửi nguyên văn / che / chặn,<br/>path được phép"]
+        IMG["Quét + che ảnh base64 (images.py, cả lịch sử)<br/>resize: thu nhỏ về cỡ model đích xử lý,<br/>xoay EXIF, nền trong suốt -> trắng;<br/>quét và gửi đúng ảnh đã resize (kể cả ảnh sạch);<br/>OCR (chữ + toạ độ) -> detector + policy (cả NER);<br/>OCR thiếu / rỗng / điểm < ocr_min_score /<br/>có chữ Latin -> VLM (GPU mps);<br/>dữ liệu -> phủ placeholder theo từ<br/>(không chắc vị trí -> cả dòng), OCR đọc lại;<br/>block_labels / không định vị được -> chặn;<br/>chưa kết luận / lỗi -> allow_unscanned_files"]
+        POL["Policy masking có version (một version / request)<br/>phòng ban: gửi nguyên văn / che / chặn, path,<br/>ngưỡng NER / OCR, regex, từ tên, từ điển tự thêm<br/>(cache trong RAM, version -> audit + trace)"]
+        PSTORE[("Kho policy (network/policy/policy.db)<br/>version không sửa / xoá được,<br/>version đang kích hoạt, lịch sử")]
         SWAP["Chọn bên theo path<br/>đổi sang API key<br/>của tổ chức"]
+        MODELS["models.json<br/>model web, effort,<br/>cỡ ảnh model xử lý theo detail"]
     end
 
     MDM["MDM<br/>danh sách thiết bị,<br/>device token, managed settings"]
     LOG[("Audit log<br/>chỉ ghi bản đã che")]
-    VISION["Service vision (network/vision)<br/>mạng nội bộ, không ra internet,<br/>OCR PP-OCRv6 Small · VLM Qwen3.5-2B"]
+    VISION["Service vision (network/vision)<br/>mạng nội bộ, không ra internet,<br/>resize Pillow · OCR PP-OCRv6 Small · VLM Qwen3.5-2B"]
     NER["Service NER (network/ner)<br/>mạng nội bộ, không ra internet,<br/>tên người / địa chỉ + điểm"]
-    TRACE[("Trace store (logs/traces.db)<br/>header không token, body đã che,<br/>span, phát hiện bằng gì")]
+    TRACE[("Trace store (logs/traces.db)<br/>header không token, body đã che,<br/>span + bước con (detector; ảnh: resize,<br/>OCR, NER, VLM, redact, recheck),<br/>phát hiện bằng gì")]
     REJ["Từ chối 401 / 403"]
-    WEB["Frontend (frontend/, nginx)<br/>đăng nhập, chat, quản lý người dùng,<br/>trace request (admin)"]
+    WEB["Frontend (frontend/, nginx)<br/>đăng nhập, chat, quản lý người dùng,<br/>trace request + policy masking (admin)"]
     WEB_AUTH["Web backend (backend/web/app.py)<br/>phiên đăng nhập, không giữ key"]
     ACCOUNTS[("company.db · users")]
     CHATDB[("history/chat.db<br/>hội thoại, tin nhắn<br/>bản gốc + bản đã che")]
@@ -67,12 +69,17 @@ flowchart LR
     CSV --> DET
     CAT --> DET
     POL --> DET
+    POL -->|"allowed_paths"| PATH
+    PSTORE -->|"nạp lúc khởi động,<br/>đổi version kích hoạt -> nạp lại<br/>(lỗi -> chặn)"| POL
+    ADMIN["policy_store.py (CLI)<br/>import policy.json + rules/,<br/>kích hoạt / quay lại version"] -->|"chỉ ghi bộ hợp lệ"| PSTORE
 
     DET -->|"lỗi detection /<br/>path chưa hỗ trợ che"| REJ
     DET -->|"request đã che"| IMG
-    IMG -->|"ảnh sạch / đã che / theo policy"| SWAP
+    IMG -->|"ảnh đã quét (resize / đã che):<br/>sạch, đã che hoặc theo policy"| SWAP
     IMG -->|"block_labels / không che được /<br/>chưa kết luận mà policy không cho"| REJ
     POL --> IMG
+    MODELS -->|"cỡ ảnh theo model + detail"| IMG
+    MODELS -->|"danh sách model web<br/>(/internal/models)"| WEB_AUTH
     SWAP -->|"/v1/..."| ANT
     SWAP -->|"/openai/v1/..."| OAI
     ANT -->|"câu trả lời có placeholder<br/>(stream)"| APP
@@ -86,10 +93,12 @@ flowchart LR
     REJ --> LOG
     DET --> LOG
     DET <-->|"chữ chưa che / span + điểm<br/>(lỗi -> chặn)"| NER
-    IMG <-->|"ảnh chưa quét / chữ + điểm + toạ độ,<br/>ảnh đã che (lỗi -> chưa kết luận)"| VISION
+    IMG <-->|"ảnh chưa quét / ảnh đã resize,<br/>chữ + điểm + toạ độ, ảnh đã che<br/>(lỗi -> chưa kết luận)"| VISION
+    IMG <-->|"chữ đọc từ ảnh / span + điểm<br/>(lỗi -> chặn)"| NER
     REJ --> TRACE
     SWAP -->|"request + response"| TRACE
     WEB_AUTH -->|"admin: /internal/traces[/id, /sessions, /export]<br/>(service token + X-Auth-User)"| TRACE
+    WEB_AUTH -->|"admin: /internal/policy (trang Policy, chỉ xem);<br/>/internal/departments"| PSTORE
 
     APP -->|"web qua HTTP(S)_PROXY"| FW
     FW -->|"trang được phép"| NET

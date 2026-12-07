@@ -9,6 +9,8 @@ Proxy tra bảng users để biết phòng ban, áp policy, che dữ liệu và 
 Danh sách model và model nào dùng được do proxy quyết định (GET /internal/models, network/proxy/models.json);
 backend chỉ chuyển kết quả cho frontend và dùng nó để kiểm tra model / effort khi chat.
 Trang Traces (chỉ admin) cũng lấy từ proxy (GET /internal/traces): backend không giữ trace nào.
+Policy masking (có version, trong kho của proxy) cũng vậy: danh sách phòng ban lấy từ GET /internal/departments,
+trang Policy của admin từ GET /internal/policy. Backend không đọc file policy nào.
 
 Lịch sử hội thoại nằm trong history/chat.db (web/history.py). Mỗi lượt chat, backend lấy lịch sử
 từ đó (bản gốc) rồi gửi cả hội thoại cho proxy; proxy che và gửi kèm câu hỏi đã che ở đầu luồng SSE
@@ -16,8 +18,7 @@ từ đó (bản gốc) rồi gửi cả hội thoại cho proxy; proxy che và 
 người dùng đã gõ); bản đã che chỉ nằm trong history/chat.db và trace của proxy.
 
 Biến môi trường: WEB_HOST (127.0.0.1), WEB_PORT (8000), PROXY_URL (http://127.0.0.1:8080),
-WEB_SERVICE_TOKEN_FILE (mdm/tokens/web.token), POLICY_FILE (../network/proxy/policy.json, để lấy
-danh sách phòng ban), WEB_SECURE_COOKIE=1 (chạy sau HTTPS), WEB_TRUST_FORWARDED=1 (đứng sau
+WEB_SERVICE_TOKEN_FILE (mdm/tokens/web.token), WEB_SECURE_COOKIE=1 (chạy sau HTTPS), WEB_TRUST_FORWARDED=1 (đứng sau
 nginx của frontend: lấy IP người dùng từ X-Real-IP để giới hạn đăng nhập theo từng người),
 WEB_CHAT_DB (history/chat.db), WEB_CHAT_RETENTION_DAYS (0 = giữ hội thoại mãi).
 """
@@ -52,7 +53,6 @@ HOST = os.environ.get('WEB_HOST', '127.0.0.1')
 PORT = int(os.environ.get('WEB_PORT', '8000'))
 PROXY_URL = os.environ.get('PROXY_URL', 'http://127.0.0.1:8080').rstrip('/')
 SERVICE_TOKEN_FILE = Path(os.environ.get('WEB_SERVICE_TOKEN_FILE', ROOT / 'mdm' / 'tokens' / 'web.token'))
-POLICY_FILE = Path(os.environ.get('POLICY_FILE', ROOT.parent / 'network' / 'proxy' / 'policy.json'))
 DB_FILE = ROOT / 'data' / 'company.db'
 TRUST_FORWARDED = os.environ.get('WEB_TRUST_FORWARDED') == '1'
 
@@ -77,6 +77,7 @@ CONVERSATION_ID = re.compile(r'[A-Za-z0-9_-]{16,64}')
 CONVERSATION_ROUTE = re.compile(r'/api/conversations/([A-Za-z0-9_-]{16,64})')
 BOOKMARK_ROUTE = re.compile(r'/api/messages/([0-9]{1,18})/bookmark')
 ATTACHMENT_ROUTE = re.compile(r'/api/attachments/([0-9]{1,18})')
+POLICY_VERSION = re.compile(r'[1-9][0-9]{0,8}')
 TRACE_ROUTE = re.compile(r'/api/traces(?:/([0-9a-f]{12}|sessions|export))?')
 TRACE_FILTERS = ('q', 'deep', 'action', 'method', 'label', 'department', 'source', 'provider', 'path', 'model',
                  'conversation', 'outcome', 'range', 'from', 'to', 'cursor', 'limit')
@@ -328,16 +329,25 @@ def checked_username(data):
 
 
 class WebApp:
-    def __init__(self, handler, db_file=None, policy_file=None, chat_db=None):
+    def __init__(self, handler, db_file=None, chat_db=None):
         self.http = handler
         self.db_file = db_file or DB_FILE
-        self.policy_file = policy_file or POLICY_FILE
         self.chat_db = chat_db or history.CHAT_DB
         self.url = urlsplit(handler.path)
+        self._departments = None
 
     @property
     def departments(self):
-        return list(json.loads(self.policy_file.read_text(encoding='utf-8'))['departments'])
+        """Phòng ban của policy masking đang kích hoạt (proxy). Proxy không trả lời -> OSError -> 503."""
+        if self._departments is None:
+            status, body = call_proxy('GET', '/internal/departments', timeout=15)
+            if status != 200:
+                raise OSError(f'proxy /internal/departments -> {status}')
+            departments = json.loads(body)['departments']
+            if not isinstance(departments, list) or not all(isinstance(d, str) for d in departments):
+                raise ValueError('proxy /internal/departments: departments phải là list chuỗi')
+            self._departments = departments
+        return self._departments
 
     def respond(self, status, body, headers=None):
         self.http.reply_json(status, body, headers)
@@ -437,6 +447,8 @@ class WebApp:
             if path == '/api/login' and method == 'POST':
                 return self.login(db)
             if path.startswith('/api/users') and method != 'GET':
+                if method in ('POST', 'PATCH'):
+                    self.departments  # hỏi proxy trước, không giữ khoá ghi DB trong lúc chờ HTTP
                 db.execute('BEGIN IMMEDIATE')  # kiểm tra quyền và giữ admin cuối cùng trong cùng giao dịch
             row = self.signed_in(db)
             if path == '/api/session' and method == 'GET':
@@ -444,10 +456,12 @@ class WebApp:
             if path.startswith('/api/users'):
                 require(row['role'] == 'admin', 403, 'forbidden')
                 return self.users(db, path, method)
-            if TRACE_ROUTE.fullmatch(path):
+            if TRACE_ROUTE.fullmatch(path) or path == '/api/policy':
                 require(row['role'] == 'admin', 403, 'forbidden')
         if TRACE_ROUTE.fullmatch(path) and method == 'GET':
             return self.traces(row['username'], path)
+        if path == '/api/policy' and method == 'GET':
+            return self.policy(row['username'])
         if path == '/api/models' and method == 'GET':
             return self.respond(200, {'models': web_models(row['username'])})
         if path == '/api/chat' and method == 'POST':
@@ -465,6 +479,14 @@ class WebApp:
             params = {key: query[key][-1][:200] for key in TRACE_FILTERS if key in query}
             target += '?' + urlencode(params) if params else ''
         status, body = call_proxy('GET', target, username=username, timeout=30)
+        self.http.reply_raw(status, body)
+
+    def policy(self, username):
+        """Policy masking (một version, mặc định đang kích hoạt) cho admin; proxy kiểm tra lại quyền admin."""
+        version = parse_qs(self.url.query).get('version', [None])[-1]
+        require(version is None or POLICY_VERSION.fullmatch(version), 400, 'invalidRequest')
+        status, body = call_proxy('GET', '/internal/policy' + (f'?version={version}' if version else ''),
+                                  username=username, timeout=15)
         self.http.reply_raw(status, body)
 
     def conversations(self, username, path, method):

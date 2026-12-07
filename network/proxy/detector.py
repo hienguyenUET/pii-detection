@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Phát hiện và che dữ liệu nhạy cảm (Việt + Nhật) trong request gửi lên Claude / OpenAI.
 
-Rule tuỳ chỉnh nằm ở proxy/rules/ (rules_loader.py, đọc lại khi file đổi, file sai -> chặn request):
-regex.json (lớp 2), names.json (lớp 3), dictionary.json (từ khoá tự thêm cho lớp 1).
+Rule che (regex.json lớp 2, names.json lớp 3, dictionary.json từ khoá tự thêm cho lớp 1, cùng policy.json) là một bộ
+policy có version (rules_loader.Snapshot), lấy một lần cho cả request: proxy lấy từ policy_store (SQLite), test và
+chạy tay lấy thẳng từ proxy/rules/ (rules_loader.FileSource). Bộ sai -> chặn request.
 
 Các lớp phát hiện:
   1. Dictionary: mọi giá trị ở cột nhạy cảm (theo data/catalog.json) trong company.db
@@ -38,19 +39,21 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 import unicodedata
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     from . import names
     from .ner_client import NerClient, NerStats, timed
-    from .rules_loader import RULES_DIR, RuleSet
+    from .rules_loader import DETECTION_DEFAULTS, RULES_DIR, FileSource, Snapshot, detection_config
 except ImportError:  # chạy trực tiếp (uv run proxy/detector.py) hoặc import từ reverse_proxy (sys.path = proxy/)
     import names
     from ner_client import NerClient, NerStats, timed
-    from rules_loader import RULES_DIR, RuleSet
+    from rules_loader import DETECTION_DEFAULTS, RULES_DIR, FileSource, Snapshot, detection_config
 
 # Dữ liệu là của backend; proxy chỉ đọc. Docker đặt PROXY_DATA_DIR, chạy local mặc định ../backend/data.
 DATA_DIR = Path(os.environ.get("PROXY_DATA_DIR", Path(__file__).resolve().parents[2] / "backend" / "data"))
@@ -147,19 +150,31 @@ def variants(value: str, label: str) -> set[str]:
     return {v for v in out if len(v) >= 2}
 
 
-class Detector:
-    """Nạp từ điển giá trị nhạy cảm, tự nạp lại khi DB / CSV / catalog / file rule thay đổi."""
+class Dictionary(NamedTuple):
+    """Từ điển đã dựng cho một bộ data + một version policy: biến thể -> (bản ghi, nhãn, bảng.cột), và regex gộp."""
+    lookup: dict
+    regex: "re.Pattern | None"
 
-    def __init__(self, data_dir: Path = DATA_DIR, rules_dir: Path = RULES_DIR):
+
+class Detector:
+    """Nạp từ điển giá trị nhạy cảm, dựng lại khi DB / CSV / catalog đổi hoặc bộ policy (dictionary.json) đổi version.
+
+    `source` cho bộ policy hiện hành (current() -> Snapshot): policy_store.PolicyStore trong proxy; mặc định đọc thẳng
+    các file rule trong rules_dir (không có policy.json)."""
+
+    def __init__(self, data_dir: Path = DATA_DIR, rules_dir: Path = RULES_DIR, source=None):
         self.data_dir = data_dir
-        self.rules = RuleSet(names.NameRules.from_config, rules_dir)
+        self.source = source or FileSource(names.NameRules.from_config, rules_dir)
         self._stamp = None
-        self._lookup: dict[str, tuple[str, str, str]] = {}  # biến thể -> (bản ghi, nhãn, bảng.cột)
-        self._regex = None
+        self._dictionary = Dictionary({}, None)
+        self._lock = threading.Lock()
+
+    def snapshot(self) -> Snapshot:
+        """Bộ policy hiện hành (đã kiểm tra). Lỗi -> ValueError: proxy chặn request."""
+        return self.source.current()
 
     def _files(self):
-        return [self.data_dir / "catalog.json", self.data_dir / "company.db",
-                *sorted(self.data_dir.glob("*.csv")), self.rules.dictionary.path]
+        return [self.data_dir / "catalog.json", self.data_dir / "company.db", *sorted(self.data_dir.glob("*.csv"))]
 
     def _rows(self, table: str, cols: list[str]):
         db = self.data_dir / "company.db"
@@ -178,14 +193,23 @@ class Detector:
             with path.open(encoding="utf-8", newline="") as f:
                 yield from csv.DictReader(f)
 
+    def dictionary(self, snapshot: Snapshot | None = None) -> Dictionary:
+        """Từ điển cho bộ policy `snapshot` (mặc định: hiện hành). Dựng lại khi data hoặc version đổi; request đang chạy
+        giữ object cũ nên không bị đổi giữa chừng."""
+        snapshot = snapshot or self.snapshot()
+        stamp = (tuple((str(p), p.stat().st_mtime_ns) for p in self._files() if p.exists()), snapshot.sha256)
+        with self._lock:
+            if stamp != self._stamp:
+                self._dictionary, self._stamp = self._build(snapshot.terms), stamp
+            return self._dictionary
+
     def reload_if_changed(self) -> None:
-        stamp = tuple((str(p), p.stat().st_mtime_ns) for p in self._files() if p.exists())
-        if stamp == self._stamp:
-            return
-        terms = self.rules.dictionary.get()  # file sai -> ValueError
+        self.dictionary()
+
+    def _build(self, terms) -> Dictionary:
         catalog = json.loads((self.data_dir / "catalog.json").read_text(encoding="utf-8"))
         lookup = {}
-        for term in terms:  # rules/dictionary.json. Bản ghi là số thứ tự, không phải giá trị (trace không chứa giá trị).
+        for term in terms:  # dictionary.json. Bản ghi là số thứ tự, không phải giá trị (trace không chứa giá trị).
             for i, value in enumerate(term.values):
                 for v in variants(value, term.label):
                     lookup[v.lower()] = (f"dictionary.json:{term.rule}#{i}", term.label, f"dictionary.json:{term.rule}")
@@ -211,32 +235,16 @@ class Detector:
                         if v.lower() not in seen:
                             lookup[v.lower()] = (rec, "CUSTOMER_NAME", rule)
         alts = sorted(lookup, key=len, reverse=True)  # dài trước để không khớp chuỗi con
-        self._regex = re.compile(rf"(?<![{EDGE}])(?:" + "|".join(map(re.escape, alts)) + rf")(?![{EDGE}])",
-                                 re.IGNORECASE) if alts else None
-        self._lookup, self._stamp = lookup, stamp
+        regex = re.compile(rf"(?<![{EDGE}])(?:" + "|".join(map(re.escape, alts)) + rf")(?![{EDGE}])",
+                           re.IGNORECASE) if alts else None
+        return Dictionary(lookup, regex)
 
-    def session(self, allow_labels=(), detection: dict | None = None) -> "MaskSession":
-        self.reload_if_changed()
-        return MaskSession(self, set(allow_labels), detection_config(detection),
-                           self.rules.regex.get(), self.rules.names.get())
-
-
-# Ngưỡng mặc định; policy.json "detection" ghi đè từng khoá. ner_min_score so với confidence của model NER.
-# ocr_min_score: vùng chữ OCR (images.py) có điểm nhận dạng dưới mức này thì ảnh được chuyển cho VLM. 0.9 là giá trị
-# tạm, CHƯA có benchmark trên ảnh Việt / Nhật của dự án (xem REPORT-NER-VLM.md).
-DETECTION_DEFAULTS = {"ner_min_score": 0.5, "ocr_min_score": 0.9}
-
-
-def detection_config(overrides: dict | None) -> dict:
-    """Ngưỡng 0..1 đã kiểm tra; giá trị sai -> ValueError (proxy chặn request, không đoán)."""
-    config = dict(DETECTION_DEFAULTS)
-    for key, value in (overrides or {}).items():
-        if key.startswith("_"):
-            continue
-        if key not in config or isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
-            raise ValueError(f"policy.json detection.{key} không hợp lệ")
-        config[key] = float(value)
-    return config
+    def session(self, allow_labels=(), detection: dict | None = None,
+                snapshot: Snapshot | None = None) -> "MaskSession":
+        """Session che cho một request. Proxy truyền snapshot đã lấy ở đầu request để policy phòng ban, ngưỡng và
+        mọi lớp phát hiện (chữ lẫn ảnh) dùng cùng một version."""
+        snapshot = snapshot or self.snapshot()
+        return MaskSession(self, set(allow_labels), detection_config(detection), snapshot, self.dictionary(snapshot))
 
 
 # Service NER (network/ner). Không đặt PROXY_NER_URL thì tắt.
@@ -251,12 +259,13 @@ SENTINEL = re.compile("[\U000F0000-\U000FFFFD]")
 class MaskSession:
     """Che dữ liệu cho một request. Cùng một bản ghi -> cùng một placeholder."""
 
-    def __init__(self, det: Detector, allow: set[str], detection: dict | None = None, patterns=None,
-                 name_rules: "names.NameRules | None" = None):
+    def __init__(self, det: Detector, allow: set[str], detection: dict | None = None,
+                 snapshot: Snapshot | None = None, dictionary: Dictionary | None = None):
         self.det, self.allow = det, allow
-        # Rule của cả request lấy một lần: sửa file giữa chừng không làm các trường của cùng request lệch nhau.
-        self.patterns = det.rules.regex.get() if patterns is None else patterns
-        self.name_rules = name_rules or det.rules.names.get()
+        # Bộ policy của cả request lấy một lần: đổi version giữa chừng không làm các trường (chữ, ảnh) lệch nhau.
+        self.snapshot = snapshot or det.snapshot()
+        self.dictionary = dictionary or det.dictionary(self.snapshot)
+        self.patterns, self.name_rules = self.snapshot.patterns, self.snapshot.names
         self.detection = detection or dict(DETECTION_DEFAULTS)
         self.placeholders: dict[tuple[str, str], str] = {}
         self.masked = Counter()   # nhãn -> số lần đã che
@@ -330,11 +339,16 @@ class MaskSession:
 
     def fork(self) -> "MaskSession":
         """Session phụ cho chữ đọc từ ảnh (images.py): dùng chung rule, policy, placeholder và tên đầy đủ đã gặp (cùng
-        giá trị -> cùng placeholder với phần chữ), nhưng bộ đếm và findings riêng. images.py đếm lại theo số lần xuất
-        hiện trên ảnh (OCR và VLM cùng đọc thấy một chỗ chỉ tính một) rồi cộng vào session chính bằng merge()."""
-        other = MaskSession(self.det, self.allow, self.detection, self.patterns, self.name_rules)
-        other.placeholders, other._full_names, other.ner_stats = self.placeholders, self._full_names, self.ner_stats
+        giá trị -> cùng placeholder với phần chữ), nhưng bộ đếm, findings, thời gian từng lớp và số liệu NER riêng.
+        images.py đếm lại theo số lần xuất hiện trên ảnh (OCR và VLM cùng đọc thấy một chỗ chỉ tính một) rồi cộng vào
+        session chính bằng merge(); thời gian và NER trên ảnh vào span "images" của trace, không vào span "mask"."""
+        other = self.sibling()
+        other.placeholders, other._full_names = self.placeholders, self._full_names
         return other
+
+    def sibling(self) -> "MaskSession":
+        """Session mới cùng policy, ngưỡng và từ điển nhưng không chung placeholder (images.py kiểm tra lại ảnh đã che)."""
+        return MaskSession(self.det, self.allow, self.detection, self.snapshot, self.dictionary)
 
     def finding_counts(self) -> dict[tuple, int]:
         """{khoá finding: số lần} để biết một lần quét thêm được những gì."""
@@ -382,11 +396,11 @@ class MaskSession:
 
         # Ký tự Private Use có sẵn trong chữ gốc: giữ nguyên, coi như đã xử lý.
         text = SENTINEL.sub(lambda m: protect(m.group()), text)
-        if self.det._regex:
+        if self.dictionary.regex:
             def dict_hit(m):
-                rec, label, column = self.det._lookup[m.group().lower()]
+                rec, label, column = self.dictionary.lookup[m.group().lower()]
                 return protect(self._token(label, rec, m.group(), "dictionary", column))
-            text = self.det._regex.sub(dict_hit, text)
+            text = self.dictionary.regex.sub(dict_hit, text)
         self._lap("dictionary")
         for pattern in self.patterns:  # rules/regex.json, theo thứ tự trong file
             has_v = "v" in pattern.regex.groupindex
