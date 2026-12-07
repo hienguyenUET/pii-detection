@@ -1,0 +1,153 @@
+%% Các bảng dữ liệu của hệ thống, lấy từ CREATE TABLE trong code:
+%%   Postgres database dept (db/setup.py), mỗi schema một chủ:
+%%     accounts.users            backend/web/auth.py        (dept_backend ghi, dept_proxy chỉ đọc)
+%%     chat.*                    backend/web/history.py     (chỉ dept_backend)
+%%     policy.*                  network/proxy/policy_store.py (chỉ dept_proxy)
+%%   SQLite company.db           backend/data/seed.py       (dữ liệu giả, cùng cột với customers.csv / contracts.csv;
+%%                               cột không khai kiểu, ghi TEXT; chú thích viết hoa = nhãn che trong catalog.json)
+%%   SQLite logs/traces.db       network/proxy/traces.py
+%% Nét liền = khoá ngoại thật trong DB, nét đứt = chỉ liên kết theo giá trị (không có FK).
+erDiagram
+    %% ---------- Postgres: schema accounts ----------
+    users["accounts.users"] {
+        TEXT username PK
+        TEXT password_hash "PBKDF2, không lưu mật khẩu"
+        TEXT role "user | admin"
+        TEXT department "khoá phòng ban của policy đang kích hoạt"
+        TEXT full_name
+        TEXT device_id "laptop MDM (mdm/devices.json), có index"
+    }
+
+    %% ---------- Postgres: schema chat ----------
+    conversations["chat.conversations"] {
+        TEXT id PK "ngẫu nhiên"
+        TEXT username FK "ON UPDATE / DELETE CASCADE"
+        TEXT title "từ câu hỏi đầu (bản gốc)"
+        BIGINT created_at "epoch ms"
+        BIGINT updated_at "epoch ms, dùng để xoá theo hạn"
+    }
+    messages["chat.messages"] {
+        BIGINT id PK "tăng dần = thứ tự trong hội thoại"
+        TEXT conversation_id FK "ON DELETE CASCADE"
+        TEXT role "user | assistant"
+        TEXT original_content
+        TEXT masked_content
+        TEXT model "câu trả lời: model đã dùng"
+        TEXT effort
+        TEXT status "complete | stopped | error"
+        BOOLEAN bookmarked
+        BIGINT created_at "epoch ms"
+    }
+    attachments["chat.attachments"] {
+        BIGINT id PK "tăng dần = thứ tự trong câu hỏi"
+        BIGINT message_id FK "ON DELETE CASCADE"
+        TEXT kind "text | image | pdf"
+        TEXT media_type
+        INTEGER size "byte của tệp gốc"
+        TEXT original_name
+        TEXT masked_name
+        BYTEA original_content "tệp gốc"
+        TEXT masked_content "tệp chữ đã che; ảnh / PDF: NULL"
+    }
+    revoked_sessions["chat.revoked_sessions"] {
+        TEXT id PK "id phiên đã đăng xuất (claim i)"
+        BIGINT expires_at "hạn token, quá hạn thì xoá"
+    }
+    session_epochs["chat.session_epochs"] {
+        TEXT username PK "không FK: còn sau khi xoá / đổi tên"
+        BIGINT not_before "token phát hành trước mốc này bị từ chối"
+    }
+
+    %% ---------- Postgres: schema policy ----------
+    policy_versions["policy.policy_versions"] {
+        INTEGER version PK "không sửa / xoá được (trigger)"
+        TEXT created_at
+        TEXT author
+        TEXT note
+        TEXT sha256 "hash nội dung"
+        TEXT content "JSON: policy, regex, names, dictionary"
+    }
+    policy_state["policy.policy_state"] {
+        INTEGER id PK "luôn = 1 (một dòng)"
+        INTEGER active_version FK
+        TEXT activated_at
+        TEXT activated_by
+    }
+    policy_events["policy.policy_events"] {
+        BIGINT id PK
+        TEXT at
+        TEXT action "create | activate"
+        INTEGER version FK
+        TEXT author
+        TEXT note
+    }
+
+    %% ---------- SQLite company.db (+ CSV cùng cột) ----------
+    customers["company.db customers"] {
+        TEXT customer_id PK "KH001..., khoá bản ghi của từ điển"
+        TEXT nationality "VN | JP"
+        TEXT full_name "CUSTOMER_NAME"
+        TEXT name_latin "CUSTOMER_NAME"
+        TEXT name_kana "CUSTOMER_NAME"
+        TEXT email "EMAIL"
+        TEXT phone "PHONE"
+        TEXT national_id "NATIONAL_ID"
+        TEXT address "ADDRESS"
+        TEXT city
+        TEXT segment
+    }
+    contracts["company.db contracts"] {
+        TEXT contract_id PK "HD2026-001..."
+        TEXT customer_id "trỏ tới customers, không FK"
+        TEXT product
+        TEXT value_vnd "CONTRACT_VALUE"
+        TEXT bank_account "BANK_ACCOUNT"
+        TEXT tax_code "TAX_CODE"
+        TEXT signed_date
+        TEXT status
+        TEXT sales_owner
+    }
+
+    %% ---------- SQLite logs/traces.db ----------
+    traces["traces.db traces"] {
+        INTEGER seq PK "AUTOINCREMENT, giữ PROXY_TRACE_KEEP dòng mới nhất"
+        TEXT id UK "request_id, trùng audit.jsonl"
+        TEXT ts
+        TEXT method
+        TEXT path
+        TEXT provider "anthropic | openai"
+        TEXT source "web | device"
+        TEXT username
+        TEXT device_id "laptop; NULL với web"
+        TEXT user
+        TEXT department
+        TEXT model
+        TEXT conversation_id "hội thoại web; NULL với laptop"
+        TEXT action
+        INTEGER status
+        TEXT reason
+        REAL duration_ms
+        INTEGER masked "số giá trị đã che"
+        INTEGER allowed "số giá trị gửi nguyên văn theo policy"
+        TEXT blocked "nhãn làm request bị chặn"
+        TEXT methods "dictionary, regex, ner"
+        TEXT labels
+        TEXT preview "câu hỏi cuối, đã che"
+        INTEGER input_tokens "NULL: không có usage"
+        INTEGER output_tokens
+        INTEGER cache_read_tokens
+        INTEGER cache_write_tokens
+        TEXT detections "JSON phương pháp:NHÃN:rule -> số lần"
+        TEXT detail "JSON request, response, span, findings, policy (đã che)"
+    }
+
+    %% ---------- Quan hệ ----------
+    users ||--o{ conversations : "sở hữu"
+    conversations ||--o{ messages : "gồm"
+    messages ||--o{ attachments : "đính kèm"
+    users ||..o| session_epochs : "theo username"
+    policy_versions ||--o| policy_state : "đang kích hoạt"
+    policy_versions ||--o{ policy_events : "tạo / kích hoạt"
+    customers ||..o{ contracts : "customer_id"
+    users ||..o{ traces : "username"
+    conversations ||..o{ traces : "conversation_id"

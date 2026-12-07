@@ -17,7 +17,7 @@ Paths below are relative to the folder that owns them (`proxy/...` is in `networ
 - `db/setup.py` (repo root, uv inline script): provisions the shared Postgres, see "Database" below.
 - `docker-compose.yml` (repo root): isolated test environment, see "Docker" below.
 
-README.md, code comments, user-facing messages and audit `reason` strings are in Vietnamese; keep new ones in Vietnamese to match. The only diagram is `diagrams/flow.mmd` (the old `overview.mmd` was merged into it): every step and service, each service with its model (NER, vision, provider models from `proxy/models.json`), solid edges = implemented, dashed = recommended/not implemented; update it when the flow, a service or a model changes, and keep it a single file.
+README.md, code comments, user-facing messages and audit `reason` strings are in Vietnamese; keep new ones in Vietnamese to match. Diagrams live in `diagrams/`: `flow.mmd` is the only architecture diagram (the old `overview.mmd` was merged into it): every step and service, each service with its model (NER, vision, provider models from `proxy/models.json`), solid edges = implemented, dashed = recommended/not implemented; update it when the flow, a service or a model changes, and keep the architecture in that one file. `database.mmd` is the ER diagram of every table (Postgres `accounts`/`chat`/`policy`, SQLite `company.db` and `traces.db`) from the `CREATE TABLE` statements; solid edges = real foreign keys, dashed = linked by value only; update it when a schema changes.
 
 ## Commands
 
