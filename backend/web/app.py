@@ -5,22 +5,24 @@
 Service riêng, khởi tạo độc lập với proxy (network/) và frontend. Backend không giữ key
 Anthropic / OpenAI nào: mọi lượt chat gửi sang proxy qua HTTP bằng service token
 (mdm/tokens/web.token, cấp bởi mdm/enroll.py) kèm X-Auth-User = tài khoản đang đăng nhập.
-Proxy tra bảng users để biết phòng ban, áp policy, che dữ liệu và ghi audit log.
+Proxy tra accounts.users (Postgres, chỉ đọc) để biết phòng ban, áp policy, che dữ liệu và ghi audit log.
 Danh sách model và model nào dùng được do proxy quyết định (GET /internal/models, network/proxy/models.json);
 backend chỉ chuyển kết quả cho frontend và dùng nó để kiểm tra model / effort khi chat.
 Trang Traces (chỉ admin) cũng lấy từ proxy (GET /internal/traces): backend không giữ trace nào.
 Policy masking (có version, trong kho của proxy) cũng vậy: danh sách phòng ban lấy từ GET /internal/departments,
 trang Policy của admin từ GET /internal/policy. Backend không đọc file policy nào.
 
-Lịch sử hội thoại nằm trong history/chat.db (web/history.py). Mỗi lượt chat, backend lấy lịch sử
+Tài khoản (accounts.users) và lịch sử hội thoại (schema chat, web/history.py) nằm trong Postgres
+(web/database.py, role riêng của backend; proxy chỉ được đọc accounts). Mỗi lượt chat, backend lấy lịch sử
 từ đó (bản gốc) rồi gửi cả hội thoại cho proxy; proxy che và gửi kèm câu hỏi đã che ở đầu luồng SSE
 (event dept.masked) để backend lưu cạnh bản gốc. Giao diện hiện bản gốc cho chính chủ hội thoại (câu
-người dùng đã gõ); bản đã che chỉ nằm trong history/chat.db và trace của proxy.
+người dùng đã gõ); bản đã che chỉ nằm trong schema chat và trace của proxy.
 
 Biến môi trường: WEB_HOST (127.0.0.1), WEB_PORT (8000), PROXY_URL (http://127.0.0.1:8080),
 WEB_SERVICE_TOKEN_FILE (mdm/tokens/web.token), WEB_SECURE_COOKIE=1 (chạy sau HTTPS), WEB_TRUST_FORWARDED=1 (đứng sau
 nginx của frontend: lấy IP người dùng từ X-Real-IP để giới hạn đăng nhập theo từng người),
-WEB_CHAT_DB (history/chat.db), WEB_CHAT_RETENTION_DAYS (0 = giữ hội thoại mãi),
+WEB_DATABASE_URL / WEB_DATABASE_URL_FILE (secrets/database.url, do db/setup.py ghi), WEB_DB_POOL_SIZE (10),
+WEB_CHAT_RETENTION_DAYS (0 = giữ hội thoại mãi),
 WEB_SESSION_KEY_FILE (secrets/session.key: khoá ký phiên đăng nhập), WEB_SESSION_TTL_HOURS (24). Phiên là token ký
 HMAC (web/sessions.py), backend không lưu phiên nên khởi động lại không phải đăng nhập lại.
 """
@@ -30,7 +32,6 @@ import json
 import os
 import re
 import socket
-import sqlite3
 import sys
 import time
 import urllib.error
@@ -47,14 +48,13 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 ROOT = Path(__file__).resolve().parent.parent  # backend/
 if __package__ in (None, ""):  # chạy thẳng file: python web/app.py
     sys.path.insert(0, str(ROOT))
-from web import history, sessions  # noqa: E402
+from web import database, history, sessions  # noqa: E402
 from web.auth import ITERATIONS, ROLES, hash_password, verify_password  # noqa: E402
 
 HOST = os.environ.get('WEB_HOST', '127.0.0.1')
 PORT = int(os.environ.get('WEB_PORT', '8000'))
 PROXY_URL = os.environ.get('PROXY_URL', 'http://127.0.0.1:8080').rstrip('/')
 SERVICE_TOKEN_FILE = Path(os.environ.get('WEB_SERVICE_TOKEN_FILE', ROOT / 'mdm' / 'tokens' / 'web.token'))
-DB_FILE = ROOT / 'data' / 'company.db'
 TRUST_FORWARDED = os.environ.get('WEB_TRUST_FORWARDED') == '1'
 
 SYSTEM = ('Bạn là trợ lý nội bộ của công ty. Trả lời theo ngôn ngữ người dùng. '
@@ -107,7 +107,7 @@ def public_user(row):
 
 
 def lookup(db, username):
-    return db.execute('SELECT * FROM users WHERE username = ?', (username,)).fetchone()
+    return db.execute('SELECT * FROM accounts.users WHERE username = %s', (username,)).fetchone()
 
 
 def checked_password(data):
@@ -133,6 +133,17 @@ def call_proxy(method, path, body=None, username=None, headers=None, timeout=600
     except urllib.error.HTTPError as error:
         with error:
             return error.code, error.read()
+
+
+def has_nul(value) -> bool:
+    """Chuỗi có ký tự NUL ở bất kỳ đâu (khoá hoặc giá trị): cột TEXT của Postgres không lưu được."""
+    if isinstance(value, str):
+        return '\x00' in value
+    if isinstance(value, dict):
+        return any(has_nul(key) or has_nul(item) for key, item in value.items())
+    if isinstance(value, list):
+        return any(has_nul(item) for item in value)
+    return False
 
 
 def file_kind(data: bytes) -> dict:
@@ -330,10 +341,8 @@ def checked_username(data):
 
 
 class WebApp:
-    def __init__(self, handler, db_file=None, chat_db=None):
+    def __init__(self, handler):
         self.http = handler
-        self.db_file = db_file or DB_FILE
-        self.chat_db = chat_db or history.CHAT_DB
         self.url = urlsplit(handler.path)
         self._departments = None
 
@@ -363,7 +372,7 @@ class WebApp:
             except ConnectionError:
                 if not peer_closed(self.http.connection):
                     self.respond(503, {'error': 'serviceUnavailable'})
-            except (OSError, HTTPException, sqlite3.Error, ValueError):
+            except (OSError, HTTPException, database.Error, history.ConversationGone, ValueError):
                 self.respond(503, {'error': 'serviceUnavailable'})
             return True
         return False  # giao diện do frontend phục vụ
@@ -374,11 +383,11 @@ class WebApp:
             length = int(self.http.headers.get('Content-Length', '0'))
             require(0 < length <= limit, 413, 'tooLarge')
             data = json.loads(self.http.rfile.read(length))
-            # Từ chối chuỗi Unicode lỗi trước khi chuyển sang SQLite hoặc upstream.
+            # Từ chối chuỗi Unicode lỗi trước khi chuyển sang Postgres hoặc upstream.
             json.dumps(data, ensure_ascii=False).encode()
         except (ValueError, RecursionError) as error:
             raise APIError(400, 'invalidRequest') from error
-        require(isinstance(data, dict), 400, 'invalidRequest')
+        require(isinstance(data, dict) and not has_nul(data), 400, 'invalidRequest')
         return data
 
     def session_cookie(self):
@@ -429,14 +438,15 @@ class WebApp:
     def end_session(self, keys):
         session = sessions.verify(keys, self.session_cookie())
         if session is not None:
-            history.revoke_session(self.chat_db, session.id, session.expires_at)
+            with database.connect() as db:
+                history.revoke_session(db, session.id, session.expires_at)
 
     def signed_in(self, db):
         session = sessions.verify(self.session_keys(), self.session_cookie())
         require(session is not None, 401, 'signInRequired')
         row = lookup(db, session.username)
         require(row is not None and session.matches(row['password_hash'])
-                and not history.session_revoked(self.chat_db, session.id, session.username, session.issued_at),
+                and not history.session_revoked(db, session.id, session.username, session.issued_at),
                 401, 'signInRequired')
         return row
 
@@ -447,14 +457,14 @@ class WebApp:
         if path == '/api/logout' and method == 'POST':
             self.end_session(self.session_keys())
             return self.respond(200, {}, self.set_cookie('', 0))
-        with closing(sqlite3.connect(self.db_file.as_uri() + '?mode=rw', uri=True)) as db:
-            db.row_factory = sqlite3.Row
+        with database.connect() as db:
             if path == '/api/login' and method == 'POST':
                 return self.login(db)
             if path.startswith('/api/users') and method != 'GET':
-                if method in ('POST', 'PATCH'):
+                if method in ('POST', 'PUT'):
                     self.departments  # hỏi proxy trước, không giữ khoá ghi DB trong lúc chờ HTTP
-                db.execute('BEGIN IMMEDIATE')  # kiểm tra quyền và giữ admin cuối cùng trong cùng giao dịch
+                # Kiểm tra quyền và giữ admin cuối cùng trong cùng giao dịch: chặn ghi users song song, đọc vẫn được.
+                db.execute('LOCK TABLE accounts.users IN SHARE ROW EXCLUSIVE MODE')
             row = self.signed_in(db)
             if path == '/api/session' and method == 'GET':
                 return self.respond(200, {'user': public_user(row)})
@@ -496,14 +506,14 @@ class WebApp:
 
     def conversations(self, username, path, method):
         """Lịch sử của chính tài khoản đang đăng nhập: bản gốc câu hỏi và tệp; không trả bản đã che."""
-        with history.connect(self.chat_db) as db:
+        with database.connect() as db:
             if path == '/api/conversations' and method == 'GET':
                 return self.respond(200, {'conversations': history.conversations(db, username)})
             if route := CONVERSATION_ROUTE.fullmatch(path):
                 conversation = history.owned(db, username, route[1])
                 require(conversation is not None, 404, 'notFound')
                 if method == 'GET':
-                    return self.respond(200, {'conversation': dict(conversation),
+                    return self.respond(200, {'conversation': conversation,
                                               'messages': history.messages(db, route[1])})
                 if method == 'DELETE':
                     history.delete(db, username, route[1])
@@ -513,9 +523,9 @@ class WebApp:
                 row = history.attachment(db, username, int(route[1]))
                 require(row is not None, 404, 'notFound')
                 if row['kind'] == 'text':
-                    return self.http.reply_file('text/plain; charset=utf-8', row['original_content'],
+                    return self.http.reply_file('text/plain; charset=utf-8', bytes(row['original_content']),
                                                 row['original_name'])
-                return self.http.reply_file(row['media_type'], row['original_content'], row['original_name'],
+                return self.http.reply_file(row['media_type'], bytes(row['original_content']), row['original_name'],
                                             inline=row['kind'] == 'image')
             if (route := BOOKMARK_ROUTE.fullmatch(path)) and method == 'PUT':
                 bookmarked = self.read_json().get('bookmarked')
@@ -534,8 +544,8 @@ class WebApp:
         if path == '/api/users':
             if method == 'GET':
                 department = parse_qs(self.url.query).get('department', [''])[0]
-                query = f'SELECT {PUBLIC_SQL} FROM users'
-                rows = db.execute(query + ' WHERE department = ? ORDER BY username', (department,)) if department else (
+                query = f'SELECT {PUBLIC_SQL} FROM accounts.users'
+                rows = db.execute(query + ' WHERE department = %s ORDER BY username', (department,)) if department else (
                     db.execute(query + ' ORDER BY username'))
                 return self.respond(200, {'users': [public_user(row) for row in rows], 'departments': self.departments})
             if method == 'POST':
@@ -543,7 +553,8 @@ class WebApp:
                 username = checked_username(data)
                 require(lookup(db, username) is None, 409, 'duplicateUser')
                 name, department, role = self.profile(data)
-                db.execute('INSERT INTO users (username, password_hash, full_name, department, role) VALUES (?, ?, ?, ?, ?)',
+                db.execute('INSERT INTO accounts.users (username, password_hash, full_name, department, role) '
+                           'VALUES (%s, %s, %s, %s, %s)',
                            (username, hash_password(checked_password(data)), name, department, role))
                 db.commit()
                 return self.respond(201, {'user': public_user(lookup(db, username))})
@@ -554,37 +565,34 @@ class WebApp:
         require(target is not None, 404, 'notFound')
         invalidate = True
         if reset and method == 'PUT':
-            db.execute('UPDATE users SET password_hash = ? WHERE username = ?',
+            db.execute('UPDATE accounts.users SET password_hash = %s WHERE username = %s',
                        (hash_password(checked_password(self.read_json())), username))
         elif not reset and method in ('PUT', 'DELETE'):
             data = self.read_json() if method == 'PUT' else None
             profile = self.profile(data) if data is not None else None
             if target['role'] == 'admin' and (profile is None or profile[2] != 'admin'):
-                others = db.execute("SELECT 1 FROM users WHERE role = 'admin' AND username != ?", (username,))
+                others = db.execute("SELECT 1 FROM accounts.users WHERE role = 'admin' AND username != %s", (username,))
                 require(others.fetchone() is not None, 409, 'lastAdmin')
             if profile is None:
-                db.execute('DELETE FROM users WHERE username = ?', (username,))
+                db.execute('DELETE FROM accounts.users WHERE username = %s', (username,))
             else:
                 new_username = checked_username(data) if 'username' in data else username
                 invalidate = new_username != username
                 if invalidate:
                     require(lookup(db, new_username) is None, 409, 'duplicateUser')
-                db.execute('UPDATE users SET username = ?, full_name = ?, department = ?, role = ? WHERE username = ?',
+                db.execute('UPDATE accounts.users SET username = %s, full_name = %s, department = %s, role = %s '
+                           'WHERE username = %s',
                            (new_username, *profile, username))
         else:
             raise APIError(405, 'invalidRequest')
-        db.commit()
-        # Lịch sử chat ở file khác nên không tự theo khoá ngoại: cập nhật sau khi bảng users đã đổi.
-        if method == 'DELETE':
-            history.delete_user(self.chat_db, username)
-        elif not reset and invalidate:
-            history.rename_user(self.chat_db, username, new_username)
+        # Lịch sử chat đi theo tài khoản qua khoá ngoại (đổi tên / xoá cascade) trong cùng giao dịch.
         if invalidate:  # đổi tên / xoá / đặt lại mật khẩu: mọi phiên đang mở của tài khoản hết hiệu lực
-            history.revoke_user_sessions(self.chat_db, username, sessions.TTL * 1000)
+            history.revoke_user_sessions(db, username, sessions.TTL * 1000)
+        db.commit()
         return self.respond(200, {})
 
     def chat(self, user):
-        """Một lượt chat: câu hỏi mới, tệp đính kèm, (tuỳ chọn) id hội thoại; lịch sử lấy từ chat.db,
+        """Một lượt chat: câu hỏi mới, tệp đính kèm, (tuỳ chọn) id hội thoại; lịch sử lấy từ schema chat,
         trả lời bằng SSE."""
         data = self.read_json(MAX_CHAT_BODY)
         model, effort, content, conversation_id = (data.get(key) for key in ('model', 'effort', 'content',
@@ -602,7 +610,7 @@ class WebApp:
                                             and CONVERSATION_ID.fullmatch(conversation_id)), 400, 'invalidRequest')
         messages = []
         if conversation_id is not None:
-            with history.connect(self.chat_db) as db:
+            with database.connect() as db:
                 require(history.owned(db, user['username'], conversation_id) is not None, 404, 'notFound')
                 messages = [user_message(provider, item['content'], item['attachments']) if item['role'] == 'user'
                             else item for item in history.model_history(db, conversation_id)]
@@ -617,7 +625,7 @@ class WebApp:
             payload = dict(model=model, messages=messages, system=SYSTEM, max_tokens=16000, stream=True,
                            thinking={'type': 'adaptive', 'display': 'summarized'}, output_config={'effort': effort})
             headers['Anthropic-Version'] = '2023-06-01'
-        turn = history.Turn(self.chat_db, user['username'], conversation_id, content, model, effort, attachments)
+        turn = history.Turn(user['username'], conversation_id, content, model, effort, attachments)
         headers['X-Conversation-Id'] = turn.conversation_id  # trace của proxy gom phiên theo hội thoại
         # Proxy áp policy theo phòng ban của tài khoản, che dữ liệu, ghi audit rồi mới gửi lên provider.
         request = proxy_request('POST', path, json.dumps(payload).encode(), user['username'], headers)
@@ -716,24 +724,31 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     if not SERVICE_TOKEN_FILE.is_file():
         sys.exit(f'Thiếu service token {SERVICE_TOKEN_FILE}: chạy mdm/enroll.py (hoặc docker compose run --rm init).')
-    history.ensure(history.CHAT_DB)
+    try:
+        with database.connect() as db:
+            database.ensure_schema(db)  # accounts.users + schema chat, tạo nếu chưa có
+            target = db.execute('SELECT current_database() AS name, current_user AS role').fetchone()
+    except (RuntimeError, database.Error) as error:
+        sys.exit(f'Không kết nối được Postgres: {error}')
     try:
         KEYRING.keys()  # tạo khoá ký khi chưa có, file hỏng thì dừng ngay
     except (OSError, sessions.SessionKeyError) as error:
         sys.exit(f'Khoá ký phiên đăng nhập: {error}')
     Thread(target=purge_history, daemon=True).start()
-    print(f'[web] listening on http://{HOST}:{PORT}  proxy: {PROXY_URL}  db: {DB_FILE}  '
-          f'chat: {history.CHAT_DB} (giữ {f"{history.RETENTION_DAYS} ngày" if history.RETENTION_DAYS > 0 else "mãi"})',
-          flush=True)
+    print(f'[web] listening on http://{HOST}:{PORT}  proxy: {PROXY_URL}  '
+          f'postgres: {target["name"]} ({target["role"]}), giữ hội thoại '
+          f'{f"{history.RETENTION_DAYS} ngày" if history.RETENTION_DAYS > 0 else "mãi"}', flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
 
 
 def purge_history():
     while history.RETENTION_DAYS > 0:
         try:
-            if removed := history.purge(history.CHAT_DB):
+            with database.connect() as db:
+                removed = history.purge(db)
+            if removed:
                 print(f'[web] đã xoá {removed} hội thoại quá {history.RETENTION_DAYS} ngày', flush=True)
-        except sqlite3.Error as error:
+        except database.Error as error:
             print(f'[web] không xoá được hội thoại cũ: {error}', flush=True)
         time.sleep(3600)
 

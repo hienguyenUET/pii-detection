@@ -21,14 +21,16 @@ Ba phần khởi tạo riêng: proxy và firewall (`network/`), web backend (`ba
 ```
 
 ```
-docker-compose.yml       môi trường cách ly: proxy, NER, vision (OCR / VLM), firewall, backend, frontend + 11 laptop giả lập
+docker-compose.yml       môi trường cách ly: postgres, proxy, NER, vision (OCR / VLM), firewall, backend, frontend + 11 laptop giả lập
+db/setup.py              dựng Postgres: database `dept`, role riêng cho backend / proxy, schema accounts / chat / policy
 
-network/                 proxy và firewall, chỉ dùng thư viện chuẩn; là phần duy nhất ra được internet (chỉ proxy giữ key tổ chức)
+network/                 proxy (thư viện chuẩn + psycopg) và firewall (thư viện chuẩn); phần duy nhất ra được internet (chỉ proxy giữ key tổ chức)
   proxy/reverse_proxy.py   reverse proxy: xác thực, policy, che, đổi key, audit log, trace
   proxy/detector.py        bộ phát hiện + che (dictionary, regex, ứng viên tên, NER)
   proxy/names.py           ứng viên tên người: rule chung (regex + ngữ cảnh, không chấm điểm), không cần tên có trong data
   proxy/rules/             nguồn rule tuỳ chỉnh: regex.json, names.json, dictionary.json (rules_loader.py kiểm tra)
-  proxy/policy_store.py    kho policy masking có version (policy/policy.db): import / kích hoạt / quay lại version
+  proxy/policy_store.py    kho policy masking có version (Postgres, schema policy): import / kích hoạt / quay lại version
+  proxy/database.py        kết nối Postgres của proxy (role dept_proxy: ghi policy, chỉ đọc accounts)
   proxy/ner_client.py      gọi service NER (chỉ thư viện chuẩn), cache theo hash
   proxy/images.py          quét ảnh base64 trong body (cả lịch sử): OCR -> detector, VLM khi OCR chưa đủ căn cứ
   proxy/vision_client.py   gọi service vision (chỉ thư viện chuẩn, chỉ địa chỉ nội bộ), cache theo hash ảnh
@@ -38,7 +40,7 @@ network/                 proxy và firewall, chỉ dùng thư viện chuẩn; l�
   firewall/forward_proxy.py  firewall: lối ra web duy nhất của laptop, chặn trang web theo tên miền
   firewall/rules.json      luật chặn / cho phép trang web
   .env.example             mẫu file .env chứa key tổ chức
-  policy/policy.db         kho policy masking (SQLite, có version, không commit); proxy tạo v1 từ file khi kho trống
+  secrets/database.url     chuỗi kết nối Postgres của proxy (db/setup.py ghi, quyền 600, không commit)
   logs/audit.jsonl         audit log
   logs/traces.db           trace từng request: header, body đã che, span, phát hiện bằng gì
   logs/firewall.jsonl      log của firewall: máy nào mở / bị chặn trang nào
@@ -50,10 +52,12 @@ network/                 proxy và firewall, chỉ dùng thư viện chuẩn; l�
 
 backend/                 web API, dữ liệu, MDM giả lập, laptop giả lập (proxy chỉ đọc data/ và mdm/devices.json)
   web/app.py               web API: đăng nhập, quản lý người dùng, chat (gọi proxy qua HTTP, không giữ key)
-  web/auth.py              schema bảng users, băm / kiểm tra mật khẩu
-  web/history.py           lịch sử hội thoại web: schema và truy vấn của history/chat.db
-  history/chat.db          lịch sử chat web + danh sách phiên đã thu hồi (backend tự tạo; không commit, không mount vào laptop / proxy)
-  data/seed.py             tạo mock data: company.db (SQLite) + customers.csv + contracts.csv + bảng users
+  web/database.py          kết nối Postgres của backend (role dept_backend: schema accounts + chat)
+  web/auth.py              schema accounts.users, băm / kiểm tra mật khẩu
+  web/history.py           lịch sử hội thoại web + phiên thu hồi: schema chat và truy vấn
+  web/migrate_sqlite.py    chuyển một lần users (company.db) + history/chat.db của bản SQLite cũ sang Postgres
+  secrets/                 khoá ký phiên + chuỗi kết nối Postgres của backend (quyền 600, không commit)
+  data/seed.py             tạo mock data: company.db (SQLite) + customers.csv + contracts.csv, tài khoản trong accounts.users
   data/catalog.json        cột nào nhạy cảm, gắn nhãn gì
   mdm/enroll.py            đăng ký 11 laptop, cấp device token + service token của web -> devices.json (chỉ lưu hash)
   mdm/claude-code-managed-settings.json   mẫu cấu hình MDM đẩy xuống máy cho Claude Code
@@ -76,7 +80,7 @@ Cột `nationality` (VN/JP). Khách Nhật có thêm `name_latin` (romaji) và `
 Nhạy cảm (bị che): tên khách (mọi cách viết), email, SĐT, CCCD/My Number, địa chỉ, giá trị hợp đồng, số tài khoản, mã số thuế.
 Không nhạy cảm (gửi bình thường): mã KH/HĐ, quốc tịch, thành phố, phân khúc, sản phẩm, ngày, trạng thái, nhân viên phụ trách.
 
-### Tài khoản đăng nhập (bảng `users` trong `company.db`)
+### Tài khoản đăng nhập (bảng `accounts.users` trong Postgres)
 
 | Tài khoản | Phòng | Quyền |
 |---|---|---|
@@ -85,14 +89,16 @@ Không nhạy cảm (gửi bình thường): mã KH/HĐ, quốc tịch, thành p
 | `it2`..`it5` | IT | user |
 | `sales1`..`sales4` | Sale | user |
 
-Cột: `username`, `password_hash`, `role` (`user` / `admin`, có ràng buộc CHECK), `department` (trùng tên phòng trong policy đang kích hoạt), `full_name`, `device_id` (laptop MDM của người đó). Mật khẩu mặc định của mọi tài khoản là `password`, chỉ lưu hash PBKDF2-SHA256 có salt riêng. Chạy lại `data/seed.py` sẽ đặt lại toàn bộ mật khẩu về mặc định. Bảng này không nằm trong `catalog.json`, và `/sql` trong chatbot không đọc được bảng này, nên hash mật khẩu không bao giờ bị gửi lên AI.
+Cột: `username`, `password_hash`, `role` (`user` / `admin`, có ràng buộc CHECK), `department` (trùng tên phòng trong policy đang kích hoạt), `full_name`, `device_id` (laptop MDM của người đó). Mật khẩu mặc định của mọi tài khoản là `password`, chỉ lưu hash PBKDF2-SHA256 có salt riêng. Chạy lại `data/seed.py` sẽ đặt lại toàn bộ tài khoản và mật khẩu về mặc định (và làm trống lịch sử chat). Bảng này không nằm trong `company.db` (file được mount vào mọi laptop cho `/sql`), nên laptop không thấy hash và hash mật khẩu không bao giờ bị gửi lên AI.
 
 ## Chạy trên máy (uv)
 
-Cần [uv](https://docs.astral.sh/uv/) và Node.js >= 22.12 (cho giao diện). Mỗi phần một terminal.
+Cần [uv](https://docs.astral.sh/uv/), Postgres >= 14 chạy local (ví dụ `brew install postgresql@16 && brew services start postgresql@16`) và Node.js >= 22.12 (cho giao diện). Mỗi phần một terminal.
 
 ```sh
-# Lần đầu: dữ liệu mẫu, device token cho laptop, service token cho web backend
+# Lần đầu: database Postgres (role + schema, ghi backend/secrets/database.url và network/secrets/database.url),
+# dữ liệu mẫu + tài khoản, device token cho laptop, service token cho web backend
+uv run db/setup.py               # ở gốc repo; cần quyền superuser (mặc định postgresql://localhost/postgres, DEPT_DB_ADMIN_URL)
 cd backend
 uv run data/seed.py
 uv run mdm/enroll.py
@@ -150,8 +156,9 @@ Cần Docker và Compose >= 2.24 (OrbStack, Colima hoặc Docker Desktop). Chạ
 
 ```sh
 cp network/.env.example network/.env      # điền key tổ chức (bỏ trống -> DRY-RUN)
-docker compose run --rm init              # 1 lần: tạo company.db nếu chưa có + cấp device token, service token web
-docker compose up -d                      # proxy + firewall + backend + frontend; giao diện ở http://127.0.0.1:3000
+docker compose run --rm init              # 1 lần: dựng Postgres (role, schema), tạo company.db + tài khoản nếu chưa có,
+                                          # cấp device token, service token web
+docker compose up -d                      # postgres + proxy + firewall + backend + frontend; giao diện ở http://127.0.0.1:3000
 docker compose up -d proxy                # hoặc chỉ proxy (cổng 127.0.0.1:8080 trên host để gọi thử)
 docker compose run --rm hr2               # laptop của hr2 (LT-HR-02); có đủ hr1..hr2, it1..it5, sales1..sales4
 docker compose run --rm sales3 --provider anthropic   # mặc định OpenAI, thêm cờ này để dùng Claude
@@ -163,32 +170,55 @@ docker compose down
 
 | Service | Mạng | Có gì |
 |---|---|---|
-| `proxy` | `egress` + `office` + `ner` + `vision` | key tổ chức (`network/.env`), `devices.json` (chỉ hash), kho policy `network/policy/` (ghi được), `policy.json` + `rules/` (chỉ đọc, nguồn import), `models.json`, data (chỉ đọc) |
+| `postgres` | chỉ `db` (internal) | tài khoản (`accounts`), lịch sử chat (`chat`), kho policy (`policy`) trong volume `pgdata`; mật khẩu superuser `db/secrets/admin_password` (service `db-secrets` tạo, không commit) |
+| `proxy` | `egress` + `office` + `ner` + `vision` + `db` | key tổ chức (`network/.env`), chuỗi kết nối role `dept_proxy` (`network/secrets/database.url`: ghi schema policy, chỉ đọc accounts, không đọc được chat), `devices.json` (chỉ hash), `policy.json` + `rules/` (chỉ đọc, nguồn import), `models.json`, data (chỉ đọc) |
 | `ner` | chỉ `ner` (internal) | model NER nằm sẵn trong image (tải lúc build); nhận chữ chưa che nên chỉ proxy thấy, không ra internet, không ghi chữ ra log |
 | `vision` | chỉ `vision` (internal) | PP-OCRv6 small_det + small_rec và Qwen3.5-2B nằm sẵn trong image (tải lúc build); nhận ảnh chưa quét nên chỉ proxy thấy, không ra internet, không ghi ảnh hay chữ đọc được ra log |
 | `firewall` | `egress` + `office` | `firewall/rules.json` (chỉ đọc); không giữ key hay token nào |
-| `backend` | `office` + `web` | service token (`backend/mdm/tokens/web.token`), data (ghi được, để quản lý tài khoản); không có key tổ chức |
+| `backend` | `office` + `web` + `db` | service token (`backend/mdm/tokens/web.token`), `backend/secrets/` (khoá ký phiên, chuỗi kết nối role `dept_backend`: schema accounts + chat); không có key tổ chức, không mount `data/` |
 | `frontend` | `web` + `public` | chỉ file tĩnh đã build; cổng 127.0.0.1:3000 trên host |
 | `hr1`..`hr2`, `it1`..`it5`, `sales1`..`sales4` (mỗi người một laptop, tên = tài khoản) | chỉ `office`, ra web qua `firewall` (`HTTP_PROXY` / `HTTPS_PROXY`) | chỉ token của chính máy đó (`backend/mdm/tokens/<máy>.token`), data (chỉ đọc) cho `/sql`, `/csv` |
-| `init` | không có mạng | ghi `company.db` (nếu chưa có), `devices.json`, token |
+| `init` | chỉ `db` | dựng database + role (`db/setup.py`), ghi `company.db` và tài khoản (nếu chưa có), `devices.json`, token |
 
-Mạng `office`, `web`, `ner` và `vision` là `internal`: không có internet. Lần đầu `docker compose up` build image NER (tải torch bản CPU và model, vài phút, image vài GB) và image vision (Paddle, torch CPU, model OCR và Qwen3.5-2B; image nhiều GB, chưa đo); proxy chờ cả hai sẵn sàng rồi mới chạy. Laptop chỉ gọi được `proxy` (AI) và `firewall` (web), backend chỉ dùng `proxy` (frontend không thấy proxy). `public` chỉ để mở cổng 3000 cho trình duyệt trên host. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. Ba phòng chung một mạng: proxy biết phòng ban qua device token chứ không qua IP, và audit log ghi tài khoản (`username`) của máy gửi prompt. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.
+Mạng `office`, `web`, `ner`, `vision` và `db` là `internal`: không có internet; laptop không thấy Postgres. Lần đầu `docker compose up` build image NER (tải torch bản CPU và model, vài phút, image vài GB) và image vision (Paddle, torch CPU, model OCR và Qwen3.5-2B; image nhiều GB, chưa đo); proxy chờ cả hai sẵn sàng rồi mới chạy. Laptop chỉ gọi được `proxy` (AI) và `firewall` (web), backend chỉ dùng `proxy` (frontend không thấy proxy). `public` chỉ để mở cổng 3000 cho trình duyệt trên host. Đây là lớp chặn ở tầng mạng mà phần "Chặn gói cá nhân" bên dưới nói tới. Ba phòng chung một mạng: proxy biết phòng ban qua device token chứ không qua IP, và audit log ghi tài khoản (`username`) của máy gửi prompt. Sửa `policy.json` hay `devices.json` trên host là proxy thấy ngay; nếu editor thay file mới (đổi inode) mà proxy không thấy thay đổi thì `docker compose restart proxy`.
 
 Thử riêng bộ detector (trong `network/`): `uv run proxy/detector.py "Gọi anh Nguyen Van An số 0912 345 678"`
 
-Proxy tự đọc `network/.env` khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run proxy`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `PROXY_DATA_DIR` (mặc định `../backend/data`), `PROXY_DEVICES_FILE` (mặc định `../backend/mdm/devices.json`), `PROXY_AUDIT_LOG` (mặc định `network/logs/audit.jsonl`), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run), `PROXY_TRACE_DB` (mặc định `network/logs/traces.db`), `PROXY_TRACE_KEEP` (số trace giữ lại, mặc định 2000, `0` = tắt trace), `PROXY_RULES_DIR` (mặc định `network/proxy/rules`), `PROXY_NER_URL` (service NER, bỏ trống = tắt NER), `PROXY_NER_TIMEOUT` (giây, mặc định 30), `PROXY_VISION_URL` (service quét ảnh, bỏ trống = không quét ảnh; host phải là địa chỉ nội bộ), `PROXY_VISION_TIMEOUT` (giây, mặc định 120). Service NER: `NER_HOST` (127.0.0.1), `NER_PORT` (8090), `NER_MODEL` (`fastino/gliner2.5-multi-v1`), `NER_MIN_SCORE` (0.3), `NER_MAX_CHARS` (200000 ký tự mỗi request). Service vision: `VISION_HOST` (127.0.0.1), `VISION_PORT` (8091), `VISION_OCR_DET` (`PP-OCRv6_small_det`), `VISION_OCR_REC` (`PP-OCRv6_small_rec`), `VISION_VLM_MODEL` (`Qwen/Qwen3.5-2B`, rỗng = tắt VLM), `VISION_VLM_MAX_TOKENS` (2048), `VISION_DEVICE` (`auto`: GPU của Mac `mps`, rồi CUDA, rồi CPU; PaddleOCR luôn chạy CPU), `VISION_MAX_BYTES` (16 MiB), `VISION_MAX_PIXELS` (40 triệu).
+### Database (Postgres)
+
+Tài khoản web, lịch sử chat và kho policy masking nằm chung một database Postgres `dept`, mỗi phần một schema, mỗi service một role (`db/setup.py`):
+
+| Schema | Chủ | Ai đọc được |
+|---|---|---|
+| `accounts` (`users`) | `dept_backend` | `dept_proxy` chỉ `SELECT` (phòng ban, quyền admin, tài khoản của laptop) |
+| `chat` (hội thoại, tin nhắn, tệp, phiên thu hồi) | `dept_backend` | chỉ backend: có câu hỏi gốc chưa che |
+| `policy` (version, version đang kích hoạt, lịch sử) | `dept_proxy` | chỉ proxy; admin xem qua `/api/policy` |
+
+Mỗi service tự tạo bảng trong schema của nó lúc khởi động. `db/setup.py` chỉ tạo database, role, schema, quyền và ghi chuỗi kết nối của từng service vào file riêng (quyền 600, không commit); chạy lại thì giữ mật khẩu cũ, `--rotate` để đổi. `company.db` + CSV (dữ liệu khách hàng cho bộ từ điển và `/sql` của laptop) và `network/logs/traces.db` vẫn là SQLite. Postgres lỗi thì đăng nhập / chat trả 503 và proxy chặn request (fail closed).
+
+Test tự tạo database + role tên ngẫu nhiên trên Postgres local rồi xoá khi xong (`DEPT_TEST_ADMIN_URL`, mặc định `postgresql://localhost/postgres`); không có Postgres thì test báo lỗi.
+
+Chuyển từ bản SQLite cũ (một lần, Postgres phải trống; `company.db` bị xoá bảng `users`, `history/chat.db` và `network/policy/policy.db` giữ nguyên làm bản sao):
+
+```sh
+uv run db/setup.py
+cd backend && uv run python -m web.migrate_sqlite                     # users + lịch sử chat, giữ nguyên id
+cd ../network && uv run proxy/policy_store.py import-sqlite policy/policy.db   # các version policy + lịch sử
+```
+
+Proxy tự đọc `network/.env` khi khởi động; biến đặt sẵn trong shell được ưu tiên hơn `.env` (ví dụ `ORG_OPENAI_API_KEY=... uv run proxy`). Biến môi trường của proxy: `PROXY_HOST` (mặc định 127.0.0.1), `PROXY_PORT` (8080), `PROXY_DATA_DIR` (mặc định `../backend/data`), `PROXY_DEVICES_FILE` (mặc định `../backend/mdm/devices.json`), `PROXY_AUDIT_LOG` (mặc định `network/logs/audit.jsonl`), `ORG_ANTHROPIC_API_KEY`, `ORG_OPENAI_API_KEY`, `PROXY_UPSTREAM` (Anthropic, mặc định `https://api.anthropic.com`), `PROXY_OPENAI_UPSTREAM` (mặc định `https://api.openai.com`), `PROXY_DRY_RUN=1` (ép cả hai bên chạy dry-run), `PROXY_TRACE_DB` (mặc định `network/logs/traces.db`), `PROXY_TRACE_KEEP` (số trace giữ lại, mặc định 2000, `0` = tắt trace), `PROXY_RULES_DIR` (mặc định `network/proxy/rules`), `PROXY_NER_URL` (service NER, bỏ trống = tắt NER), `PROXY_NER_TIMEOUT` (giây, mặc định 30), `PROXY_VISION_URL` (service quét ảnh, bỏ trống = không quét ảnh; host phải là địa chỉ nội bộ), `PROXY_VISION_TIMEOUT` (giây, mặc định 120), `PROXY_DATABASE_URL` hoặc `PROXY_DATABASE_URL_FILE` (mặc định `network/secrets/database.url`), `PROXY_DB_POOL_SIZE` (10). Service NER: `NER_HOST` (127.0.0.1), `NER_PORT` (8090), `NER_MODEL` (`fastino/gliner2.5-multi-v1`), `NER_MIN_SCORE` (0.3), `NER_MAX_CHARS` (200000 ký tự mỗi request). Service vision: `VISION_HOST` (127.0.0.1), `VISION_PORT` (8091), `VISION_OCR_DET` (`PP-OCRv6_small_det`), `VISION_OCR_REC` (`PP-OCRv6_small_rec`), `VISION_VLM_MODEL` (`Qwen/Qwen3.5-2B`, rỗng = tắt VLM), `VISION_VLM_MAX_TOKENS` (2048), `VISION_DEVICE` (`auto`: GPU của Mac `mps`, rồi CUDA, rồi CPU; PaddleOCR luôn chạy CPU), `VISION_MAX_BYTES` (16 MiB), `VISION_MAX_PIXELS` (40 triệu).
 
 ## Web backend và proxy
 
-Backend không giữ key Anthropic / OpenAI nào. Mỗi lượt chat trên web, backend kiểm tra phiên đăng nhập rồi gọi proxy qua HTTP bằng service token (`backend/mdm/tokens/web.token`, `devices.json` chỉ lưu hash trong `services`) kèm header `X-Auth-User` là tài khoản đang đăng nhập. Proxy tra bảng `users` để lấy phòng ban, áp policy, che, ghi audit, bỏ `X-Auth-User` rồi mới gửi lên provider. Tài khoản không tồn tại → 403, thiếu `X-Auth-User` → 401. Danh sách model do proxy quyết định: backend gọi `GET /internal/models` (chỉ service token, kèm `X-Auth-User`) rồi chuyển nguyên kết quả cho giao diện. Proxy đọc `network/proxy/models.json` và đánh dấu một model là dùng được khi bên đó có key tổ chức, phòng ban của tài khoản được gọi path chat của bên đó trong `policy.json`, và provider xác nhận model còn tồn tại. Key không rời proxy. Sửa `models.json` có hiệu lực ngay ở request kế tiếp. Phiên đăng nhập là token ký HMAC-SHA256 giống phiên console AWS (`backend/web/sessions.py`): cookie chứa tài khoản, hạn và chữ ký; backend không lưu phiên, chỉ giữ khoá ký `backend/secrets/session.key` (tự tạo lần đầu, quyền 600, không commit, chỉ mount vào backend). Khởi động lại backend không phải đăng nhập lại. Phiên hết hạn sau 24 giờ kể từ lúc đăng nhập (`WEB_SESSION_TTL_HOURS`), hoặc sớm hơn khi đăng xuất, đổi / đặt lại mật khẩu, đổi tên hoặc xoá tài khoản. Đổi khoá: `uv run python -m web.sessions rotate` (phiên cũ vẫn dùng được), đăng xuất tất cả: `uv run python -m web.sessions revoke-all`. Triển khai thật thì lấy khoá từ Secrets Manager / KMS thay cho file.
+Backend không giữ key Anthropic / OpenAI nào. Mỗi lượt chat trên web, backend kiểm tra phiên đăng nhập rồi gọi proxy qua HTTP bằng service token (`backend/mdm/tokens/web.token`, `devices.json` chỉ lưu hash trong `services`) kèm header `X-Auth-User` là tài khoản đang đăng nhập. Proxy tra `accounts.users` (Postgres, chỉ đọc) để lấy phòng ban, áp policy, che, ghi audit, bỏ `X-Auth-User` rồi mới gửi lên provider. Tài khoản không tồn tại → 403, thiếu `X-Auth-User` → 401. Danh sách model do proxy quyết định: backend gọi `GET /internal/models` (chỉ service token, kèm `X-Auth-User`) rồi chuyển nguyên kết quả cho giao diện. Proxy đọc `network/proxy/models.json` và đánh dấu một model là dùng được khi bên đó có key tổ chức, phòng ban của tài khoản được gọi path chat của bên đó trong `policy.json`, và provider xác nhận model còn tồn tại. Key không rời proxy. Sửa `models.json` có hiệu lực ngay ở request kế tiếp. Phiên đăng nhập là token ký HMAC-SHA256 giống phiên console AWS (`backend/web/sessions.py`): cookie chứa tài khoản, hạn và chữ ký; backend không lưu phiên, chỉ giữ khoá ký `backend/secrets/session.key` (tự tạo lần đầu, quyền 600, không commit, chỉ mount vào backend). Khởi động lại backend không phải đăng nhập lại. Phiên hết hạn sau 24 giờ kể từ lúc đăng nhập (`WEB_SESSION_TTL_HOURS`), hoặc sớm hơn khi đăng xuất, đổi / đặt lại mật khẩu, đổi tên hoặc xoá tài khoản. Đổi khoá: `uv run python -m web.sessions rotate` (phiên cũ vẫn dùng được), đăng xuất tất cả: `uv run python -m web.sessions revoke-all`. Triển khai thật thì lấy khoá từ Secrets Manager / KMS thay cho file.
 
 ### Lịch sử hội thoại
 
-Lịch sử chat web nằm trong `backend/history/chat.db` (SQLite, schema trong `backend/web/history.py`): mỗi tài khoản (`users.username`) có nhiều `conversations`, mỗi hội thoại có nhiều `messages`. File này tách khỏi `data/company.db` vì hai lý do: proxy dựng lại từ điển nhận diện mỗi khi `company.db` thay đổi, và `data/` được mount vào mọi laptop trong Docker Compose, còn lịch sử chỉ chủ hội thoại được xem.
+Lịch sử chat web nằm trong schema `chat` của Postgres (schema trong `backend/web/history.py`): mỗi tài khoản (`accounts.users.username`, khoá ngoại `ON UPDATE / DELETE CASCADE`) có nhiều `conversations`, mỗi hội thoại có nhiều `messages`. Chỉ role của backend đọc được schema này; proxy và laptop không thấy, vì lịch sử có câu hỏi gốc chưa che và chỉ chủ hội thoại được xem.
 
 Mỗi tin nhắn lưu hai bản: `original_content` (câu người dùng gõ, chưa che) và `masked_content` (đúng như proxy gửi lên provider). Giao diện và API `/api/conversations` trả bản gốc cho chính chủ hội thoại (người dùng thấy lại đúng câu mình gõ, tiêu đề hội thoại cũng lấy từ câu gốc); bản đã che không trả ra ngoài, chỉ để đối chiếu (bản gửi provider cũng có trong trace của proxy). Hội thoại tạo trước thay đổi này giữ tiêu đề đã che. Câu trả lời không được bỏ che nên hai bản của assistant giống nhau.
 
-Mỗi lượt chat, giao diện chỉ gửi câu hỏi mới và id hội thoại. Backend lấy lịch sử (bản gốc) từ `chat.db` rồi gửi cả hội thoại cho proxy; proxy che lại toàn bộ trong một lần nên placeholder của các câu cũ giữ đúng số như bản đã lưu. Với luồng chat của web, proxy gửi trước một event SSE `dept.masked` chứa câu hỏi cuối đã che; backend lưu câu hỏi (hai bản) rồi gửi cho giao diện event `dept.turn` (id hội thoại, tiêu đề, câu hỏi gốc), sau đó chuyển tiếp câu trả lời và lưu khi luồng kết thúc (`status`: `complete`, `stopped` khi người dùng bấm dừng, `error`). Lượt lỗi trước khi có chữ nào thì không lưu. Bị proxy chặn (403) thì không lưu gì.
+Mỗi lượt chat, giao diện chỉ gửi câu hỏi mới và id hội thoại. Backend lấy lịch sử (bản gốc) từ schema `chat` rồi gửi cả hội thoại cho proxy; proxy che lại toàn bộ trong một lần nên placeholder của các câu cũ giữ đúng số như bản đã lưu. Với luồng chat của web, proxy gửi trước một event SSE `dept.masked` chứa câu hỏi cuối đã che; backend lưu câu hỏi (hai bản) rồi gửi cho giao diện event `dept.turn` (id hội thoại, tiêu đề, câu hỏi gốc), sau đó chuyển tiếp câu trả lời và lưu khi luồng kết thúc (`status`: `complete`, `stopped` khi người dùng bấm dừng, `error`). Lượt lỗi trước khi có chữ nào thì không lưu. Bị proxy chặn (403) thì không lưu gì.
 
 ### Tệp đính kèm
 
@@ -201,9 +231,9 @@ Nút kẹp giấy trong ô soạn (hoặc kéo thả, dán) đính kèm tối đ
 
 Mỗi tệp đi kèm một khối chữ `Tệp đính kèm: <tên>` để proxy che cả tên tệp; câu hỏi nằm sau các tệp. Bảng `attachments` lưu tên và tệp gốc cùng tên đã che và nội dung chữ đã che. Ở các lượt sau, backend gửi lại cả tệp của các câu cũ (giống lịch sử chữ), nên hội thoại có nhiều ảnh / PDF sẽ làm request lớn dần và có thể vượt giới hạn của provider. `event: dept.masked` chứa mọi khối chữ đã che của câu hỏi cuối (`texts`) theo đúng thứ tự backend dựng.
 
-API (chỉ hội thoại của chính tài khoản, hội thoại của người khác trả 404): `GET /api/conversations`, `GET /api/conversations/<id>`, `DELETE /api/conversations/<id>`, `PUT /api/messages/<id>/bookmark`, `GET /api/attachments/<id>` (tệp chữ: bản đã che; ảnh / PDF: tệp gốc, đúng thứ đã gửi lên provider). Đổi tên tài khoản thì lịch sử đi theo; xoá tài khoản thì xoá luôn lịch sử. Chạy lại `data/seed.py` làm trống `chat.db`.
+API (chỉ hội thoại của chính tài khoản, hội thoại của người khác trả 404): `GET /api/conversations`, `GET /api/conversations/<id>`, `DELETE /api/conversations/<id>`, `PUT /api/messages/<id>/bookmark`, `GET /api/attachments/<id>` (tệp chữ: bản đã che; ảnh / PDF: tệp gốc, đúng thứ đã gửi lên provider). Đổi tên tài khoản thì lịch sử đi theo; xoá tài khoản thì xoá luôn lịch sử. Chạy lại `data/seed.py` làm trống lịch sử chat.
 
-`WEB_CHAT_RETENTION_DAYS` (mặc định `0` = giữ mãi): số ngày giữ hội thoại kể từ lần cập nhật cuối; backend xoá hội thoại quá hạn khi khởi động và mỗi giờ. Trong Docker Compose đặt bằng biến cùng tên trên máy host. `WEB_CHAT_DB` đổi đường dẫn file.
+`WEB_CHAT_RETENTION_DAYS` (mặc định `0` = giữ mãi): số ngày giữ hội thoại kể từ lần cập nhật cuối; backend xoá hội thoại quá hạn khi khởi động và mỗi giờ. Trong Docker Compose đặt bằng biến cùng tên trên máy host. Kết nối: `WEB_DATABASE_URL` hoặc `WEB_DATABASE_URL_FILE` (mặc định `backend/secrets/database.url`), `WEB_DB_POOL_SIZE` (10).
 
 ## Anthropic và OpenAI
 
@@ -267,11 +297,11 @@ Mọi cách viết của cùng một bản ghi đều về cùng một placehold
 
 ### Policy masking có version
 
-Toàn bộ policy masking (policy phòng ban + ngưỡng trong `policy.json`, và ba file rule `regex.json`, `names.json`, `dictionary.json`) là **một bộ có version**, lưu trong SQLite `network/policy/policy.db` (`PROXY_POLICY_DB`, `proxy/policy_store.py`). Mọi lớp che của proxy (dictionary, regex, ứng viên tên, NER, OCR / VLM trên ảnh) dùng chung bộ này, và mỗi request dùng đúng một version từ đầu tới cuối (chữ và ảnh không bao giờ lệch nhau). Version được ghi vào audit log (`policy_version`) và trace (span `policy`, mục "Policy áp dụng").
+Toàn bộ policy masking (policy phòng ban + ngưỡng trong `policy.json`, và ba file rule `regex.json`, `names.json`, `dictionary.json`) là **một bộ có version**, lưu trong Postgres, schema `policy` (`proxy/policy_store.py`; chỉ role của proxy đọc / ghi được). Mọi lớp che của proxy (dictionary, regex, ứng viên tên, NER, OCR / VLM trên ảnh) dùng chung bộ này, và mỗi request dùng đúng một version từ đầu tới cuối (chữ và ảnh không bao giờ lệch nhau). Version được ghi vào audit log (`policy_version`) và trace (span `policy`, mục "Policy áp dụng").
 
 - Proxy nạp version đang kích hoạt lúc khởi động và giữ trong RAM; kho trống thì tự import `proxy/policy.json` + `proxy/rules/` thành v1. Không nạp được thì proxy không chạy.
-- Version đã ghi không sửa, không xoá được. Muốn đổi thì tạo version mới rồi kích hoạt; kích hoạt có hiệu lực trong vài giây, không cần khởi động lại. Chỉ bộ hợp lệ mới ghi / kích hoạt được.
-- Version đang kích hoạt bị hỏng (ví dụ sửa tay vào DB) thì mọi request bị chặn (500), không dùng tạm bản cũ.
+- Version đã ghi không sửa, không xoá được (trigger chặn UPDATE / DELETE / TRUNCATE). Muốn đổi thì tạo version mới rồi kích hoạt; kích hoạt có hiệu lực trong khoảng 2 giây, không cần khởi động lại. Chỉ bộ hợp lệ mới ghi / kích hoạt được.
+- Version đang kích hoạt bị hỏng (ví dụ sửa tay vào DB) hoặc Postgres không kết nối được thì mọi request bị chặn (500), không dùng tạm bản cũ.
 - Sửa file trong `proxy/rules/` hay `proxy/policy.json` **chưa có hiệu lực** cho tới khi import:
 
 ```sh
@@ -367,7 +397,7 @@ Giới hạn: firewall không giải mã HTTPS, chỉ thấy tên miền trong `
 
 ## Audit log
 
-Mỗi request một dòng JSON trong `network/logs/audit.jsonl`: thời gian, nguồn (`source`: `device` cho laptop, `web` cho giao diện), tài khoản (`username`: với laptop tra bảng `users` theo `device_id` của máy gửi, vì laptop không đăng nhập; với web là tài khoản đang đăng nhập do backend gửi kèm), máy (`device_id`, `null` với web), hội thoại (`conversation_id`: id trong lịch sử chat web, `null` với laptop), người, phòng ban, bên (`provider`: `anthropic` / `openai`), model, `masked` (nhãn → số lần che), `unscanned_files` (số ảnh / PDF / tệp gửi nguyên văn mà proxy chưa quét được, cả trong lịch sử), `images` (khi bật quét ảnh: kết quả và số lần gọi OCR / VLM, không có chữ đọc được), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected` / `cancelled`) và lý do. Log không chứa token, và không chứa giá trị gốc nào ngoài các nhãn mà policy của phòng đó cho gửi nguyên văn (`allow_labels`, ví dụ tên khách với phòng Sale).
+Mỗi request một dòng JSON trong `network/logs/audit.jsonl`: thời gian, nguồn (`source`: `device` cho laptop, `web` cho giao diện), tài khoản (`username`: với laptop tra `accounts.users` theo `device_id` của máy gửi, vì laptop không đăng nhập; với web là tài khoản đang đăng nhập do backend gửi kèm), máy (`device_id`, `null` với web), hội thoại (`conversation_id`: id trong lịch sử chat web, `null` với laptop), người, phòng ban, bên (`provider`: `anthropic` / `openai`), model, `masked` (nhãn → số lần che), `unscanned_files` (số ảnh / PDF / tệp gửi nguyên văn mà proxy chưa quét được, cả trong lịch sử), `images` (khi bật quét ảnh: kết quả và số lần gọi OCR / VLM, không có chữ đọc được), `allowed_unmasked` (nhãn phát hiện nhưng policy cho qua), `prompt_preview` (300 ký tự đầu, **bản đã che**), kết quả (`forwarded` / `dry_run` / `rejected` / `cancelled`) và lý do. Log không chứa token, và không chứa giá trị gốc nào ngoài các nhãn mà policy của phòng đó cho gửi nguyên văn (`allow_labels`, ví dụ tên khách với phòng Sale).
 
 ## Trace request (trang Traces)
 

@@ -3,8 +3,11 @@ name = "pii-proxy"
 version = "0.1.0"
 description = "Reverse proxy che dữ liệu nhạy cảm (Việt + Nhật) trước khi gửi lên Anthropic / OpenAI, và firewall chặn trang web của laptop"
 requires-python = ">=3.10"
-# Chỉ dùng thư viện chuẩn.
-dependencies = []
+# Proxy chỉ cần psycopg (Postgres: kho policy, đọc accounts.users); firewall chỉ dùng thư viện chuẩn.
+dependencies = [
+    "psycopg-pool>=3.2",
+    "psycopg[binary]>=3.2",
+]
 
 [project.scripts]
 proxy = "proxy.reverse_proxy:main"

@@ -4,8 +4,9 @@
     cd network && uv run proxy     # key tổ chức trong network/.env; thiếu key bên nào -> bên đó DRY-RUN
 
 Proxy là service riêng (thư mục network/), khởi tạo độc lập với backend (web API) và frontend.
-Proxy chỉ đọc dữ liệu của backend: data/ (từ điển che + bảng users) và mdm/devices.json,
-đường dẫn đặt bằng PROXY_DATA_DIR / PROXY_DEVICES_FILE (mặc định ../backend/...).
+Proxy chỉ đọc dữ liệu của backend: data/ (từ điển che) và mdm/devices.json, đường dẫn đặt bằng
+PROXY_DATA_DIR / PROXY_DEVICES_FILE (mặc định ../backend/...), và bảng accounts.users trong Postgres (chỉ SELECT,
+database.py; role của proxy không đọc được lịch sử chat).
 
 Đích được chọn theo path:
     /v1/...          -> Anthropic  (ANTHROPIC_BASE_URL / base_url của SDK anthropic = gốc proxy)
@@ -15,9 +16,9 @@ Phải tách prefix vì hai API trùng path (/v1/models).
 Luồng xử lý mỗi request:
   1. Xác thực qua x-api-key hoặc Authorization: Bearer, một trong hai kiểu:
      - device token (MDM cấp cho laptop): phòng ban lấy từ mdm/devices.json, tài khoản từ
-       bảng users theo device_id. Máy bị MDM thu hồi (status != active) bị từ chối.
+       accounts.users theo device_id. Máy bị MDM thu hồi (status != active) bị từ chối.
      - service token của web backend (mdm/devices.json "services") kèm X-Auth-User = tài khoản
-       đã đăng nhập trên web: phòng ban lấy từ bảng users. X-Conversation-Id (id hội thoại trong
+       đã đăng nhập trên web: phòng ban lấy từ accounts.users. X-Conversation-Id (id hội thoại trong
        lịch sử chat web) chỉ được ghi vào audit / trace; cả hai header không gửi lên provider.
      Token OAuth của gói Claude cá nhân (sk-ant-oat...), API key riêng của Anthropic
      (sk-ant-api...) hoặc của OpenAI (sk-...) bị từ chối.
@@ -44,10 +45,10 @@ chat của bên đó, và provider xác nhận model còn dùng được. Key kh
 GET /internal/traces[/<request_id>] (service token, X-Auth-User là admin) trả trace cho trang Traces của web.
 GET /internal/policy[?version=N] (admin) trả bộ policy masking (policy_store.py, có version) cho trang Policy;
 GET /internal/departments (service token) trả danh sách phòng ban của version đang kích hoạt.
-Policy phòng ban và mọi rule che (policy.json, regex / names / dictionary.json) nằm trong kho policy_store (SQLite):
+Policy phòng ban và mọi rule che (policy.json, regex / names / dictionary.json) nằm trong kho policy_store (schema policy, Postgres):
 nạp lúc khởi động, giữ trong RAM, mỗi request dùng đúng một version cho mọi lớp (chữ lẫn ảnh) và ghi version vào
 audit / trace.
-Chỉ dùng thư viện chuẩn.
+Ngoài thư viện chuẩn chỉ dùng psycopg (Postgres).
 """
 import hashlib
 import json
@@ -101,13 +102,14 @@ load_env_file(ENV_FILE)
 # trong .env bị bỏ qua, ví dụ NER luôn tắt khi chạy local.
 import images  # noqa: E402
 import traces  # noqa: E402
+import database  # noqa: E402
 from detector import Detector, MaskSession  # noqa: E402
 from policy_store import PolicyStore  # noqa: E402
 from rules_loader import DETECTION_DEFAULTS  # noqa: E402
 
 MODELS_FILE = ROOT / "proxy" / "models.json"  # model của web, mức effort; đọc lại mỗi request
 DATA_DIR = Path(os.environ.get("PROXY_DATA_DIR", BACKEND / "data"))  # catalog, company.db, CSV (chỉ đọc)
-DB_FILE = DATA_DIR / "company.db"  # bảng users: phòng ban của tài khoản, tài khoản của từng máy
+DB = database.DB  # Postgres: schema policy (ghi) + accounts.users (chỉ đọc: phòng ban, quyền, tài khoản của máy)
 DEVICES_FILE = Path(os.environ.get("PROXY_DEVICES_FILE", BACKEND / "mdm" / "devices.json"))
 AUDIT_LOG = Path(os.environ.get("PROXY_AUDIT_LOG", ROOT / "logs" / "audit.jsonl"))
 
@@ -174,14 +176,14 @@ def stop_provider_on_disconnect(client, provider_socket):
 HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding",
        "accept-encoding", "te", "upgrade", "proxy-connection"}
 CREDS = {"authorization", "x-api-key", "openai-organization", "openai-project", "x-auth-user", "x-conversation-id"}
-# Id hội thoại web (chat.db của backend) trong X-Conversation-Id: trace gom phiên theo id này.
+# Id hội thoại web (chat.conversations của backend) trong X-Conversation-Id: trace gom phiên theo id này.
 CONVERSATION_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 # Path chat mà web backend gọi cho từng bên; phòng ban không được gọi path này thì model của bên đó bị tắt.
 WEB_CHAT_PATHS = {"anthropic": "/v1/messages", "openai": "/openai/v1/responses"}
 TRACE_ROUTE = re.compile(r"/internal/traces(?:/([0-9a-f]{12}|sessions|export))?")
 INTERNAL_ROUTES = {"/internal/models", "/internal/policy", "/internal/departments"}
 
-POLICY = PolicyStore()  # PROXY_POLICY_DB, mặc định network/policy/policy.db
+POLICY = PolicyStore(DB)  # schema policy trong Postgres (PROXY_DATABASE_URL / secrets/database.url)
 DETECTOR = Detector(DATA_DIR, source=POLICY)
 
 
@@ -237,25 +239,30 @@ def audit(entry: dict) -> dict:
     return entry
 
 
-def user_row(column: str, value: str) -> sqlite3.Row | None:
-    """Một dòng bảng users theo username hoặc device_id. None nếu không có, hoặc chưa seed / chưa có bảng."""
+class AccountsUnavailable(Exception):
+    """Không đọc được accounts.users (Postgres lỗi / chưa dựng)."""
+
+
+def user_row(column: str, value: str) -> dict | None:
+    """Một dòng accounts.users theo username hoặc device_id, None nếu không có. Postgres lỗi -> AccountsUnavailable
+    (không coi là "không có tài khoản")."""
     assert column in ("username", "device_id")
     try:
-        con = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True)
-        con.row_factory = sqlite3.Row
-        try:
-            return con.execute(f"SELECT username, full_name, department, role FROM users WHERE {column} = ?",
-                               (value,)).fetchone()
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return None
+        with DB.connect() as con:
+            return con.execute(f"SELECT username, full_name, department, role FROM accounts.users "
+                               f"WHERE {column} = %s LIMIT 1", (value,)).fetchone()
+    except (database.Error, RuntimeError) as error:
+        print(f"[proxy] không đọc được accounts.users: {error}", flush=True)
+        raise AccountsUnavailable from error
 
 
 def account_for(device_id: str) -> str | None:
-    """Tài khoản (bảng users) gắn với máy này. Laptop xác thực bằng device token chứ không đăng nhập,
-    nên đây là cách audit log biết prompt do tài khoản nào gửi."""
-    row = user_row("device_id", device_id)
+    """Tài khoản (accounts.users) gắn với máy này. Laptop xác thực bằng device token chứ không đăng nhập,
+    nên đây là cách audit log biết prompt do tài khoản nào gửi. Chỉ để ghi log: lỗi DB thì None."""
+    try:
+        row = user_row("device_id", device_id)
+    except AccountsUnavailable:
+        return None
     return row["username"] if row else None
 
 
@@ -524,7 +531,10 @@ class Handler(BaseHTTPRequestHandler):
         username = (self.headers.get("x-auth-user") or "").strip()
         if not username:
             return None, 401, "Thiếu X-Auth-User: web backend phải gửi tài khoản đã đăng nhập"
-        row = user_row("username", username)
+        try:
+            row = user_row("username", username)
+        except AccountsUnavailable:
+            return None, 503, "Không đọc được tài khoản web (Postgres)"
         if row is None:
             return None, 403, f"Tài khoản {username} không tồn tại"
         conversation = (self.headers.get("x-conversation-id") or "").strip()
@@ -646,7 +656,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_traces(self, path: str, username: str):
         """Trace của mọi request qua proxy: chỉ tài khoản admin (kiểm tra lại ở đây, không chỉ ở backend)."""
-        row = user_row("username", username)
+        try:
+            row = user_row("username", username)
+        except AccountsUnavailable:
+            return self.reply_json(503, {"error": "serviceUnavailable"})
         if row is None or row["role"] != "admin":
             return self.reply_json(403, {"error": "forbidden"})
         target = TRACE_ROUTE.fullmatch(path)[1]
@@ -678,7 +691,10 @@ class Handler(BaseHTTPRequestHandler):
     def handle_policy(self, username: str):
         """Bộ policy masking cho trang Policy (chỉ admin: dictionary.json có thể chứa từ khoá nhạy cảm). ?version=N
         xem một version cũ; mặc định version đang kích hoạt. Kèm danh sách version và lịch sử kích hoạt."""
-        row = user_row("username", username)
+        try:
+            row = user_row("username", username)
+        except AccountsUnavailable:
+            return self.reply_json(503, {"error": "serviceUnavailable"})
         if row is None or row["role"] != "admin":
             return self.reply_json(403, {"error": "forbidden"})
         raw = parse_qs(urlsplit(self.path).query).get("version", [None])[-1]
@@ -691,7 +707,7 @@ class Handler(BaseHTTPRequestHandler):
                 loaded = DETECTOR.snapshot().version  # version proxy đang dùng (đã nạp vào RAM)
             except ValueError:
                 loaded = None
-        except (ValueError, sqlite3.Error) as error:
+        except (ValueError, RuntimeError, database.Error) as error:
             print(f"[proxy] /internal/policy: {error}", flush=True)
             return self.reply_json(503, {"error": "serviceUnavailable"})
         if item is None:
@@ -977,11 +993,12 @@ def load_policy() -> None:
         created = POLICY.bootstrap()
         snapshot = DETECTOR.snapshot()
         DETECTOR.dictionary(snapshot)
-    except (ValueError, OSError, sqlite3.Error) as error:
-        sys.exit(f"[proxy] không nạp được policy masking ({POLICY.path}): {error}")
+        where = POLICY.describe()
+    except (ValueError, OSError, RuntimeError, database.Error) as error:
+        sys.exit(f"[proxy] không nạp được policy masking (Postgres, schema policy): {error}")
     if created:
         print(f"[proxy] kho policy trống: đã nạp policy.json + rules/ thành v{created}", flush=True)
-    print(f"[proxy] policy masking v{snapshot.version} ({snapshot.sha256[:12]}) từ {POLICY.path}", flush=True)
+    print(f"[proxy] policy masking v{snapshot.version} ({snapshot.sha256[:12]}) từ {where}", flush=True)
 
 
 def main():

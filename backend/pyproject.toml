@@ -3,10 +3,13 @@ name = "pii-detection"
 version = "0.1.0"
 description = "Backend: web API (đăng nhập, quản lý người dùng, chat qua proxy), dữ liệu mẫu, MDM giả lập, laptop giả lập"
 requires-python = ">=3.10"
-# web/app.py, seed, enroll chỉ dùng thư viện chuẩn; hai SDK dưới đây chỉ client/chat.py (laptop giả lập) cần.
+# web/app.py và seed dùng psycopg (Postgres: tài khoản, lịch sử chat), enroll chỉ dùng thư viện chuẩn; hai SDK
+# anthropic / openai chỉ client/chat.py (laptop giả lập) cần.
 dependencies = [
     "anthropic>=2.17",
     "openai>=3.63",
+    "psycopg-pool>=3.2",
+    "psycopg[binary]>=3.2",
 ]
 
 [project.scripts]

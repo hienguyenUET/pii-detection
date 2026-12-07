@@ -7,7 +7,7 @@ Cookie dept_session = v1.<payload>.<chữ ký>, payload (base64url, JSON):
     i    id phiên (ngẫu nhiên), dùng khi đăng xuất
     iat  lúc đăng nhập, exp = iat + WEB_SESSION_TTL_HOURS (24) giờ; không gia hạn khi dùng
 Backend không lưu phiên nào: khởi động lại hay chạy nhiều backend dùng chung khoá thì phiên vẫn còn.
-Thu hồi sớm (bảng trong history/chat.db, xem history.py): đăng xuất chặn đúng id phiên đến khi hết hạn;
+Thu hồi sớm (bảng trong schema chat của Postgres, xem history.py): đăng xuất chặn đúng id phiên đến khi hết hạn;
 đổi tên / xoá tài khoản chặn mọi token của username đó phát hành trước thời điểm ấy (như "Revoke active
 sessions" của IAM role, điều kiện aws:TokenIssueTime).
 

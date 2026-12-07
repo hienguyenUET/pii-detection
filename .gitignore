@@ -5,8 +5,10 @@ backend/mdm/devices.json
 
 # Lịch sử chat web: chứa câu hỏi gốc chưa che - không bao giờ commit
 backend/history/
-# Khoá ký phiên đăng nhập web: có nó là tạo được phiên cho mọi tài khoản - không bao giờ commit
+# Khoá ký phiên đăng nhập web + chuỗi kết nối Postgres (mật khẩu role) của từng service - không bao giờ commit
 backend/secrets/
+network/secrets/
+db/secrets/
 
 # Key / cấu hình local - không bao giờ commit
 .env
@@ -16,7 +18,7 @@ backend/secrets/
 # Sinh ra khi chạy
 network/logs/*.jsonl
 network/logs/traces.db*
-# Kho policy masking (SQLite, có version): dữ liệu chạy, nguồn là network/proxy/policy.json + rules/
+# Kho policy masking SQLite cũ (giờ nằm trong Postgres, chuyển bằng policy_store.py import-sqlite)
 network/policy/
 __pycache__/
 *.pyc

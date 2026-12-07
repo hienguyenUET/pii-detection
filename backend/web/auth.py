@@ -1,9 +1,8 @@
-"""Tài khoản đăng nhập web: bảng `users` trong data/company.db, tạo bởi data/seed.py.
+"""Tài khoản đăng nhập web: bảng accounts.users trong Postgres (web/database.py), tạo bởi data/seed.py.
 
 Mật khẩu chỉ lưu dạng PBKDF2-SHA256 với salt riêng từng người, không bao giờ lưu nguyên văn.
-Bảng này không nằm trong data/catalog.json nên detector không đọc, và client/chat.py chặn
-/sql đọc bảng này để hash mật khẩu không bị gửi lên AI.
-Chỉ dùng thư viện chuẩn.
+Bảng không nằm trong data/company.db (file được mount vào mọi laptop cho /sql) nên laptop không thấy hash;
+role của proxy chỉ được SELECT (phòng ban, quyền admin, tài khoản của laptop). Phần băm mật khẩu chỉ dùng thư viện chuẩn.
 """
 import hashlib
 import hmac
@@ -12,14 +11,17 @@ import secrets
 ITERATIONS = 600_000
 ROLES = ("user", "admin")
 
-USERS_SCHEMA = """CREATE TABLE users (
+USERS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS accounts.users (
     username      TEXT PRIMARY KEY,
     password_hash TEXT NOT NULL,
     role          TEXT NOT NULL CHECK (role IN ('user', 'admin')),
-    department    TEXT NOT NULL,   -- trùng khoá phòng ban trong network/proxy/policy.json
+    department    TEXT NOT NULL,   -- trùng khoá phòng ban của policy masking đang kích hoạt (proxy)
     full_name     TEXT NOT NULL,
     device_id     TEXT             -- laptop MDM của người đó (mdm/devices.json)
-)"""
+);
+CREATE INDEX IF NOT EXISTS users_by_device ON accounts.users (device_id);
+"""
 
 
 def hash_password(password: str, iterations: int = ITERATIONS) -> str:

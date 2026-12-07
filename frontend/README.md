@@ -15,7 +15,7 @@ npm run dev
 
 Mở URL Vite in ra. Vite chuyển `/api` tới web backend `http://127.0.0.1:8000` mặc định. Nếu đổi cổng, đặt `DEPT_PROXY_URL` khi chạy Vite. Bản build (`npm run build`) được phục vụ bằng nginx trong `Dockerfile`; `nginx.conf` chuyển `/api` tới service `backend`. Chạy cả hệ thống bằng `docker compose up -d` ở thư mục gốc rồi mở http://127.0.0.1:3000.
 
-Web xác thực bằng bảng `users` trong `backend/data/company.db`. Chat dùng phòng ban của tài khoản để áp dụng policy, che dữ liệu và ghi audit. Tài khoản tạo trên web có thể chat ngay và không tự cấp thiết bị MDM. Quản trị viên có thể đổi tên đăng nhập, tên hiển thị, phòng ban và quyền, đặt lại mật khẩu hoặc xoá tài khoản. Đổi tên đăng nhập, đặt lại mật khẩu và xoá tài khoản kết thúc các phiên của người đó. Cơ sở dữ liệu phải có quyền ghi để quản lý người dùng.
+Web xác thực bằng bảng `accounts.users` trong Postgres (database `dept`, xem README gốc). Chat dùng phòng ban của tài khoản để áp dụng policy, che dữ liệu và ghi audit. Tài khoản tạo trên web có thể chat ngay và không tự cấp thiết bị MDM. Quản trị viên có thể đổi tên đăng nhập, tên hiển thị, phòng ban và quyền, đặt lại mật khẩu hoặc xoá tài khoản. Đổi tên đăng nhập, đặt lại mật khẩu và xoá tài khoản kết thúc các phiên của người đó.
 
 Sau khi đăng nhập, frontend gọi `GET /api/models`. BFF chuyển nguyên danh sách do proxy trả về: proxy giữ key tổ chức trong `network/.env` và tự quyết định model nào dùng được với phòng ban của tài khoản. Frontend chỉ nhận thông tin model và cờ `available`. `PROXY_DRY_RUN=1` dùng danh sách local của provider đã cấu hình, nên có thể dùng giá trị `demo-only` để thử luồng OpenAI. Để gọi API thật, cấu hình key tổ chức trong `network/.env` rồi chạy lại proxy.
 

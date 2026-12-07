@@ -1,4 +1,4 @@
-"""Kiểm tra API web qua HTTP trên database tạm; không gọi nhà cung cấp thật.
+"""Kiểm tra API web qua HTTP trên database Postgres tạm (db/setup.py, xoá khi xong); không gọi nhà cung cấp thật.
 
 Chạy proxy (network/) và web backend thành hai server riêng nói chuyện qua HTTP, đúng như khi triển khai.
 """
@@ -22,16 +22,19 @@ from select import select
 from unittest.mock import patch
 from urllib.parse import quote
 
+import psycopg
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'network'))
 from proxy import reverse_proxy as proxy  # noqa: E402
 import detector  # noqa: E402  (module proxy dùng: reverse_proxy thêm network/proxy vào sys.path)
 import images  # noqa: E402
 from ner_client import NerClient  # noqa: E402
 from policy_store import PolicyStore  # noqa: E402
+from proxy.pg_test import temporary_database  # noqa: E402
 from vision_client import VisionClient  # noqa: E402
 from web import app as web  # noqa: E402
-from web import history, sessions  # noqa: E402
-from web.auth import USERS_SCHEMA, hash_password  # noqa: E402
+from web import database, history, sessions  # noqa: E402
+from web.auth import hash_password  # noqa: E402
 
 SERVICE_TOKEN = 'svc-web-test'
 PNG = b'\x89PNG\r\n\x1a\n' + b'\x00fake-image'
@@ -143,17 +146,25 @@ class WebTests(unittest.TestCase):
         resources = ExitStack()
         cls.addClassCleanup(resources.close)
         cls.tmp = Path(resources.enter_context(tempfile.TemporaryDirectory()))
-        cls.db = cls.tmp / 'company.db'
+        # Postgres tạm: backend (accounts + chat) và proxy (policy, chỉ đọc accounts) dùng role riêng như thật.
+        cls.urls = resources.enter_context(temporary_database())
+        cls.database = database.Database(cls.urls['backend']).open()
+        resources.callback(cls.database.close)
+        resources.enter_context(patch.object(database, '_database', cls.database))
+        with cls.database.connect() as con:
+            database.ensure_schema(con)
+        cls.proxy_db = proxy.database.Database(cls.urls['proxy']).open()
+        resources.callback(cls.proxy_db.close)
         cls.inventory = cls.tmp / 'inventory.json'  # khác file devices.json của test laptop
         cls.inventory.write_text(json.dumps({'devices': [], 'services': [
             {'service_id': 'web', 'token_sha256': hashlib.sha256(SERVICE_TOKEN.encode()).hexdigest()}]}))
         token_file = cls.tmp / 'web.token'
         token_file.write_text(SERVICE_TOKEN + '\n')
-        resources.enter_context(patch.multiple(proxy, DB_FILE=cls.db, AUDIT_LOG=cls.tmp / 'audit.jsonl',
+        resources.enter_context(patch.multiple(proxy, DB=cls.proxy_db, AUDIT_LOG=cls.tmp / 'audit.jsonl',
                                                DEVICES_FILE=cls.inventory))
         resources.enter_context(patch.object(proxy.traces, 'TRACE_DB', cls.tmp / 'traces.db'))
         # Kho policy tạm (v1 = proxy/policy.json + proxy/rules/), không đụng network/policy/policy.db.
-        cls.store = PolicyStore(cls.tmp / 'policy.db')
+        cls.store = PolicyStore(cls.proxy_db)
         cls.store.bootstrap()
         # Policy thật hiện không chặn nhãn nào; test chặn theo nhãn cần một phòng có block_labels: HR chặn thẻ,
         # tài khoản, giá trị hợp đồng (như bản trước), các khoá khác giữ nguyên.
@@ -168,10 +179,8 @@ class WebTests(unittest.TestCase):
         resources.enter_context(patch.object(images, 'VISION', VisionClient(None)))
         cls.vision = cls.start_server(resources, Vision)
         cls.proxy_server = cls.start_server(resources, proxy.Handler)
-        resources.enter_context(patch.multiple(web, DB_FILE=cls.db, SERVICE_TOKEN_FILE=token_file,
+        resources.enter_context(patch.multiple(web, SERVICE_TOKEN_FILE=token_file,
                                                PROXY_URL=f'http://127.0.0.1:{cls.proxy_server.server_port}'))
-        cls.chat_db = cls.tmp / 'chat.db'
-        resources.enter_context(patch.object(history, 'CHAT_DB', cls.chat_db))
         cls.key_file = cls.tmp / 'secrets' / 'session.key'  # tạo ở lần đăng nhập đầu, không đụng backend/secrets/
         resources.enter_context(patch.object(web, 'KEYRING', sessions.Keyring(cls.key_file)))
         cls.server = cls.start_server(resources, web.Handler)
@@ -206,15 +215,13 @@ class WebTests(unittest.TestCase):
         return server
 
     def setUp(self):
-        with closing(sqlite3.connect(self.db)) as con, con:
-            con.execute('DROP TABLE IF EXISTS users')
-            con.execute(USERS_SCHEMA)
-            con.executemany('INSERT INTO users VALUES (?, ?, ?, ?, ?, ?)', [
+        with self.database.connect() as con:  # lịch sử chat theo tài khoản (CASCADE)
+            con.execute('TRUNCATE accounts.users, chat.revoked_sessions, chat.session_epochs CASCADE')
+            con.cursor().executemany('INSERT INTO accounts.users (username, password_hash, role, department, '
+                                     'full_name, device_id) VALUES (%s, %s, %s, %s, %s, %s)', [
                 ('it1', self.password_hash, 'admin', 'IT', 'Quản trị', None),
                 ('hr1', self.password_hash, 'user', 'HR', 'Nhân viên', None),
             ])
-        self.chat_db.unlink(missing_ok=True)
-        history.ensure(self.chat_db)
         self.upstream.fail_stream = False
         self.vision.ocr, self.vision.vlm, self.vision.calls, self.vision.redactions = {}, {}, [], []
         self.vision.resize, self.vision.resizes = {}, []
@@ -265,8 +272,10 @@ class WebTests(unittest.TestCase):
         return next(event['payload'] for event in events if 'payload' in event)
 
     def stored(self, query, *args):
-        with closing(sqlite3.connect(self.chat_db)) as db:
-            return db.execute(query, args).fetchall()
+        """Truy vấn schema chat (tên bảng không cần tiền tố), trả list tuple."""
+        with self.database.connect() as db:
+            db.execute('SET LOCAL search_path TO chat')
+            return [tuple(row.values()) for row in db.execute(query, args or None)]
 
     def test_admin_guard_and_csrf(self):
         self.assertEqual(self.request('GET', '/api/users')[0], 401)
@@ -294,8 +303,9 @@ class WebTests(unittest.TestCase):
         token = cookie.split('=', 1)[1]
         self.assertEqual(token.split('.')[0], 'v1')
         self.assertEqual(stat.S_IMODE(self.key_file.stat().st_mode), 0o600)
-        # Backend không lưu phiên: chat.db không có token, backend khởi động lại (handler mới) vẫn nhận.
-        self.assertNotIn(token.encode(), self.chat_db.read_bytes())
+        # Backend không lưu phiên: đăng nhập không ghi gì vào DB, backend khởi động lại (handler mới) vẫn nhận.
+        self.assertEqual(self.stored('SELECT (SELECT count(*) FROM revoked_sessions) + '
+                                     '(SELECT count(*) FROM session_epochs)'), [(0,)])
         with ExitStack() as resources:
             self.assertEqual(self.session(cookie, self.start_server(resources, web.Handler)), (200, 'hr1'))
         # Sửa payload (đổi username) hoặc chữ ký: không dùng được.
@@ -535,7 +545,7 @@ class WebTests(unittest.TestCase):
 
     def test_broken_policy_store_blocks_requests(self):
         cookie = self.login('hr1')
-        with patch.object(proxy.DETECTOR, 'source', PolicyStore(self.tmp / 'missing' / 'policy.db')):
+        with patch.object(proxy.DETECTOR, 'source', PolicyStore(proxy.database.Database('postgresql://127.0.0.1:1/none'))):
             # Web: không biết model nào dùng được -> 503, không chat.
             self.assertEqual(self.request('GET', '/api/models', cookie=cookie)[0], 503)
             # Gọi thẳng proxy: request bị chặn, có audit, không gửi gì lên provider.
@@ -873,14 +883,35 @@ class WebTests(unittest.TestCase):
         self.assertEqual(len(answers), 2)
         self.assertTrue(all(text.startswith('[DRY-RUN]') for text, in answers))
 
+    def test_postgres_roles_nul_and_outage(self):
+        # Proxy chỉ đọc accounts, không đọc / ghi được lịch sử chat (câu hỏi gốc chưa che).
+        with psycopg.connect(self.urls['proxy']) as con:
+            self.assertEqual(con.execute('SELECT count(*) FROM accounts.users').fetchone(), (2,))
+        for statement in ('SELECT * FROM chat.messages', "UPDATE accounts.users SET role = 'admin'"):
+            with self.subTest(statement=statement), psycopg.connect(self.urls['proxy']) as con, \
+                    self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                con.execute(statement)
+        # Postgres không lưu được ký tự NUL trong TEXT: từ chối ngay ở đầu vào, không thành lỗi 500.
+        cookie = self.login('hr1')
+        self.assertEqual(self.chat(cookie, {'model': 'gpt-5.5', 'content': 'a\x00b'})[0], 400)
+        self.assertEqual(self.request('POST', '/api/login', {'username': 'hr1\x00', 'password': 'x'})[0], 400)
+        # Proxy không đọc được tài khoản -> 503 (fail closed), không coi là "không có tài khoản".
+        with patch.object(proxy, 'DB', proxy.database.Database('postgresql://127.0.0.1:1/none')):
+            con = http.client.HTTPConnection('127.0.0.1', self.proxy_server.server_port, timeout=10)
+            con.request('POST', '/openai/v1/responses', json.dumps({'model': 'gpt-5.5', 'input': 'Xin chào'}),
+                        {'Authorization': f'Bearer {SERVICE_TOKEN}', 'X-Auth-User': 'hr1',
+                         'Content-Type': 'application/json'})
+            self.assertEqual(con.getresponse().status, 503)
+            con.close()
+
     def test_retention_removes_only_old_conversations(self):
         cookie = self.login('hr1')
         self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Mới'})
         self.chat(cookie, {'model': 'gpt-5.5', 'content': 'Cũ'})
-        with closing(sqlite3.connect(self.chat_db)) as db, db:
-            db.execute("UPDATE conversations SET updated_at = 0 WHERE title = 'Cũ'")
-        self.assertEqual(history.purge(self.chat_db, 0), 0)
-        self.assertEqual(history.purge(self.chat_db, 30), 1)
+        with self.database.connect() as db:
+            db.execute("UPDATE chat.conversations SET updated_at = 0 WHERE title = 'Cũ'")
+            self.assertEqual(history.purge(db, 0), 0)
+            self.assertEqual(history.purge(db, 30), 1)
         self.assertEqual(self.stored('SELECT title FROM conversations'), [('Mới',)])
 
     def test_legacy_mdm_request_still_requires_device_token(self):

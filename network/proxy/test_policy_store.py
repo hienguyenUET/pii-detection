@@ -1,4 +1,5 @@
-"""Test kho policy masking có version (proxy/policy_store.py) trên DB tạm, không đụng network/policy/policy.db.
+"""Test kho policy masking có version (proxy/policy_store.py) trên database Postgres tạm (proxy/pg_test.py),
+không đụng database thật.
 
 Chạy từ network/: uv run python -m unittest proxy.test_policy_store
 """
@@ -7,12 +8,16 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from proxy import detector, policy_store
+import psycopg
+
+from proxy import database, detector, policy_store
 from proxy.detector import Detector
 from proxy.ner_client import NerClient
+from proxy.pg_test import temporary_database
 from proxy.policy_store import PolicyStore, main
 
 CATALOG = {"customers": {"key": "customer_id", "columns": {"full_name": "CUSTOMER_NAME"}}}
@@ -21,16 +26,20 @@ CATALOG = {"customers": {"key": "customer_id", "columns": {"full_name": "CUSTOME
 class PolicyStoreTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.saved_ner, detector.NER = detector.NER, NerClient(None)
-
-    @classmethod
-    def tearDownClass(cls):
-        detector.NER = cls.saved_ner
+        resources = ExitStack()
+        cls.addClassCleanup(resources.close)
+        resources.enter_context(patch.object(detector, "NER", NerClient(None)))
+        cls.urls = resources.enter_context(temporary_database())
+        cls.db = database.Database(cls.urls["proxy"]).open()
+        resources.callback(cls.db.close)
 
     def setUp(self):
+        # Mỗi test một kho trống: xoá bảng (trigger chỉ chặn UPDATE / DELETE / TRUNCATE từng dòng, không chặn DROP).
+        with self.db.connect() as con:
+            con.execute("DROP TABLE IF EXISTS policy.policy_events, policy.policy_state, policy.policy_versions")
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
-        self.store = PolicyStore(root / "policy.db")
+        self.store = PolicyStore(self.db)
         self.data = root / "data"
         self.data.mkdir()
         (self.data / "catalog.json").write_text(json.dumps(CATALOG), encoding="utf-8")
@@ -105,13 +114,17 @@ class PolicyStoreTest(unittest.TestCase):
 
     def test_versions_cannot_be_edited_or_deleted(self):
         self.store.bootstrap()
-        con = sqlite3.connect(self.store.path)
-        try:
-            for sql in ("UPDATE policy_versions SET note = 'x'", "DELETE FROM policy_versions"):
-                with self.subTest(sql=sql), self.assertRaises(sqlite3.IntegrityError):
-                    con.execute(sql)
-        finally:
-            con.close()
+        for statement in ("UPDATE policy.policy_versions SET note = 'x'", "DELETE FROM policy.policy_versions",
+                          "TRUNCATE policy.policy_versions CASCADE"):
+            with self.subTest(statement=statement), self.assertRaises(psycopg.errors.RaiseException):
+                with self.db.connect() as con:
+                    con.execute(statement)
+        self.assertEqual(len(self.store.versions()), 1)
+
+    def test_backend_role_cannot_read_the_policy(self):
+        self.store.bootstrap()
+        with psycopg.connect(self.urls["backend"]) as con, self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            con.execute("SELECT * FROM policy.policy_versions")
 
     def test_cache_is_reused_and_a_corrupt_active_version_fails_closed(self):
         self.store.bootstrap()
@@ -119,34 +132,78 @@ class PolicyStoreTest(unittest.TestCase):
         self.assertIs(self.store.current(), first)  # không parse lại khi không đổi
         with patch.object(policy_store, "CHECK_EVERY", 0):
             self.assertIs(self.store.current(), first)  # hỏi lại DB, cùng version -> cùng object
-        con = sqlite3.connect(self.store.path)
-        con.execute("DROP TRIGGER policy_versions_no_update")  # mô phỏng sửa tay vào DB
-        con.execute("UPDATE policy_versions SET content = '{}' WHERE version = 1")
-        con.commit()
-        con.close()
-        fresh = PolicyStore(self.store.path)  # proxy khởi động lại với DB hỏng
+        with self.db.connect() as con:  # mô phỏng sửa tay vào DB
+            con.execute("ALTER TABLE policy.policy_versions DISABLE TRIGGER policy_versions_immutable")
+            con.execute("UPDATE policy.policy_versions SET content = '{}' WHERE version = 1")
+            con.execute("ALTER TABLE policy.policy_versions ENABLE TRIGGER policy_versions_immutable")
+        fresh = PolicyStore(self.db)  # proxy khởi động lại với DB hỏng
         for _ in range(2):
             with self.assertRaises(ValueError):
                 fresh.current()
 
+    def test_activation_from_another_process_is_picked_up(self):
+        self.store.bootstrap()
+        self.store.create(self.changed(lambda c: c["policy"].update(detection={"ner_min_score": 0.5})), "it1")
+        proxy_side = PolicyStore(self.db)
+        self.assertEqual(proxy_side.current().version, 1)
+        self.store.activate(2, "it1")  # ví dụ CLI
+        self.assertEqual(proxy_side.current().version, 1)  # chưa tới lần hỏi lại
+        with patch.object(policy_store, "CHECK_EVERY", 0):
+            self.assertEqual(proxy_side.current().version, 2)
+
     def test_missing_store_fails_closed(self):
         with self.assertRaises(ValueError):
             self.store.current()
+        broken = PolicyStore(database.Database("postgresql://127.0.0.1:1/none?connect_timeout=1"))
+        with self.assertRaises(ValueError):
+            broken.current()  # Postgres không kết nối được
+
+    def test_import_sqlite_keeps_versions_and_history(self):
+        old = PolicyStore(self.db)
+        old.bootstrap()
+        content = old.get()["content"]
+        second = self.changed(lambda c: c["policy"].update(detection={"ner_min_score": 0.5}))
+        path = Path(self.tmp.name) / "policy.db"
+        con = sqlite3.connect(path)
+        con.executescript("""
+            CREATE TABLE policy_versions (version INTEGER PRIMARY KEY, created_at TEXT, author TEXT, note TEXT,
+                                          sha256 TEXT, content TEXT);
+            CREATE TABLE policy_state (id INTEGER PRIMARY KEY, active_version INTEGER, activated_at TEXT,
+                                       activated_by TEXT);
+            CREATE TABLE policy_events (id INTEGER PRIMARY KEY, at TEXT, action TEXT, version INTEGER, author TEXT,
+                                        note TEXT);""")
+        for version, body in ((1, content), (3, second)):
+            con.execute("INSERT INTO policy_versions VALUES (?, 't', 'it1', '', ?, ?)",
+                        (version, policy_store.content_hash(body), json.dumps(body)))
+        con.execute("INSERT INTO policy_events VALUES (7, 't', 'create', 3, 'it1', '')")
+        con.execute("INSERT INTO policy_state VALUES (1, 3, 't', 'it1')")
+        con.commit()
+        con.close()
+        with self.assertRaises(ValueError):
+            self.store.import_sqlite(path)  # kho đã có version: không ghi đè
+        with self.db.connect() as con:
+            con.execute("DROP TABLE policy.policy_events, policy.policy_state, policy.policy_versions")
+        self.store = PolicyStore(self.db)
+        self.assertEqual(self.store.import_sqlite(path), 2)
+        self.assertEqual(self.store.current().version, 3)
+        self.assertEqual([v["version"] for v in self.store.versions()], [3, 1])
+        self.assertEqual(self.store.create(content, "it1"), (4, True))  # số mới tiếp sau số đã chuyển
+        self.assertEqual(self.store.events()[0]["action"], "create")
 
     def test_cli_import_export_activate(self):
         out = Path(self.tmp.name) / "export"
-        with patch("sys.stdout"):
-            self.assertEqual(main(["--db", str(self.store.path), "import", "--author", "it1", "--activate"]), 0)
-            self.assertEqual(main(["--db", str(self.store.path), "export", "--out", str(out)]), 0)
+        with patch.object(policy_store.database, "DB", self.db), patch("sys.stdout"):
+            self.assertEqual(main(["import", "--author", "it1", "--activate"]), 0)
+            self.assertEqual(main(["export", "--out", str(out)]), 0)
             regex = json.loads((out / "regex.json").read_text(encoding="utf-8"))
             regex["patterns"][0]["enabled"] = False
             (out / "regex.json").write_text(json.dumps(regex), encoding="utf-8")
-            self.assertEqual(main(["--db", str(self.store.path), "import", "--from", str(out), "--author", "it1"]), 0)
-            self.assertEqual(main(["--db", str(self.store.path), "activate", "2", "--author", "it1"]), 0)
+            self.assertEqual(main(["import", "--from", str(out), "--author", "it1"]), 0)
+            self.assertEqual(main(["activate", "2", "--author", "it1"]), 0)
         self.assertEqual(self.store.current().version, 2)
         (out / "names.json").write_text("{", encoding="utf-8")
-        with patch("sys.stderr"):
-            self.assertEqual(main(["--db", str(self.store.path), "import", "--from", str(out), "--author", "it1"]), 1)
+        with patch.object(policy_store.database, "DB", self.db), patch("sys.stderr"):
+            self.assertEqual(main(["import", "--from", str(out), "--author", "it1"]), 1)
         self.assertEqual(len(self.store.versions()), 2)
 
 

@@ -3,6 +3,7 @@
 !.env.example
 logs/
 policy/
+secrets/
 .venv/
 **/__pycache__/
 # Service NER có image riêng (ner/Dockerfile); .venv của nó rất nặng.

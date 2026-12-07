@@ -23,7 +23,6 @@ flowchart LR
         DET["Detect + mask<br/>dictionary + regex + rule tên + NER<br/>NER: span tự tìm cần điểm ≥ ner_min_score,<br/>ứng viên tên dự phòng che khi NER cũng thấy (mọi điểm)<br/>(ghi phương pháp, rule, điểm NER)"]
         IMG["Quét + che ảnh base64 (images.py, cả lịch sử)<br/>resize: thu nhỏ về cỡ model đích xử lý,<br/>xoay EXIF, nền trong suốt -> trắng;<br/>quét và gửi đúng ảnh đã resize (kể cả ảnh sạch);<br/>OCR (chữ + toạ độ) -> detector + policy (cả NER);<br/>OCR thiếu / rỗng / điểm < ocr_min_score /<br/>có chữ Latin -> VLM (GPU mps);<br/>dữ liệu -> phủ placeholder theo từ<br/>(không chắc vị trí -> cả dòng), OCR đọc lại;<br/>block_labels / không định vị được -> chặn;<br/>chưa kết luận / lỗi -> allow_unscanned_files"]
         POL["Policy masking có version (một version / request)<br/>phòng ban: gửi nguyên văn / che / chặn, path,<br/>ngưỡng NER / OCR, regex, từ tên, từ điển tự thêm<br/>(cache trong RAM, version -> audit + trace)"]
-        PSTORE[("Kho policy (network/policy/policy.db)<br/>version không sửa / xoá được,<br/>version đang kích hoạt, lịch sử")]
         SWAP["Chọn bên theo path<br/>đổi sang API key<br/>của tổ chức"]
         MODELS["models.json<br/>model web, effort,<br/>cỡ ảnh model xử lý theo detail"]
     end
@@ -39,8 +38,13 @@ flowchart LR
     SKEY[("Khoá ký phiên (backend/secrets/session.key)<br/>quyền 600, chỉ mount vào backend,<br/>dòng đầu ký, mọi dòng kiểm tra")]
     SESSCLI["web.sessions (CLI)<br/>rotate: thêm khoá, phiên cũ vẫn dùng được<br/>revoke-all: mọi phiên hết hiệu lực"]
     KMS["Secrets Manager / KMS<br/>khi triển khai thật"]
-    ACCOUNTS[("company.db · users")]
-    CHATDB[("history/chat.db<br/>hội thoại, tin nhắn<br/>bản gốc + bản đã che;<br/>phiên thu hồi sớm (không chứa token):<br/>đăng xuất, đổi tên / xoá / đặt lại mật khẩu")]
+    subgraph PG["Postgres (database dept, db/setup.py) · mỗi service một role"]
+        ACCOUNTS[("schema accounts · users<br/>backend ghi, proxy chỉ đọc")]
+        CHATDB[("schema chat · chỉ backend<br/>hội thoại, tin nhắn, tệp<br/>bản gốc + bản đã che (theo tài khoản, CASCADE);<br/>phiên thu hồi sớm (không chứa token):<br/>đăng xuất, đổi tên / xoá / đặt lại mật khẩu")]
+        PSTORE[("schema policy · chỉ proxy<br/>version không sửa / xoá được (trigger),<br/>version đang kích hoạt, lịch sử")]
+    end
+    PGSETUP["db/setup.py<br/>database, role, schema, quyền;<br/>chuỗi kết nối từng service<br/>(secrets/database.url, quyền 600)"]
+    PGMIGRATE["Chuyển một lần từ SQLite cũ<br/>web.migrate_sqlite (users + chat.db),<br/>policy_store.py import-sqlite"]
     ANT["Anthropic API"]
     OAI["OpenAI API"]
     FW["Firewall (network/firewall/)<br/>lối ra web duy nhất của laptop,<br/>chặn theo tên miền (rules.json)"]
@@ -61,13 +65,13 @@ flowchart LR
     AUTH -->|"gói cá nhân / key riêng /<br/>token lạ / máy bị thu hồi /<br/>tài khoản web không tồn tại"| REJ
     AUTH -->|"hợp lệ"| PATH
     WEB -->|"/api + cookie token ký (HttpOnly):<br/>đăng nhập, chat, quản lý tài khoản"| WEB_AUTH
-    WEB_AUTH <-->|"mật khẩu, quyền admin"| ACCOUNTS
+    WEB_AUTH <-->|"mật khẩu, quyền admin<br/>(Postgres lỗi -> 503)"| ACCOUNTS
     WEB_AUTH <-->|"lịch sử của chính tài khoản<br/>(bản gốc); phiên đã thu hồi"| CHATDB
     SKEY -->|"ký / kiểm tra token<br/>(hỏng -> 503)"| WEB_AUTH
     SESSCLI -->|"đổi khoá, không cần restart"| SKEY
     KMS -.->|"thay file khoá"| SKEY
     WEB_AUTH -->|"prompt + service token<br/>+ X-Auth-User + X-Conversation-Id"| AUTH
-    ACCOUNTS -->|"phòng ban của tài khoản web,<br/>tài khoản của laptop"| AUTH
+    ACCOUNTS -->|"chỉ đọc: phòng ban của tài khoản web,<br/>tài khoản của laptop<br/>(Postgres lỗi -> 503)"| AUTH
     PATH -->|"không"| REJ
     PATH -->|"có"| DET
 
@@ -76,7 +80,9 @@ flowchart LR
     CAT --> DET
     POL --> DET
     POL -->|"allowed_paths"| PATH
-    PSTORE -->|"nạp lúc khởi động,<br/>đổi version kích hoạt -> nạp lại<br/>(lỗi -> chặn)"| POL
+    PSTORE -->|"nạp lúc khởi động, hỏi lại mỗi 2 giây,<br/>đổi version kích hoạt -> nạp lại<br/>(lỗi / Postgres lỗi -> chặn)"| POL
+    PGSETUP -->|"dựng database, role, quyền"| ACCOUNTS
+    PGMIGRATE -->|"giữ nguyên id, version"| CHATDB
     ADMIN["policy_store.py (CLI)<br/>import policy.json + rules/,<br/>kích hoạt / quay lại version"] -->|"chỉ ghi bộ hợp lệ"| PSTORE
 
     DET -->|"lỗi detection /<br/>path chưa hỗ trợ che"| REJ

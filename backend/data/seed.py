@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tạo mock data: company.db (SQLite) + customers.csv + contracts.csv, và bảng users
-(tài khoản đăng nhập web UI) trong company.db.
+"""Tạo mock data: company.db (SQLite) + customers.csv + contracts.csv, và tài khoản đăng nhập web UI
+(accounts.users trong Postgres, cần chạy db/setup.py trước).
 
     uv run data/seed.py
 
@@ -9,8 +9,9 @@ dữ liệu nhạy cảm từ cả hai nơi. Cột nào nhạy cảm được kh
 
 Tài khoản web UI: hr1..hr2, it1..it5, sales1..sales4 (theo nhân viên trong mdm/enroll.py),
 mật khẩu mặc định "password" (chỉ lưu hash). it1 là admin, còn lại là user.
-Chạy lại seed sẽ đặt lại toàn bộ mật khẩu về mặc định (mọi phiên đăng nhập hết hiệu lực vì hash mật khẩu đổi)
-và xoá lịch sử chat web (history/chat.db), vì lịch sử gắn với tài khoản theo username.
+Chạy lại seed sẽ đặt lại toàn bộ tài khoản và mật khẩu về mặc định (mọi phiên đăng nhập hết hiệu lực vì hash
+mật khẩu đổi) và xoá lịch sử chat web (schema chat), vì lịch sử gắn với tài khoản (khoá ngoại).
+company.db chỉ có dữ liệu khách hàng: file này được mount vào mọi laptop (/sql), không chứa tài khoản.
 """
 import csv
 import sqlite3
@@ -18,9 +19,9 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE.parent / "web"), str(HERE.parent / "mdm")]
-from auth import USERS_SCHEMA, hash_password  # noqa: E402
-import history  # noqa: E402
+sys.path[:0] = [str(HERE.parent), str(HERE.parent / "mdm")]
+from web import database  # noqa: E402
+from web.auth import hash_password  # noqa: E402
 from enroll import STAFF, device_id_for  # noqa: E402
 
 USERNAME_PREFIX = {"HR": "hr", "IT": "it", "Sale": "sales"}
@@ -119,8 +120,6 @@ def write_db(path: Path) -> None:
     con.execute(f"CREATE TABLE contracts ({', '.join(CONTRACT_COLS)}, PRIMARY KEY(contract_id))")
     con.executemany(f"INSERT INTO customers VALUES ({','.join('?' * len(CUSTOMER_COLS))})", DB_CUSTOMERS)
     con.executemany(f"INSERT INTO contracts VALUES ({','.join('?' * len(CONTRACT_COLS))})", DB_CONTRACTS)
-    con.execute(USERS_SCHEMA)
-    con.executemany("INSERT INTO users VALUES (?, ?, ?, ?, ?, ?)", user_rows())
     con.commit()
     con.close()
 
@@ -132,16 +131,34 @@ def write_csv(path: Path, cols, rows) -> None:
         w.writerows(rows)
 
 
+def write_accounts(if_empty: bool = False) -> bool:
+    """Đặt lại accounts.users về tài khoản mẫu; lịch sử chat đi theo (TRUNCATE ... CASCADE), phiên thu hồi xoá
+    luôn. if_empty: chỉ ghi khi bảng còn trống. Trả True nếu đã ghi."""
+    with database.connect() as con:
+        database.ensure_schema(con)
+        if if_empty and con.execute("SELECT 1 FROM accounts.users LIMIT 1").fetchone():
+            return False
+        con.execute("TRUNCATE accounts.users, chat.revoked_sessions, chat.session_epochs CASCADE")
+        with con.cursor() as cur:
+            cur.executemany("INSERT INTO accounts.users (username, password_hash, role, department, full_name, "
+                            "device_id) VALUES (%s, %s, %s, %s, %s, %s)", user_rows())
+    return True
+
+
 if __name__ == "__main__":
-    write_db(HERE / "company.db")
-    write_csv(HERE / "customers.csv", CUSTOMER_COLS, CSV_CUSTOMERS)
-    write_csv(HERE / "contracts.csv", CONTRACT_COLS, CSV_CONTRACTS)
-    for suffix in ("", "-wal", "-shm"):
-        history.CHAT_DB.with_name(history.CHAT_DB.name + suffix).unlink(missing_ok=True)
-    history.ensure(history.CHAT_DB)
-    print(f"DB : {HERE / 'company.db'} ({len(DB_CUSTOMERS)} khách hàng, {len(DB_CONTRACTS)} hợp đồng)")
-    print(f"CSV: {HERE / 'customers.csv'} ({len(CSV_CUSTOMERS)} khách hàng)")
-    print(f"CSV: {HERE / 'contracts.csv'} ({len(CSV_CONTRACTS)} hợp đồng)")
-    print(f"Users: {sum(map(len, STAFF.values()))} tài khoản trong bảng users, admin: {', '.join(sorted(ADMINS))}, "
-          f"mật khẩu mặc định \"{DEFAULT_PASSWORD}\"")
-    print(f"Chat: {history.CHAT_DB} (lịch sử hội thoại web, đã làm trống)")
+    # --if-empty (init của Docker): giữ dữ liệu đã có, chỉ tạo phần còn thiếu.
+    if_empty = "--if-empty" in sys.argv[1:]
+    if not (if_empty and (HERE / "company.db").exists()):
+        write_db(HERE / "company.db")
+        write_csv(HERE / "customers.csv", CUSTOMER_COLS, CSV_CUSTOMERS)
+        write_csv(HERE / "contracts.csv", CONTRACT_COLS, CSV_CONTRACTS)
+        print(f"DB : {HERE / 'company.db'} ({len(DB_CUSTOMERS)} khách hàng, {len(DB_CONTRACTS)} hợp đồng)")
+        print(f"CSV: {HERE / 'customers.csv'} ({len(CSV_CUSTOMERS)} khách hàng)")
+        print(f"CSV: {HERE / 'contracts.csv'} ({len(CSV_CONTRACTS)} hợp đồng)")
+    try:
+        written = write_accounts(if_empty)
+    except (RuntimeError, database.Error) as error:
+        sys.exit(f"Không ghi được tài khoản vào Postgres: {error}")
+    if written:
+        print(f"Users: {sum(map(len, STAFF.values()))} tài khoản trong accounts.users (Postgres), admin: "
+              f"{', '.join(sorted(ADMINS))}, mật khẩu mặc định \"{DEFAULT_PASSWORD}\"; lịch sử chat web đã làm trống")

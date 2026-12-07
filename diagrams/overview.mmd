@@ -9,11 +9,12 @@ flowchart LR
 
     BE["Backend<br/>phiên = token ký HMAC"]
     DATA[("Dữ liệu công ty")]
+    PG[("Postgres<br/>tài khoản · lịch sử chat · policy")]
 
     subgraph Network["Network"]
         subgraph Proxy["Reverse proxy"]
             AUTH["Xác thực"]
-            POLICY[("Policy masking<br/>có version")]
+            POLICY["Policy masking<br/>có version (cache RAM)"]
             subgraph Detector["Detector"]
                 DICT["Dictionary"]
                 RGX["Regex<br/>mẫu cố định + tên người"]
@@ -34,7 +35,10 @@ flowchart LR
     WEBNET["Internet"]
 
     UI --> BE
+    BE <-->|"tài khoản, lịch sử"| PG
     BE --> AUTH
+    PG -->|"phòng ban (chỉ đọc)"| AUTH
+    PG -->|"version đang kích hoạt"| POLICY
     CLI --> AUTH
     APP --> AUTH
     AUTH --> DICT
