@@ -5,7 +5,7 @@
     cd network && uv run admin --no-reload   # chạy như production (giống container admin)
 
 Tự tải lại (chỉ dùng khi phát triển):
-- sửa file .py trong admin/ hoặc proxy/ (trừ test_*.py), hoặc network/.env: khởi động lại server Admin UI;
+- sửa file .py trong admin/, proxy/ hoặc control/ (trừ test_*.py), hoặc network/.env: khởi động lại server Admin UI;
 - build React/MUI trong admin/ui, theo dõi source bằng Vite; admin/static là kết quả build;
 - trang đang mở tự tải lại khi server khởi động lại hoặc khi Vite build xong (sửa .css / .svg thì chỉ thay CSS,
   không tải lại trang). Bảng endpoint đang có thay đổi chưa lưu thì không tải lại, chỉ báo.
@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent  # network/
 SERVER = ROOT / "admin" / "server.py"
-WATCH_DIRS = (ROOT / "admin", ROOT / "proxy")
+WATCH_DIRS = (ROOT / "admin", ROOT / "proxy", ROOT / "control")
 ENV = ROOT / ".env"
 POLL = 0.5
 STOP_GRACE = 5.0

@@ -3,11 +3,13 @@ import { AppBar, Avatar, Box, Breadcrumbs, Chip, Divider, Drawer, IconButton, Li
 import { FixedButton } from './ui.jsx';
 
 export const NAV_ITEMS = [
-  ['endpoints', 'Endpoint', 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z'],
-  ['seen', 'Đã gặp', 'M12 8v5l3 2M4 6v4h4M4.5 10a8 8 0 1 1 0 5'],
+  ['endpoints', 'Endpoint config', 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z'],
+  ['seen', 'API History', 'M12 8v5l3 2M4 6v4h4M4.5 10a8 8 0 1 1 0 5'],
+  ['rules', 'Rule Configuration', 'M4 7h16M4 17h16M8 4v6M16 14v6'],
   ['versions', 'Version', 'M5 4h14v16H5zM8 8h8M8 12h8M8 16h5'],
   ['traces', 'Traces', 'M5 4h14v16H5zM8 8h8M8 12h5M8 16h8'],
   ['monitoring', 'Monitoring', 'M4 4v16h16M8 15v-4M12 15V7M16 15V9'],
+  ['logs', 'Logs', 'M5 5h14M5 9h14M5 13h9M5 17h11'],
 ];
 
 export default function Shell({ me, tab, navigate, onLogout, children }) {
@@ -23,9 +25,10 @@ export default function Shell({ me, tab, navigate, onLogout, children }) {
       <Divider />
       <List component="nav" aria-label="Điều hướng chính" className="sidebar-nav">
         {NAV_ITEMS.map(([key, label, path], i) => <div key={key}>
-          {(i === 0 || i === 3) && <Typography className="nav-group" variant="overline">{i === 0 ? 'Cấu hình' : 'Quan sát'}</Typography>}
-          <ListItemButton component="a" href={`#${key}`} selected={tab === key} aria-current={tab === key ? 'page' : undefined}
-            onClick={(event) => { event.preventDefault(); navigate(key); setMenuOpen(false); }}>
+          {(i === 0 || key === 'traces') && <Typography className="nav-group" variant="overline">{i === 0 ? 'Cấu hình' : 'Quan sát'}</Typography>}
+          {/* Nút thay cho link: không hiện URL khi rê chuột, không bị trình duyệt kéo link khi bấm. */}
+          <ListItemButton selected={tab === key} aria-current={tab === key ? 'page' : undefined}
+            onClick={() => { navigate(key); setMenuOpen(false); }}>
             <ListItemIcon><SvgIcon viewBox="0 0 24 24" sx={{ fontSize: 20 }}><path d={path} fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></SvgIcon></ListItemIcon>
             <ListItemText primary={label} slotProps={{ primary: { fontSize: 14, fontWeight: tab === key ? 600 : 400 } }} />
           </ListItemButton>
@@ -39,7 +42,7 @@ export default function Shell({ me, tab, navigate, onLogout, children }) {
         <Breadcrumbs className="app-breadcrumb" separator="/" aria-label="Vị trí"><Typography variant="body2" color="text.secondary">Quản trị</Typography><Typography variant="body2" color="text.primary">{selected?.[1]}</Typography></Breadcrumbs>
         <div className="who"><Chip size="small" variant="outlined" label={me.role === 'admin' ? 'Quản trị viên' : 'Chỉ xem'} className="role-chip" />
           <Avatar className="avatar">{me.username.slice(0, 1)}</Avatar><Typography variant="body2" className="who-username">{me.username}</Typography>
-          <FixedButton className="ghost" onClick={onLogout}>Đăng xuất</FixedButton></div>
+          <FixedButton className="ghost" icon="logout" onClick={onLogout}>Đăng xuất</FixedButton></div>
       </Toolbar>
     </AppBar>
     <main className="app-main">{children}</main>

@@ -18,6 +18,11 @@ import urllib.request
 from collections import OrderedDict
 from threading import Lock
 
+try:
+    from .. import request_id
+except ImportError:  # inspector chạy trực tiếp: proxy/ nằm trong sys.path
+    import request_id
+
 LABEL = re.compile(r"[A-Z][A-Z_]{1,31}")
 
 
@@ -60,7 +65,7 @@ class NerClient:
     def _call(self, text: str):
         request = urllib.request.Request(self.url + "/entities", method="POST",
                                          data=json.dumps({"texts": [text]}, ensure_ascii=False).encode(),
-                                         headers={"content-type": "application/json"})
+                                         headers={"content-type": "application/json", **request_id.headers()})
         with self._opener.open(request, timeout=self.timeout) as response:
             payload = json.loads(response.read())
         model, found = payload["model"], payload["entities"]

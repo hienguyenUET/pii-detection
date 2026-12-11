@@ -20,7 +20,7 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project
 
-COPY server.py ./
+COPY server.py servicelog.py ./
 ARG VISION_VLM_MODEL=Qwen/Qwen3.5-2B
 ENV VISION_VLM_MODEL=$VISION_VLM_MODEL
 # OCR: khởi tạo PaddleOCR một lần để tải small_det + small_rec. VLM: chỉ tải file (không nạp vào RAM lúc build).
@@ -29,4 +29,6 @@ RUN VISION_VLM_MODEL= python -c "import server; server.load_models()" \
 ENV HF_HUB_OFFLINE=1 \
     PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
 
+# Log chỉ có số liệu (servicelog.py); docker-compose mount thư mục log riêng của service vào đây.
+ENV VISION_LOG_DIR=/app/logs
 CMD ["python", "server.py"]

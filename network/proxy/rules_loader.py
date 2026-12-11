@@ -13,6 +13,9 @@ build_snapshot kiểm tra cả bộ và trả một Snapshot bất biến. Proxy
 version, cache trong RAM); FileSource đọc thẳng các file (proxy/policy.json + proxy/rules/, đổi thư mục rule bằng
 PROXY_RULES_DIR): là nguồn để import thành version mới, và dùng trong test. Bộ sai (JSON hỏng, regex không biên dịch
 được, thiếu / sai khoá) -> ValueError: không bao giờ chạy tiếp với bộ rule thiếu (fail closed).
+Mỗi keyword/regex và nhóm names có applies_to = danh sách ner / ocr / vlm; thiếu = dùng chung ba đường quét.
+Mỗi keyword (dictionary.json) có action: mask (mặc định khi thiếu) / block (gặp là chặn cả request) / pass (để nguyên,
+các lớp sau không che phần chữ này nữa).
 """
 import hashlib
 import json
@@ -40,6 +43,18 @@ DEPARTMENT_KEYS = {"allow_labels", "block_labels", "allow_unscanned_files", "all
 DETECTION_DEFAULTS = {"ner_min_score": 0.5, "ocr_min_score": 0.9}
 LABEL = re.compile(r"[A-Z][A-Z0-9_]{1,40}")
 RULE_NAME = re.compile(r"[A-Za-z0-9_.+-]{1,60}")
+SOURCES = ("ner", "ocr", "vlm")
+TERM_ACTIONS = ("mask", "block", "pass")
+
+
+def rule_sources(data) -> tuple[str, ...]:
+    """Thiếu applies_to = dùng chung; danh sách rỗng / sai tên là lỗi cấu hình."""
+    sources = data.get("applies_to", list(SOURCES))
+    if (not isinstance(sources, list) or not sources
+            or any(not isinstance(s, str) or s not in SOURCES for s in sources)
+            or len(set(sources)) != len(sources)):
+        raise ValueError("applies_to phải là danh sách không trùng gồm ner, ocr, vlm (ít nhất một)")
+    return tuple(sources)
 
 
 class Pattern(NamedTuple):
@@ -48,12 +63,15 @@ class Pattern(NamedTuple):
     regex: re.Pattern
     check: str | None      # "luhn" hoặc None
     canonical: str | None  # "lower" hoặc None (NFKC)
+    sources: tuple[str, ...] = SOURCES
 
 
 class Term(NamedTuple):
     label: str
     rule: str
     values: tuple[str, ...]
+    sources: tuple[str, ...] = SOURCES
+    action: str = "mask"   # TERM_ACTIONS
 
 
 def _entries(data, key: str, name: str) -> list[dict]:
@@ -74,6 +92,7 @@ def _entries(data, key: str, name: str) -> list[dict]:
         if rule in rules:
             raise ValueError(f"{where}: rule '{rule}' bị trùng")
         rules.add(rule)
+        rule_sources(entry)
         if entry.get("enabled", True):
             entries.append(entry)
     return entries
@@ -100,7 +119,7 @@ def parse_patterns(data) -> list[Pattern]:
             raise ValueError(f"{where}: regex khớp cả chuỗi rỗng")
         if regex.groupindex.keys() - {"v"}:
             raise ValueError(f"{where}: chỉ dùng được nhóm có tên (?P<v>...)")
-        patterns.append(Pattern(entry["label"], entry["rule"], regex, check, canonical))
+        patterns.append(Pattern(entry["label"], entry["rule"], regex, check, canonical, rule_sources(entry)))
     return patterns
 
 
@@ -110,7 +129,10 @@ def parse_dictionary(data) -> list[Term]:
         values = entry.get("values")
         if not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values):
             raise ValueError(f"dictionary.json rule {entry['rule']}: values phải là danh sách chuỗi")
-        terms.append(Term(entry["label"], entry["rule"], tuple(v.strip() for v in values)))
+        action = entry.get("action", "mask")
+        if action not in TERM_ACTIONS:
+            raise ValueError(f"dictionary.json rule {entry['rule']}: action chỉ nhận mask / block / pass")
+        terms.append(Term(entry["label"], entry["rule"], tuple(v.strip() for v in values), rule_sources(entry), action))
     return terms
 
 

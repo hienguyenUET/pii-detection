@@ -3,10 +3,12 @@ import { ButtonBase, Tab, Tabs, Tooltip, Paper, Checkbox } from '@mui/material';
 import { FixedButton, FilterSelect, opts, query, useAdmin } from './ui.jsx';
 import { SERVICES, RESULTS, RESULT, BLOCKED_BY, appName, num, pct, duration, localTime } from './traceData.js';
 import { flowDiagram, FLOW_LAYOUT, serviceChip } from './TraceViews.jsx';
+import ServiceHealth from './ServiceHealth.jsx';
 function tipOn(node, text) {
   return <Tooltip title={<span className="tip-text">{typeof text === 'function' ? text() : text}</span>} followCursor enterDelay={0} disableInteractive>{node}</Tooltip>;
 }
-const MO_SUBS = [["overview", "Tổng quan"], ["versions", "Version"], ["latency", "Hiệu năng"], ["flow", "Luồng"], ["detections", "Phát hiện"]];
+// "services": uptime / restart service (ServiceHealth.jsx), dữ liệu riêng (health.db), không dùng bộ lọc trace.
+const MO_SUBS = [["overview", "Tổng quan"], ["versions", "Version"], ["latency", "Hiệu năng"], ["flow", "Luồng"], ["detections", "Phát hiện"], ["services", "Service"]];
 const MO_RANGES = [["24h", "24 giờ"], ["7d", "7 ngày"], ["30d", "30 ngày"], ["90d", "90 ngày"], ["all", "Tất cả"]];
 const MO_TO_TRACE_RANGE = {
   "24h": "24h",
@@ -111,12 +113,13 @@ export default function Monitoring({
       if (id === compareSequence.current && error.name !== 'AbortError') flash(error.message, true);
     }
   }
+  const onServices = sub === 'services';
   useEffect(() => {
     if (active) {
       history.replaceState(null, '', `#monitoring/${sub}`);
-      load();
+      if (!onServices) load();
     } else sequence.current++;
-  }, [active, filters]);
+  }, [active, filters, onServices]);
   function updateFilters(value) {
     compareSequence.current++;
     setCompare(null);
@@ -389,14 +392,14 @@ export default function Monitoring({
             input: {
               "aria-label": `Chọn version ${version} để so sánh`
             }
-          }} /></td><td><strong>{version ? `v${version}` : "không rõ"}</strong>{m.active ? <span className={"badge active"}>{" đang dùng"}</span> : null}</td><td>{m.created_at ? localTime(m.created_at) : "—"}<div className={"keys"}>{m.author || ""}</div></td><td><div className={"preview"}>{m.note || ""}</div></td><td className={"num"}>{s ? num(s.requests) : "—"}</td><td className={"num"}>{s ? pct(s.results.filtered, s.requests) : "—"}</td><td className={"num"}>{s ? pct(s.results.blocked, s.requests) : "—"}</td><td className={"num"}>{s ? num(s.masked) : "—"}</td><td className={"num"}>{s ? duration((lat.total || {}).p95) : "—"}</td><td className={"num"}>{s ? duration((lat.inspect || {}).p95) : "—"}</td><td>{s ? <div className={"chips"}>{SERVICES.filter(([k]) => s.services[k]).map(([k]) => serviceChip(k, ` ${num(s.services[k])}`))}</div> : null}</td><td>{s ? <FixedButton className={"btn w-btn"} type={"button"} onClick={() => toTraces({
+          }} /></td><td><strong>{version ? `v${version}` : "không rõ"}</strong>{m.active ? <span className={"badge active"}>{" đang dùng"}</span> : null}</td><td>{m.created_at ? localTime(m.created_at) : "—"}<div className={"keys"}>{m.author || ""}</div></td><td><div className={"preview"}>{m.note || ""}</div></td><td className={"num"}>{s ? num(s.requests) : "—"}</td><td className={"num"}>{s ? pct(s.results.filtered, s.requests) : "—"}</td><td className={"num"}>{s ? pct(s.results.blocked, s.requests) : "—"}</td><td className={"num"}>{s ? num(s.masked) : "—"}</td><td className={"num"}>{s ? duration((lat.total || {}).p95) : "—"}</td><td className={"num"}>{s ? duration((lat.inspect || {}).p95) : "—"}</td><td>{s ? <div className={"chips"}>{SERVICES.filter(([k]) => s.services[k]).map(([k]) => serviceChip(k, ` ${num(s.services[k])}`))}</div> : null}</td><td>{s ? <FixedButton className={"btn w-btn"} icon="trace" type={"button"} onClick={() => toTraces({
             version: String(version)
           })}>{"Xem trace"}</FixedButton> : null}</td></tr>;
     });
     const ready = picked.length >= 2;
-    const out = [card("Các version policy", "Mỗi version là một \"run\": thiết lập (params) bất biến, số liệu đo trong khoảng thời gian đã chọn. Chọn 2–4 version để so sánh.", <div className={"compare-pick"}><FixedButton className={"btn primary w-btn"} type={"button"} disabled={!ready} onClick={async () => {
+    const out = [card("Các version policy", "Mỗi version là một \"run\": thiết lập (params) bất biến, số liệu đo trong khoảng thời gian đã chọn. Chọn 2–4 version để so sánh.", <div className={"compare-pick"}><FixedButton className={"btn primary w-btn"} icon="compare" type={"button"} disabled={!ready} onClick={async () => {
         await loadCompare();
-      }}>{"So sánh"}</FixedButton><FixedButton className={"btn ghost w-btn"} type={"button"} disabled={!picked.length} onClick={() => {
+      }}>{"So sánh"}</FixedButton><FixedButton className={"btn ghost w-btn"} icon="close" type={"button"} disabled={!picked.length} onClick={() => {
         compareSequence.current++;
         setPicked([]);
         setCompare(null);
@@ -578,7 +581,7 @@ export default function Monitoring({
       allowed: "Cho qua",
       blocked: "Chặn"
     };
-    const labelTable = o.labels.length ? <table className={"grid"}><thead><tr>{["Service", "Nhãn", "Xử lý", "Số giá trị", ""].map((h, i) => <th key={i} className={i === 3 ? "num" : ""}>{h}</th>)}</tr></thead><tbody>{o.labels.slice(0, 100).map((x, _index12) => <tr key={_index12}><td>{serviceChip(x.service)}</td><td><code>{x.label}</code></td><td>{ACTION[x.action] || x.action}</td><td className={"num"}>{num(x.count)}</td><td><FixedButton className={"btn w-btn"} type={"button"} onClick={() => toTraces({
+    const labelTable = o.labels.length ? <table className={"grid"}><thead><tr>{["Service", "Nhãn", "Xử lý", "Số giá trị", ""].map((h, i) => <th key={i} className={i === 3 ? "num" : ""}>{h}</th>)}</tr></thead><tbody>{o.labels.slice(0, 100).map((x, _index12) => <tr key={_index12}><td>{serviceChip(x.service)}</td><td><code>{x.label}</code></td><td>{ACTION[x.action] || x.action}</td><td className={"num"}>{num(x.count)}</td><td><FixedButton className={"btn w-btn"} icon="trace" type={"button"} onClick={() => toTraces({
               label: x.label,
               service: x.service
             })}>{"Xem trace"}</FixedButton></td></tr>)}</tbody></table> : noData("Không phát hiện giá trị nào.");
@@ -600,26 +603,28 @@ export default function Monitoring({
     detections: renderMoDetections
   };
   return <>
-    <div className="section-head"><div><h2>Monitoring</h2><p className="muted">Số liệu tổng hợp theo giờ, không có nội dung hay IP. Mỗi version policy là một “run”: so sánh thiết lập và kết quả giữa các version. Mọi tài khoản đều xem được.</p></div></div>
+    <div className="section-head"><div><h2>Monitoring</h2></div></div>
     <Tabs value={sub} onChange={(_, value) => {
       setSub(value);
       history.replaceState(null, '', `#monitoring/${value}`);
     }} variant="scrollable" scrollButtons="auto" aria-label="Monitoring">
       {MO_SUBS.map(([key, label]) => <Tab key={key} value={key} label={label} id={`monitor-${key}`} aria-controls="monitor-panel" />)}
     </Tabs>
+    {onServices ? <div id="monitor-panel" role="tabpanel" aria-labelledby="monitor-services" className="mo-services"><ServiceHealth active={active} /></div> : <>
     <Paper className="card filters" onSubmit={e => {
       e.preventDefault();
       load();
     }} variant="outlined" component="form">
       {select('range', 'Khoảng thời gian', MO_RANGES)}
       {select('version', 'Version policy', opts(facets.versions, 'Mọi version', v => v ? `Version ${v}` : 'Không rõ version'))}
-      <FixedButton className="ghost" onClick={() => updateFilters({
+      <FixedButton className="ghost" icon="close" onClick={() => updateFilters({
         range: '7d'
-      })}>Bỏ lọc</FixedButton><span className="spacer" /><FixedButton disabled={loading} onClick={load}>Tải lại</FixedButton>
+      })}>Bỏ lọc</FixedButton><span className="spacer" /><FixedButton disabled={loading} icon="refresh" onClick={load}>Tải lại</FixedButton>
     </Paper>
     {data?.empty && <p className="muted empty">Chưa có số liệu: proxy chưa ghi request nào.</p>}
     <div key={sub} id="monitor-panel" role="tabpanel" aria-labelledby={`monitor-${sub}`} className="mo-page">
       {!data ? <p role="status">Đang tải…</p> : !data.empty && data.overview ? Children.toArray(pages[sub](data)) : null}
     </div>
+    </>}
   </>;
 }

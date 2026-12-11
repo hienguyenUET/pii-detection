@@ -6,6 +6,7 @@ import sqlite3
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import ExitStack
 from http.client import HTTPConnection
@@ -14,6 +15,8 @@ from pathlib import Path
 from admin import monitoring as version_params
 from admin.accounts import Accounts, check_password, hash_password
 from admin.server import Admin, make_server
+from admin.services import Services
+from control import api as control_api, health
 from proxy import database, traces
 from proxy.pg_test import temporary_database
 from proxy.policy_store import PolicyStore
@@ -67,7 +70,34 @@ class AdminTest(unittest.TestCase):
         for index, (action, endpoint, masked) in enumerate([("forwarded", "messages", 2), ("rejected", None, 0),
                                                             ("forwarded", "messages", 0)]):
             traces.record(fake_trace(f"{index:012x}", action, endpoint, masked), cls.trace_db)
-        cls.admin = Admin(cls.accounts, cls.policy, trace_db=cls.trace_db)
+        # Bên giám sát giả: health.db tạm + API điều khiển thật với backend giả (không đụng process / Docker).
+        cls.health_db = root / "health.db"
+        log = health.HealthLog(cls.health_db, step=30)
+        resources.callback(log.close)
+        now = time.time()
+        for i in range(20):
+            log.record([("proxy", "up", 1), ("inspector", "up", 2), ("ner", "down" if 5 <= i < 8 else "up", 3),
+                        ("ocr", "up", 4), ("vlm", "disabled", None)], at=now - 600 + i * 30)
+        token_file = root / "control.token"
+        token = control_api.load_or_create_token(token_file)
+        cls.restarted = []
+
+        class Backend:
+            mode = "stack"
+
+            def managed(self, name):
+                return name != "vision"
+
+            def restart(self, name):
+                cls.restarted.append(name)
+
+        control = control_api.Control(Backend(), log, token)
+        control_server = control_api.make_server(control, "127.0.0.1", 0)
+        control_api.serve_in_thread(control_server)
+        resources.callback(control_server.server_close)
+        resources.callback(control_server.shutdown)
+        services = Services(cls.health_db, f"http://127.0.0.1:{control_server.server_address[1]}", token_file)
+        cls.admin = Admin(cls.accounts, cls.policy, trace_db=cls.trace_db, services=services)
         server = make_server(cls.admin, "127.0.0.1", 0)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         resources.callback(server.server_close)
@@ -105,6 +135,57 @@ class AdminTest(unittest.TestCase):
         status, data, _ = self.request("GET", "/api/endpoints", cookie=cookie)
         self.assertEqual(status, 200, data)
         return data
+
+    # --- trạng thái service -------------------------------------------------------------------------------------
+    def test_service_health_for_every_account(self):
+        for user in ("quan-tri", "xem"):
+            status, data, _ = self.request("GET", "/api/services/health?range=24h", cookie=self.login(user))
+            self.assertEqual(status, 200, data)
+            self.assertEqual(set(data["services"]), set(health.SERVICES))
+            self.assertEqual(data["services"]["ner"]["down_seconds"], 90)
+            self.assertEqual(data["services"]["ner"]["incident_count"], 1)
+            self.assertEqual(data["services"]["vlm"]["current"], "disabled")
+            self.assertEqual(data["window"]["range"], "24h")
+            self.assertEqual(data["targets"]["ocr"], "vision")
+            self.assertTrue(data["control"]["available"])
+            self.assertFalse(data["control"]["services"]["vision"]["managed"])
+        self.assertEqual(self.request("GET", "/api/services/health")[0], 401)
+        cookie = self.login("xem")
+        for query in ("range=1y", "from=2026-12-10T00:00:00", "from=2026-12-10T00:00:00Z&to=2026-12-09T00:00:00Z",
+                      "from=2026-01-01T00:00:00Z&to=2026-12-01T00:00:00Z"):
+            self.assertEqual(self.request("GET", f"/api/services/health?{query}", cookie=cookie)[0], 400, query)
+        status, data, _ = self.request("GET", "/api/services/health?from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z",
+                                       cookie=cookie)
+        self.assertEqual((status, data["window"]["range"]), (200, "custom"))
+
+    def test_restart_only_admin_and_forwarded_to_control(self):
+        viewer = self.login("xem")
+        self.assertEqual(self.request("POST", "/api/services/ner/restart", {}, cookie=viewer)[0], 403)
+        admin = self.login()
+        status, data, _ = self.request("POST", "/api/services/inspector/restart", {}, cookie=admin)
+        self.assertEqual((status, data), (202, {"service": "inspector", "status": "restarting"}))
+        status, data, _ = self.request("POST", "/api/services/inspector/restart", {}, cookie=admin)
+        self.assertIn(status, (409, 429))  # đang chạy hoặc vừa restart
+        self.assertEqual(self.request("POST", "/api/services/vision/restart", {}, cookie=admin)[0], 409)
+        self.assertEqual(self.request("POST", "/api/services/postgres/restart", {}, cookie=admin)[0], 404)
+        self.assertEqual(self.request("POST", "/api/services/ner/restart", {}, cookie=admin,
+                                      headers={"x-dept-admin": "0"})[0], 403)
+        deadline = time.monotonic() + 5
+        while "inspector" not in self.restarted and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertIn("inspector", self.restarted)
+        events = health.summary(0, 4e9, self.health_db)["events"]
+        self.assertIn(("inspector", "requested", "quan-tri"), [(e["service"], e["result"], e["actor"]) for e in events])
+
+    def test_control_unavailable_is_reported_not_fatal(self):
+        services = Services(self.health_db, "http://127.0.0.1:9", Path(tempfile.mkdtemp()) / "none.token")
+        data = services.health({})
+        self.assertFalse(data["control"]["available"])
+        self.assertEqual(data["window"]["range"], "7d")
+        empty = Services(Path(tempfile.mkdtemp()) / "none.db", "http://127.0.0.1:9", Path("/nonexistent")).health({})
+        self.assertTrue(empty["empty"])
+        public = Services(self.health_db, "http://8.8.8.8:8093", self.admin.services.token_file)
+        self.assertFalse(public.control_status()["available"])  # không gửi token ra địa chỉ ngoài
 
     # --- đăng nhập -----------------------------------------------------------------------------------------------
     def test_password_hash_format(self):
@@ -186,6 +267,41 @@ class AdminTest(unittest.TestCase):
                                                                     "base_version": data["version"]}, cookie=cookie)
         self.assertEqual(status, 400)
         self.assertIn("không nằm trong danh sách hosts", result["error"])
+
+    def test_rules_are_admin_only_validated_and_versioned_together(self):
+        self.assertEqual(self.request("GET", "/api/rules")[0], 401)
+        viewer = self.login("xem")
+        self.assertEqual(self.request("GET", "/api/rules", cookie=viewer)[0], 403)
+        self.assertEqual(self.request("POST", "/api/rules", {}, cookie=viewer)[0], 403)
+        cookie = self.login()
+        status, data, _ = self.request("GET", "/api/rules", cookie=cookie)
+        self.assertEqual(status, 200, data)
+        before = self.policy.get()
+        data["base_version"] = data.pop("version")
+        data["rules"]["dictionary"]["terms"].append({"label": "INTERNAL", "rule": "admin_test",
+            "values": ["Dự án bí mật"], "applies_to": ["ocr", "vlm"]})
+        data["rules"]["regex"]["patterns"].append({"label": "INTERNAL_ID", "rule": "admin_test",
+            "pattern": "(", "applies_to": ["ner"]})
+        data["detection"]["ner_min_score"] = 0.7
+        status, result, _ = self.request("POST", "/api/rules", data, cookie=cookie)
+        self.assertEqual(status, 400, result)
+        self.assertEqual(self.policy.get()["version"], before["version"])
+        data["rules"]["regex"]["patterns"][-1]["pattern"] = r"NV-\d{4}"
+        status, result, _ = self.request("POST", "/api/rules", data, cookie=cookie)
+        self.assertEqual(status, 200, result)
+        self.assertFalse(result["activated"])
+        self.assertEqual(self.policy.get()["version"], before["version"])
+        stored = self.policy.get(result["version"])
+        self.assertEqual(stored["author"], "quan-tri")
+        self.assertEqual(stored["content"]["endpoints"], before["content"]["endpoints"])
+        self.assertEqual(stored["content"]["policy"]["default"], before["content"]["policy"]["default"])
+        self.assertEqual(stored["content"]["policy"]["detection"]["ner_min_score"], 0.7)
+        data["activate"] = True
+        status, result, _ = self.request("POST", "/api/rules", data, cookie=cookie)
+        self.assertEqual(status, 200, result)
+        self.policy.invalidate()
+        self.assertEqual(self.policy.current().terms[-1].sources, ("ocr", "vlm"))
+        self.assertEqual(self.request("POST", "/api/rules", data, cookie=cookie)[0], 409)
 
     def test_check_uses_draft(self):
         cookie = self.login("xem")

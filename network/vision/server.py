@@ -43,6 +43,10 @@ GET /healthz -> {"ocr": "...", "vlm": "..." | null, "ready": true}
 Biến môi trường: VISION_HOST (127.0.0.1), VISION_PORT (8091), VISION_OCR_DET (PP-OCRv6_small_det),
 VISION_OCR_REC (PP-OCRv6_small_rec), VISION_VLM_MODEL (Qwen/Qwen3.5-2B; rỗng = tắt VLM), VISION_VLM_MAX_TOKENS
 (2048), VISION_DEVICE (auto = mps / cuda / cpu), VISION_MAX_BYTES (16 MiB ảnh sau giải mã), VISION_MAX_PIXELS (40 triệu).
+
+Log (servicelog.py, chỉ số liệu, không ảnh / chữ / toạ độ): logs/vision/ocr.jsonl (/ocr), vlm.jsonl (/vlm) và
+vision.jsonl (/resize, /redact, nạp model, khởi động / dừng); request_id lấy từ header X-Request-Id của inspector.
+VISION_LOG_DIR (rỗng = chỉ in stdout), VISION_LOG_MAX_BYTES, VISION_LOG_KEEP.
 """
 import base64
 import binascii
@@ -52,10 +56,13 @@ import os
 import re
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Lock
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+from servicelog import ServiceLog
 
 HOST = os.environ.get("VISION_HOST", "127.0.0.1")
 PORT = int(os.environ.get("VISION_PORT", "8091"))
@@ -83,6 +90,22 @@ VLM_PROMPT = (
 JSON_OBJECT = re.compile(r"\{.*\}", re.S)
 REDACT_TEXT = re.compile(r"[\[\]A-Z0-9_ ]{0,400}")  # chỉ placeholder, không nhận chữ gốc
 MAX_BOXES = 1000
+
+LOG_DIR = Path(__file__).resolve().parent.parent / "logs" / "vision"
+IMAGE_FIELDS = {"width": "int", "height": "int", "chars": "int"}
+LOGS = {
+    "ocr": ServiceLog.from_env("ocr", "VISION", {**IMAGE_FIELDS, "regions": "int", "empty_regions": "int"}, LOG_DIR),
+    "vlm": ServiceLog.from_env("vlm", "VISION", {**IMAGE_FIELDS, "legible": "bool", "sensitive": "bool"}, LOG_DIR),
+    "vision": ServiceLog.from_env("vision", "VISION", {**IMAGE_FIELDS, "endpoint": "word", "out_width": "int",
+                                                      "out_height": "int", "resized": "bool", "boxes": "int",
+                                                      "device": "word", "load_ms": "int"}, LOG_DIR),
+}
+
+
+def log_for(path: str) -> ServiceLog:
+    """/ocr -> ocr.jsonl, /vlm -> vlm.jsonl, còn lại (resize, redact, đường dẫn lạ) -> vision.jsonl."""
+    return LOGS.get(path[1:], LOGS["vision"])
+
 
 OCR = VLM = PROCESSOR = None
 DEVICE = "cpu"
@@ -436,14 +459,19 @@ class Handler(BaseHTTPRequestHandler):
                                     "ready": OCR is not None and (VLM is not None or not VLM_NAME)})
         self.reply(404, {"error": "notFound"})
 
+    def reject(self, status: int, error: str, **values):
+        log_for(self.path).write("reject", "warn", request_id=self.headers.get("x-request-id"), status=status,
+                                 error=error, endpoint=self.path[1:], **values)
+        self.reply(status, {"error": error})
+
     def do_POST(self):
         if self.path not in ("/ocr", "/vlm", "/redact", "/resize"):
-            return self.reply(404, {"error": "notFound"})
+            return self.reject(404, "notFound")
         if self.path == "/vlm" and VLM is None:
-            return self.reply(503, {"error": "vlmDisabled"})
+            return self.reject(503, "vlmDisabled")
         length = int(self.headers.get("content-length") or 0)
         if length > MAX_BYTES * 4 // 3 + 1024:
-            return self.reply(413, {"error": "tooLarge"})
+            return self.reject(413, "tooLarge")
         try:
             body = json.loads(self.rfile.read(length))
             raw = open_image(body.get("image"))
@@ -451,40 +479,61 @@ class Handler(BaseHTTPRequestHandler):
             boxes = checked_boxes(body.get("boxes")) if self.path == "/redact" else None
             limits = checked_limits(body.get("limits")) if self.path == "/resize" else None
         except BadImage as error:
-            return self.reply(413 if str(error) == "tooLarge" else 422 if str(error) == "multiFrame" else 400,
-                              {"error": str(error)})
+            return self.reject(413 if str(error) == "tooLarge" else 422 if str(error) == "multiFrame" else 400,
+                               str(error))
         except (ValueError, AttributeError):
-            return self.reply(400, {"error": "badRequest"})
+            return self.reject(400, "badRequest")
+        log = log_for(self.path)
+        model = {"/ocr": OCR_NAME, "/vlm": VLM_NAME, "/resize": "pillow-resize", "/redact": "pillow-redact"}[self.path]
+        values = {"request_id": self.headers.get("x-request-id"), "model": model, "width": image.width,
+                  "height": image.height, "endpoint": self.path[1:]}
         started = time.monotonic()
         try:
             if self.path == "/ocr":
                 payload = {"model": OCR_NAME, "regions": ocr(image)}
-                found = f"{len(payload['regions'])} vùng, {sum(len(r['text']) for r in payload['regions'])} ký tự"
+                found = {"regions": len(payload["regions"]), "chars": sum(len(r["text"]) for r in payload["regions"]),
+                         "empty_regions": sum(1 for r in payload["regions"] if not r["text"])}
             elif self.path == "/resize":
                 data, width, height = prepare(raw, limits)
                 payload = {"model": "pillow-resize", "resized": data is not None, "width": width, "height": height,
                            **({"image": base64.b64encode(data).decode()} if data is not None else {})}
-                found = f"-> {width}x{height}" + ("" if data is not None else " (giữ nguyên)")
+                found = {"resized": data is not None, "out_width": width, "out_height": height}
             elif self.path == "/redact":
                 payload = {"model": "pillow-redact", "image": base64.b64encode(redact(image, boxes)).decode()}
-                found = f"{len(boxes)} ô"
+                found = {"boxes": len(boxes)}
             else:
                 payload = {"model": VLM_NAME, **vlm(image)}
-                found = f"{len(payload['text'])} ký tự, legible={payload['legible']}, sensitive={payload['sensitive']}"
-        except Exception as e:  # không trả chi tiết (có thể chứa chữ trong ảnh)
-            print(f"[vision] {self.path[1:]} lỗi: {type(e).__name__}", flush=True)
+                found = {"chars": len(payload["text"]), "legible": payload["legible"],
+                         "sensitive": payload["sensitive"]}
+        except Exception as e:  # không trả chi tiết (có thể chứa chữ trong ảnh), log chỉ có tên lớp lỗi
+            log.write("error", "error", status=500, error=type(e).__name__,
+                      duration_ms=round((time.monotonic() - started) * 1000), **values)
             return self.reply(500, {"error": "modelError"})
-        ms = round((time.monotonic() - started) * 1000)
-        print(f"[vision] {self.path[1:]} {image.width}x{image.height}: {found}, {ms} ms", flush=True)
+        log.write("call", status=200, duration_ms=round((time.monotonic() - started) * 1000), **values, **found)
         self.reply(200, payload)
 
 
 def main():
-    print(f"[vision] đang nạp {OCR_NAME}" + (f" và {VLM_NAME}" if VLM_NAME else " (VLM tắt)") + "...", flush=True)
-    load_models()
+    log = LOGS["vision"]
+    log.write("start", model=OCR_NAME)
+    started = time.monotonic()
+    try:
+        load_models()
+    except Exception as e:
+        log.write("error", "error", model=OCR_NAME, error=type(e).__name__)
+        raise
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"[vision] sẵn sàng tại http://{HOST}:{PORT}", flush=True)
-    server.serve_forever()
+    for name, model in (("ocr", OCR_NAME), ("vlm", VLM_NAME)):
+        if model:
+            LOGS[name].write("ready", model=model, load_ms=round((time.monotonic() - started) * 1000))
+    log.write("ready", device=DEVICE, load_ms=round((time.monotonic() - started) * 1000))
+    print(f"[vision] sẵn sàng tại http://{HOST}:{PORT}" + ("" if VLM_NAME else " (VLM tắt)"), flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        log.write("stop")
 
 
 if __name__ == "__main__":

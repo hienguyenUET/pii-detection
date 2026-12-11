@@ -95,5 +95,75 @@ class PrepareTest(unittest.TestCase):
         self.assertEqual(decode(encoded(image, "PNG")).tobytes(), out.tobytes())
 
 
+class VisionLogTest(unittest.TestCase):
+    """Mỗi endpoint ghi một dòng vào đúng file, chỉ số liệu; OCR / VLM được thay bằng hàm giả."""
+    SECRET = "Nguyễn Văn Bí Mật"
+
+    def setUp(self):
+        import tempfile
+        import threading
+        from http.server import ThreadingHTTPServer
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from servicelog import ServiceLog
+
+        self.dir = Path(tempfile.mkdtemp())
+        logs = {name: ServiceLog(name, log.fields, self.dir, echo=False) for name, log in server.LOGS.items()}
+        secret = self.SECRET
+        regions = [{"text": secret, "score": 0.9, "box": [1, 1, 5, 5], "words": None},
+                   {"text": "", "score": 0, "box": None, "words": None}]
+
+        def fake_vlm(_):
+            raise ValueError(f"không đọc được {secret}")
+
+        patcher = patch.multiple(server, LOGS=logs, VLM=object(), ocr=lambda _: regions, vlm=fake_vlm)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.addCleanup(self.http.server_close)
+        self.addCleanup(self.http.shutdown)
+
+    def post(self, path: str, body: dict) -> int:
+        import http.client
+        import json
+        con = http.client.HTTPConnection("127.0.0.1", self.http.server_address[1], timeout=10)
+        try:
+            con.request("POST", path, json.dumps(body), {"content-type": "application/json", "X-Request-Id": "r-1"})
+            response = con.getresponse()
+            response.read()
+            return response.status
+        finally:
+            con.close()
+
+    def lines(self, name: str) -> list[dict]:
+        import json
+        text = (self.dir / f"{name}.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("Bí Mật", text)
+        return [json.loads(line) for line in text.splitlines()]
+
+    def test_each_endpoint_logs_to_its_own_file(self):
+        image = encoded(Image.new("RGB", (40, 20), "white"), "PNG")
+        self.assertEqual(self.post("/ocr", {"image": image}), 200)
+        self.assertEqual(self.post("/vlm", {"image": image}), 500)
+        self.assertEqual(self.post("/resize", {"image": image, "limits": None}), 200)
+        self.assertEqual(self.post("/redact", {"image": image, "boxes": [{"box": [1, 1, 9, 9], "text": "[X_1]"}]}),
+                         200)
+        self.assertEqual(self.post("/ocr", {"image": "khong-phai-base64"}), 400)
+        [ocr, bad] = self.lines("ocr")
+        self.assertEqual({k: v for k, v in ocr.items() if k not in ("ts", "duration_ms")},
+                         {"service": "ocr", "level": "info", "event": "call", "request_id": "r-1", "status": 200,
+                          "model": server.OCR_NAME, "width": 40, "height": 20, "regions": 2,
+                          "chars": len(self.SECRET), "empty_regions": 1})
+        self.assertEqual((bad["event"], bad["status"], bad["error"]), ("reject", 400, "badRequest"))
+        [vlm] = self.lines("vlm")
+        self.assertEqual((vlm["event"], vlm["level"], vlm["error"], vlm["request_id"]),
+                         ("error", "error", "ValueError", "r-1"))
+        resize, redact = self.lines("vision")
+        self.assertEqual((resize["endpoint"], resize["resized"], resize["out_width"]), ("resize", False, 40))
+        self.assertEqual((redact["endpoint"], redact["boxes"]), ("redact", 1))
+
+
 if __name__ == "__main__":
     unittest.main()

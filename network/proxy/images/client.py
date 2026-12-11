@@ -25,6 +25,11 @@ from collections import OrderedDict
 from threading import Lock
 from urllib.parse import urlsplit
 
+try:
+    from .. import request_id
+except ImportError:  # inspector chạy trực tiếp: proxy/ nằm trong sys.path
+    import request_id
+
 MAX_TEXT = 50_000  # ký tự tối đa của một vùng OCR / bản chép của VLM
 PNG = b"\x89PNG\r\n\x1a\n"
 JPEG = b"\xff\xd8\xff"
@@ -142,7 +147,7 @@ class VisionClient:
         request = urllib.request.Request(self.url + path, method="POST",
                                          data=json.dumps({"image": base64.b64encode(image).decode(), **extra},
                                                          ensure_ascii=False).encode(),
-                                         headers={"content-type": "application/json"})
+                                         headers={"content-type": "application/json", **request_id.headers()})
         with self._opener.open(request, timeout=self.timeout) as response:
             return json.loads(response.read())
 

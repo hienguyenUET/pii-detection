@@ -1,0 +1,34 @@
+/* Monitoring › Service (ServiceHealth.jsx). Màu service dùng lại chip log-s-* của tab Logs (luôn kèm tên).
+   Ô của thanh uptime: màu trạng thái + chú thích chữ + tooltip, không chỉ dựa vào màu. */
+:root { --hl-up: #0aac23; --hl-partial: #f2a600; --hl-down: #dc3c3d; --hl-disabled: #b8c2cc; --hl-none: #e4e7ec; }
+.hl-meta { margin: 0 0 8px; }
+.hl-error { flex-basis: 100%; }
+.hl-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0 0 12px; }
+.hl-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.hl-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+.hl-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(480px, 100%), 1fr)); gap: 16px; }
+.hl-panels > .card.hl-panel { margin: 0; min-width: 0; }
+.hl-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-height: 36px; }
+.hl-head h3 { margin: 0; }
+.hl-head .chip.log-s { font-size: 14px; font-weight: 600; padding: 2px 10px 2px 8px; }
+.hl-note { margin: 6px 0 0; }
+.hl-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 14px 0; }
+.hl-stat { border: 1px solid var(--line-soft); border-radius: var(--radius-sm); padding: 8px 10px; min-width: 0; }
+.hl-stat > div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hl-value { font-size: 16px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.4; }
+.hl-bar-wrap { position: relative; }
+.hl-bar { display: flex; gap: 1px; height: 32px; }
+.hl-cell { flex: 1 1 0; min-width: 0; border-radius: 1px; }
+.hl-up { background: var(--hl-up); } .hl-partial { background: var(--hl-partial); } .hl-down { background: var(--hl-down); }
+.hl-disabled { background: var(--hl-disabled); } .hl-none { background: var(--hl-none); }
+.hl-future { background: repeating-linear-gradient(135deg, #f2f4f7 0 3px, #fff 3px 6px); }
+.hl-cell:hover { outline: 2px solid var(--text); outline-offset: 0; }
+.hl-marks { position: relative; height: 10px; }
+.hl-mark { position: absolute; top: 1px; width: 0; height: 0; margin-left: -5px; border: 5px solid transparent;
+  border-top: 0; border-bottom: 8px solid var(--accent); }
+.hl-axis { display: flex; justify-content: space-between; }
+.hl-panel h4 { margin: 14px 0 6px; font-size: 13px; }
+.hl-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 13px; }
+.hl-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.hl-list .badge { min-width: 96px; justify-content: center; }
+@media (max-width: 600px) { .hl-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

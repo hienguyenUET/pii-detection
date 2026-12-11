@@ -1,8 +1,10 @@
-import { Checkbox, FormControlLabel, Paper } from "@mui/material";
+import { Paper } from "@mui/material";
 import { useEffect, useState } from 'react';
-import { FixedButton, time, useAdmin } from './ui.jsx';
+import { ActionMenu, FilterSelect, FixedButton, time, useAdmin } from './ui.jsx';
 import { suggestId } from './endpointData.js';
 const NEEDS = new Set(['unknown-block', 'unknown-pass']);
+// Lọc: tất cả, hoặc chỉ API chưa khớp dòng nào trong Endpoint config (version đang kích hoạt).
+const SCOPES = [['unmatched', 'Chưa có trong Endpoint config'], ['all', 'Tất cả endpoint']];
 export function Seen({
   active
 }) {
@@ -14,7 +16,7 @@ export function Seen({
     setPendingEndpoint
   } = useAdmin();
   const [rows, setRows] = useState([]),
-    [onlyOpen, setOnlyOpen] = useState(true);
+    [scope, setScope] = useState('unmatched');
   async function load() {
     try {
       setRows((await api('/api/seen')).rows);
@@ -25,12 +27,14 @@ export function Seen({
   useEffect(() => {
     if (active) load();
   }, [active]);
-  const shown = rows.filter(row => !onlyOpen || NEEDS.has(row.now?.decision));
+  const shown = rows.filter(row => scope === 'all' || !row.now?.endpoint);
   return <>
-    <div className="section-head"><div><h2>Endpoint proxy đã gặp</h2><p className="muted">Chỉ lưu host, method, path (đoạn giống id thay bằng {'{id}'}) và tên khoá body; không có nội dung. Cột “Hiện tại” tính theo version đang kích hoạt.</p></div>
-      <div className="row"><FormControlLabel className="inline" control={<Checkbox checked={onlyOpen} onChange={e => setOnlyOpen(e.target.checked)} />} label="Chỉ endpoint cần cấu hình" />
-        <FixedButton onClick={load}>Tải lại</FixedButton>{isAdmin && <FixedButton className="ghost" onClick={async () => {
-          if (!confirm('Xoá toàn bộ danh sách endpoint đã gặp? (không ảnh hưởng bảng endpoint)')) return;
+    <div className="section-head"><div><h2>API History</h2></div>
+      <div className="row"><FilterSelect label="Lọc API History" className="w-seen" value={scope} options={SCOPES} onChange={e => setScope(e.target.value)} />
+        <ActionMenu aria-label="Thao tác API History" items={[
+          { label: 'Tải lại', icon: 'refresh', onClick: load },
+          ...(isAdmin ? [{ label: 'Xoá danh sách', icon: 'delete', className: 'danger', onClick: async () => {
+          if (!confirm('Xoá toàn bộ danh sách API History? (không ảnh hưởng Endpoint config)')) return;
           try {
             const result = await api('/api/seen/clear', {});
             flash(`Đã xoá ${result.deleted} dòng.`);
@@ -38,19 +42,21 @@ export function Seen({
           } catch (error) {
             if (error.name !== 'AbortError') flash(error.message, true);
           }
-        }}>Xoá danh sách</FixedButton>}</div></div>
-    <Paper className="card table-scroll" variant="outlined"><table className="grid"><thead><tr>{['Host', 'Method', 'Path', 'Hiện tại', 'Số lần', 'Bị chặn', 'Status', 'Khoá body', 'Lần cuối', ''].map((h, i) => <th key={i}>{h}</th>)}</tr></thead>
+        } }] : [])
+        ]} /></div></div>
+    <Paper className="card table-scroll" variant="outlined"><table className="grid" aria-label="API History"><thead><tr>{['Host', 'Method', 'Path', 'Hiện tại', 'Số lần', 'Bị chặn', 'Status', 'Khoá body', 'Lần cuối', ''].map((h, i) => <th key={i}>{h}</th>)}</tr></thead>
       <tbody>{shown.map((row, i) => {
             const now = row.now || {
               decision: 'unknown-block',
-              label: 'Không đọc được bảng endpoint'
+              label: 'Không đọc được Endpoint config'
             };
             return <tr key={i} className={NEEDS.has(now.decision) ? 'needs' : ''}>
           <td>{row.host}</td><td>{row.method}</td><td><code>{row.path}</code></td>
           <td><span className={`badge ${now.decision}`}>{now.label}</span>{now.endpoint && <div className="keys">{now.endpoint}</div>}</td>
           <td className="num">{row.count.toLocaleString('vi-VN')}</td><td className="num">{row.blocked.toLocaleString('vi-VN')}</td><td className="num">{row.last_status ?? '-'}</td>
           <td className="keys">{(row.body_keys || []).join(', ') || row.content_type || ''}</td><td>{time(row.last_seen)}</td>
-          <td>{isAdmin && NEEDS.has(now.decision) && <FixedButton onClick={() => {
+          <td>{isAdmin && NEEDS.has(now.decision) && <ActionMenu items={[
+            { label: 'Cấu hình', icon: 'settings', 'aria-label': `Cấu hình API ${i + 1}`, onClick: () => {
                   setPendingEndpoint({
                     id: suggestId(row),
                     app: '',
@@ -58,13 +64,14 @@ export function Seen({
                     method: row.method,
                     path: row.suggest_path,
                     action: 'block',
-                    note: `từ Đã gặp: ${row.method} ${row.path}`
+                    note: `từ API History: ${row.method} ${row.path}`
                   });
                   navigate('endpoints');
                   flash('Đã thêm dòng nháp. Chọn hành động (Che + parser / Cho qua / Chặn) rồi lưu.');
-                }}>Cấu hình</FixedButton>}</td>
+                } }
+          ]} />}</td>
         </tr>;
-          })}</tbody></table>{!shown.length && <p className="muted empty">Chưa có endpoint nào.</p>}</Paper>
+          })}</tbody></table>{!shown.length && <p className="muted empty">{scope === 'all' || !rows.length ? 'Chưa có endpoint nào.' : 'Mọi API trong API History đều đã có trong Endpoint config.'}</p>}</Paper>
   </>;
 }
 export function Versions({
@@ -108,10 +115,12 @@ export function Versions({
     }
   }
   return <>
-    <div className="section-head"><div><h2>Version policy</h2><p className="muted">Mỗi version là cả bộ policy (rule che + bảng endpoint), không sửa được. Kích hoạt version cũ để quay lại.</p></div><FixedButton onClick={load}>Tải lại</FixedButton></div>
+    <div className="section-head"><div><h2>Version policy</h2></div><FixedButton icon="refresh" onClick={load}>Tải lại</FixedButton></div>
     <Paper className="card table-scroll" variant="outlined"><table className="grid"><thead><tr>{['Version', 'Tạo lúc', 'Người tạo', 'Ghi chú', 'SHA-256', ''].map((h, i) => <th key={i}>{h}</th>)}</tr></thead>
       <tbody>{data.versions.map(v => <tr key={v.version}><td className="num">v{v.version}</td><td>{time(v.created_at)}</td><td>{v.author}</td><td>{v.note}</td><td><code>{v.sha256.slice(0, 12)}</code></td>
-        <td>{v.active ? <span className="badge active">Đang dùng</span> : isAdmin && <FixedButton disabled={activating} onClick={() => activate(v.version)}>Kích hoạt</FixedButton>}</td></tr>)}</tbody></table></Paper>
+        <td>{v.active ? <span className="badge active">Đang dùng</span> : isAdmin && <ActionMenu disabled={activating} items={[
+          { label: 'Kích hoạt', icon: 'activate', 'aria-label': `Kích hoạt version ${v.version}`, onClick: () => activate(v.version) }
+        ]} />}</td></tr>)}</tbody></table></Paper>
     <Paper className="card table-scroll" variant="outlined"><h3>Lịch sử</h3><table className="grid"><thead><tr>{['Lúc', 'Việc', 'Version', 'Người làm', 'Ghi chú'].map(h => <th key={h}>{h}</th>)}</tr></thead>
       <tbody>{data.events.map((e, i) => <tr key={i}><td>{time(e.at)}</td><td>{{
                 create: 'Tạo',

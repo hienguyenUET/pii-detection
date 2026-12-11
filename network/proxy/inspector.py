@@ -6,7 +6,9 @@
 
 Nhận dữ liệu CHƯA che từ addon mitmproxy, nên chỉ nghe địa chỉ nội bộ và không cần đường ra internet. Giữ policy
 (Postgres), bảng endpoint, dictionary / regex, gọi NER và vision; ghi endpoint đã gặp. Không ghi audit / trace (addon
-ghi, chỉ bản đã che). Không log body: mỗi request một dòng số liệu.
+ghi, chỉ bản đã che). Không log body: mỗi request một dòng số liệu trong logs/inspector/inspector.jsonl
+(servicelog.py; INSPECTOR_LOG_DIR rỗng = chỉ in stdout, INSPECTOR_LOG_MAX_BYTES, INSPECTOR_LOG_KEEP). Khi gọi NER /
+vision, request_id được gửi kèm header X-Request-Id để log của các service đó nối được với request.
 
     POST /v1/inspect   {request_id, host, method, path, content_type, websocket, body (base64)} -> Decision (JSON)
     GET  /v1/hosts     host được giải mã HTTPS theo version đang kích hoạt
@@ -33,22 +35,30 @@ load_env_file(ENV_FILE)
 
 # Import sau khi nạp .env: lõi đọc biến môi trường lúc import.
 try:  # import từ test (package proxy)
-    from . import database, pipeline
+    from . import database, pipeline, request_id
     from .images import scan as images
     from .inspection import to_wire
     from .seen import SeenRecorder
+    from .servicelog import ServiceLog
 except ImportError:  # chạy trực tiếp: python proxy/inspector.py
     import database  # noqa: E402
     from images import scan as images  # noqa: E402
     import pipeline  # noqa: E402
+    import request_id  # noqa: E402
     from inspection import to_wire  # noqa: E402
     from seen import SeenRecorder  # noqa: E402
+    from servicelog import ServiceLog  # noqa: E402
 
 HOST = os.environ.get("INSPECTOR_HOST", "127.0.0.1")
 PORT = int(os.environ.get("INSPECTOR_PORT", "8092"))
 MAX_BYTES = int(os.environ.get("INSPECTOR_MAX_BYTES", str(64 * 1024 * 1024)))
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 METHOD = re.compile(r"[A-Z]{1,16}")
+# Một dòng cho mỗi request: quyết định và số liệu, không body, không path (path nằm trong audit.jsonl của proxy).
+LOG = ServiceLog.from_env("inspector", "INSPECTOR", {
+    "action": "word", "rule": "word", "blocked_by": "word", "endpoint": "word", "host": "word", "method": "word",
+    "masked": "int", "labels": "counts", "policy_version": "int", "unscanned_files": "int"},
+    Path(__file__).resolve().parent.parent / "logs" / "inspector")
 
 
 class BadRequest(Exception):
@@ -98,16 +108,25 @@ class Inspector:
     def inspect(self, request: dict) -> dict:
         started = time.monotonic()
         headers = [("content-type", request["content_type"])] if request["content_type"] else []
-        decision = pipeline.inspect(request["host"], request["method"], request["path"], headers, request["raw"],
-                                    request["websocket"], request["request_id"])
+        token = request_id.CURRENT.set(request["request_id"])
+        try:
+            decision = pipeline.inspect(request["host"], request["method"], request["path"], headers, request["raw"],
+                                        request["websocket"], request["request_id"])
+        finally:
+            request_id.CURRENT.reset(token)
         if decision.action != "ignore" and self.recorder is not None:
             ctx = decision.ctx
             self.recorder.add(ctx["host"], ctx["method"], ctx["path"], decision.endpoint, decision.rule_action,
                               decision.action == "block", decision.status if decision.action == "block" else None,
                               request["content_type"], decision.keys)
-        masked = sum((decision.ctx.get("masked") or {}).values())
-        print(f"[inspector] {request['request_id']} {decision.action} {decision.rule_action} "
-              f"masked={masked} {int((time.monotonic() - started) * 1000)}ms", flush=True)
+        ctx = decision.ctx
+        labels = ctx.get("masked") or {}
+        LOG.write("call", "warn" if decision.action == "block" else "info", request_id=request["request_id"],
+                  status=decision.status, duration_ms=int((time.monotonic() - started) * 1000),
+                  action=decision.action, rule=decision.rule_action, blocked_by=decision.blocked_by or None,
+                  endpoint=decision.endpoint, host=request["host"], method=request["method"],
+                  masked=sum(labels.values()), labels=labels, policy_version=ctx.get("policy_version"),
+                  unscanned_files=ctx.get("unscanned_files"))
         return to_wire(decision)
 
     def hosts(self) -> dict:
@@ -170,16 +189,19 @@ class Handler(BaseHTTPRequestHandler):
             length = -1
         if length < 0 or length > MAX_BYTES * 4 // 3 + 4096:  # base64 + phần JSON
             self.close_connection = True
+            LOG.write("reject", "warn", status=413, error="tooLarge")
             return self.json(413, {"error": "tooLarge"})
         try:
             request = parse_request(json.loads(self.rfile.read(length) or b"null"))
             if len(request["raw"]) > MAX_BYTES:
+                LOG.write("reject", "warn", request_id=request["request_id"], status=413, error="tooLarge")
                 return self.json(413, {"error": "tooLarge"})
             self.json(200, self.inspector.inspect(request))
         except (BadRequest, ValueError) as error:  # JSONDecodeError là ValueError
+            LOG.write("reject", "warn", status=400, error="badRequest")
             self.json(400, {"error": "badRequest", "detail": str(error) if isinstance(error, BadRequest) else "json"})
         except Exception as error:  # không trả chi tiết: có thể chứa nội dung request
-            print(f"[inspector] lỗi: {type(error).__name__}", flush=True)
+            LOG.write("error", "error", status=500, error=type(error).__name__)
             self.json(500, {"error": "inspectorError"})
 
 
@@ -215,6 +237,7 @@ def main() -> None:
     recorder = SeenRecorder(pipeline.POLICY)
     recorder.start()
     server = make_server(Inspector(recorder))
+    LOG.write("ready", policy_version=pipeline.DETECTOR.snapshot().version)
     print(f"[inspector] sẵn sàng tại http://{HOST}:{PORT}", flush=True)
     try:
         server.serve_forever()
@@ -223,6 +246,7 @@ def main() -> None:
     finally:
         server.server_close()
         recorder.stop()
+        LOG.write("stop")
 
 
 if __name__ == "__main__":

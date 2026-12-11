@@ -1,4 +1,4 @@
-# Image dùng chung cho proxy (mitmproxy), Admin UI và công cụ khởi tạo Postgres.
+# Image dùng chung cho proxy (mitmproxy), inspector, Admin UI, control (giám sát / restart) và công cụ khởi tạo Postgres.
 # CA của mitmproxy, credential DB, CSV/catalog và log chỉ mount lúc chạy, không nhúng vào image.
 FROM node:24-alpine AS admin-ui
 WORKDIR /ui
@@ -22,5 +22,6 @@ RUN uv sync --frozen --no-install-project
 COPY proxy/ proxy/
 COPY db/ db/
 COPY admin/ admin/
+COPY control/ control/
 COPY --from=admin-ui /static/ admin/static/
 CMD ["python", "proxy/interceptor.py"]

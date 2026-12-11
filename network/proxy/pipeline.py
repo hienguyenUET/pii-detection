@@ -170,18 +170,25 @@ class Inspection:
             spans[-1].update(status="error", error=reason)
         return d
 
-    def unsent(self, original: dict, fields, blocked=()) -> None:
-        """Bị chặn sau khi quét: không gửi gì; trace lưu bản che hết mọi nhãn (kể cả allow_labels)."""
+    def unsent(self, original: dict, fields, blocked=(), rules=()) -> None:
+        """Bị chặn sau khi quét: không gửi gì; trace lưu bản che hết mọi nhãn (kể cả allow_labels và keyword action
+        pass). `blocked`: nhãn bị chặn, `rules`: keyword action block đã gặp."""
         trace = self.decision.trace
         trace["blocked_labels"] = list(blocked)
         for finding in trace["findings"]:
-            finding["blocked"] = finding["label"] in blocked
+            finding["blocked"] = finding["label"] in blocked or finding["rule"] in rules
         try:
-            trace["body"] = DETECTOR.session(detection=self.detection, snapshot=self.snapshot).mask_fields(original,
-                                                                                                        fields)
+            trace["body"] = DETECTOR.session(detection=self.detection, snapshot=self.snapshot,
+                                             strict=True).mask_fields(original, fields)
         except Exception:  # không che được thì không lưu body
             trace["body"] = None
         trace["body_note"] = "unsent"
+
+    def keyword_block(self, original: dict, fields, rules, prefix: str) -> Decision:
+        """Gặp keyword action block. Lý do chỉ ghi tên rule, không ghi giá trị keyword."""
+        names = sorted(rule.removeprefix("dictionary.json:") for rule in rules)
+        self.unsent(original, fields, rules=set(rules))
+        return self.block(403, "permission_error", f"{prefix}có keyword bị chặn (rule {', '.join(names)})", "keyword")
 
     # --- luồng chính -----------------------------------------------------------------------------------------------
     def run(self) -> Decision:
@@ -278,6 +285,8 @@ class Inspection:
         if blocked:
             self.unsent(original, fields, blocked)
             return self.block(403, "permission_error", f"Không được gửi dữ liệu loại {', '.join(blocked)}", "label")
+        if sess.blocked_rules:
+            return self.keyword_block(original, fields, sess.blocked_rules, "")
         allow_files = policy.get("allow_unscanned_files") is True  # thiếu khoá = chặn
         scan = None
         found = ([image for name in fields for image in images.image_blocks(body.get(name), name)]
@@ -305,6 +314,8 @@ class Inspection:
             masked, allowed = dict(sess.masked), dict(sess.allowed)
             trace["findings"] = sess.findings
             d.ctx.update(images=summary, masked=masked, allowed_unmasked=allowed)
+            if scan.blocked_rules and not scan.blocked_labels:
+                return self.keyword_block(original, fields, scan.blocked_rules, "Ảnh đính kèm bị chặn: ")
             if scan.blocked:
                 labels = sorted(scan.blocked_labels | scan.unmaskable)
                 self.unsent(original, fields, labels)

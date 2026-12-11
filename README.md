@@ -15,7 +15,8 @@ Proxy **không xác thực thiết bị hay tài khoản**: mọi request dùng 
 | `network/proxy/pipeline.py` | Lõi quyết định một request theo bảng endpoint (chạy trong inspector): che, cho qua, chặn |
 | `network/proxy/inspection.py`, `inspector_client.py` | Kết quả kiểm tra (`Decision`) và JSON trao đổi; client của addon, kiểm tra chặt định dạng trả về |
 | `network/proxy/endpoints.py`, `parsers.py` | Bảng endpoint có version và parser theo định dạng body (`anthropic_messages`, `openai_api`) |
-| `network/admin/` | Admin UI :8070: đăng nhập `accounts.users`, sửa bảng endpoint, endpoint đã gặp, version policy, Traces và Monitoring (đọc `traces.db` chỉ đọc) |
+| `network/admin/` | Admin UI :8070: đăng nhập `accounts.users`, sửa bảng endpoint, endpoint đã gặp, version policy, Traces và Monitoring (đọc `traces.db` / `health.db` chỉ đọc, restart service qua bên giám sát) |
+| `network/control/` | Bên giám sát ([thiết kế](docs/design/2026-12-11-service-health.md)): lịch sử health (`logs/health/health.db`), API restart có token; `stack.py` dùng trên máy dev, `control/docker.py` là container `control` |
 | `network/ner/` | Service NER :8090, phát hiện tên người và địa chỉ |
 | `network/vision/` | Service :8091, OCR / VLM / resize / che chữ trên ảnh |
 | `network/data/` | `catalog.json` và CSV mẫu cho dictionary; chỉnh file được nạp lại khi thay đổi |
@@ -43,7 +44,9 @@ uv run admin                                   # terminal 2: Admin UI, tự tả
 - inspector: kho policy trống thì nạp `proxy/policy.json` + `proxy/rules/` (gồm `rules/endpoints.json`) thành version 1; version đang kích hoạt tạo trước khi có bảng endpoint thì inspector tự tạo version mới = bản đó + `endpoints.json`;
 - mitmproxy tạo CA ở `network/secrets/mitmproxy/` (không commit, không đưa vào image).
 
-Ctrl+C dừng proxy rồi tới inspector, vision, NER. Một service dừng giữa chừng thì cả nhóm dừng, không chạy proxy thiếu service.
+Ctrl+C dừng proxy rồi tới inspector, vision, NER. Một service tự dừng giữa chừng thì cả nhóm dừng, không chạy proxy thiếu service.
+
+Launcher cũng là bên giám sát: mỗi 30 giây ghi trạng thái proxy, inspector, NER, OCR, VLM vào `logs/health/health.db` (Monitoring › Service), và mở API điều khiển trên `127.0.0.1:8093` (`CONTROL_PORT`, rỗng = tắt) để Admin UI restart **từng** process do launcher mở mà không dừng cả nhóm. Token nằm ở `network/secrets/control/control.token` (tự sinh lần đầu, 0600). Service được dùng lại (đang chạy sẵn) thì không restart được từ UI.
 
 - URL NER / vision trống: service đó tắt, không chạy. Đã chạy sẵn (ví dụ tự mở ở terminal khác): dùng lại, không tắt khi dừng proxy.
 - `uv run proxy --no-services`: chỉ proxy (inspector phải đang chạy, nếu không proxy dừng ngay).
@@ -66,7 +69,7 @@ sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keyc
 | Codex CLI | `HTTPS_PROXY=http://127.0.0.1:8080 codex` sau khi tin CA trong Keychain (chưa kiểm chứng; path `/backend-api/codex/responses` trong bảng là giả định) |
 | claude.ai, ChatGPT (trình duyệt, app desktop) | System Settings > Network > Proxies: Web proxy + Secure web proxy `127.0.0.1:8080` |
 
-Bảng endpoint mặc định mới có parser cho API Anthropic / OpenAI (Claude Code, SDK, Codex). Với `claude.ai` và `chatgpt.com`, request có body chưa khớp endpoint nào **bị chặn** (gửi tin nhắn trên web sẽ lỗi) cho tới khi admin cấu hình: mở Admin UI > **Đã gặp** để xem endpoint proxy đã gặp, bấm **Cấu hình** để thêm dòng, chọn Che (cần parser) / Cho qua / Chặn rồi lưu và kích hoạt. Proxy nhận version mới trong vài giây, không cần khởi động lại.
+Bảng endpoint mặc định mới có parser cho API Anthropic / OpenAI (Claude Code, SDK, Codex). Với `claude.ai` và `chatgpt.com`, request có body chưa khớp endpoint nào **bị chặn** (gửi tin nhắn trên web sẽ lỗi) cho tới khi admin cấu hình: mở Admin UI > **API History** để xem endpoint proxy đã gặp, bấm **Cấu hình** để thêm dòng, chọn Che (cần parser) / Cho qua / Chặn rồi lưu và kích hoạt. Proxy nhận version mới trong vài giây, không cần khởi động lại.
 
 Thử không gọi provider (endpoint không có trong bảng nên bị proxy chặn, trả 403):
 
@@ -106,7 +109,9 @@ docker compose up -d
 docker compose logs -f proxy
 ```
 
-Compose có `db-secrets`, `postgres`, `init`, `proxy`, `inspector`, `admin`, `ner`, `vision`; `docker compose up -d proxy` tự bật Postgres, NER, vision rồi inspector trước (`depends_on` chờ healthcheck), container proxy chạy thẳng `interceptor.py`, không dùng launcher. CA của mitmproxy mount từ `network/secrets/mitmproxy/`. Tạo tài khoản admin: `docker compose run --rm admin python admin/users.py add <tên> --role admin`. Project tên `pii-network`, dùng volume Postgres riêng với demo cũ. Không có bước seed tài khoản hay enroll thiết bị. Lần build model đầu có thể tải nhiều GB.
+Compose có `db-secrets`, `postgres`, `init`, `proxy`, `inspector`, `admin`, `ner`, `vision`, `control`; `docker compose up -d proxy` tự bật Postgres, NER, vision rồi inspector trước (`depends_on` chờ healthcheck), container proxy chạy thẳng `interceptor.py`, không dùng launcher. CA của mitmproxy mount từ `network/secrets/mitmproxy/`. Tạo tài khoản admin: `docker compose run --rm admin python admin/users.py add <tên> --role admin`. Project tên `pii-network`, dùng volume Postgres riêng với demo cũ. Không có bước seed tài khoản hay enroll thiết bị. Lần build model đầu có thể tải nhiều GB.
+
+Container `control` (`control/docker.py`) là bên giám sát: đọc trạng thái container và kết quả healthcheck của Docker để ghi `logs/health/health.db`, và restart `proxy` / `inspector` / `ner` / `vision` khi Admin UI yêu cầu (mạng internal `control`, token ở `network/secrets/control/`). Nó giữ `/var/run/docker.sock` (quyền tương đương root trên máy) nhưng chỉ gọi 3 đường cố định của Docker API và chỉ cho 4 service của project `pii-network`.
 
 Proxy :8080 và Admin UI :8070 chỉ publish trên loopback. Inspector, NER, vision và Postgres không publish cổng, nằm trong mạng internal. Chỉ proxy có đường ra internet, và proxy chỉ thấy inspector (mạng `inspect`): không tới được Postgres, NER, vision, không giữ credential DB hay CSV. Không có laptop demo được tạo sẵn.
 
@@ -121,7 +126,11 @@ Một version policy gồm `policy.json`, `regex.json`, `names.json`, `dictionar
 - **Chặn** (`block`): trả lỗi, không gửi gì.
 - Request có body không khớp dòng nào: theo cột "Chưa cấu hình" của host (mặc định chặn). Request không có body (GET...) đi qua. WebSocket chỉ qua khi có dòng `pass`.
 
-Admin UI ghi mỗi lần lưu thành version mới (tác giả là tài khoản đăng nhập), có thể kích hoạt lại version cũ. Role `viewer` chỉ xem. Tab **Đã gặp** chỉ lưu host, method, path đã chuẩn hoá (id thay bằng `{id}`) và tên khoá của body, không có nội dung.
+Admin UI ghi mỗi lần lưu thành version mới (tác giả là tài khoản đăng nhập), có thể kích hoạt lại version cũ. Role `viewer` chỉ xem. Tab **API History** chỉ lưu host, method, path đã chuẩn hoá (id thay bằng `{id}`) và tên khoá của body, không có nội dung.
+
+Tab **Rule Configuration** (chỉ admin) cho thêm/sửa/xoá, bật/tắt keyword, regex (không sắp lại thứ tự); sửa danh sách từ cho rule tên người và ngưỡng NER/OCR. Mỗi keyword/regex chọn **Dùng chung NER, OCR, VLM** hoặc chọn riêng một hay nhiều lớp. Nhóm rule tên người cũng chọn được phạm vi. Lưu thành một version rồi kích hoạt; regex sai, ngưỡng sai hoặc version đang sửa đã cũ thì từ chối lưu và giữ bản nháp. Rule cũ mặc định dùng chung. Dữ liệu CSV theo catalog vẫn dùng chung cho mọi lớp.
+
+Trong JSON, trường tuỳ chọn `applies_to` của mỗi mục `dictionary.terms`, `regex.patterns` và của `names` nhận danh sách không rỗng gồm `ner`, `ocr`, `vlm`; ví dụ `"applies_to": ["ocr", "vlm"]`. `ner` là đường quét chữ (keyword/regex chạy trước model NER); ảnh không gọi NER. VLM chỉ chạy khi OCR cần kiểm tra thêm, nên rule chỉ dành cho VLM không chạy trên ảnh được OCR kết luận ngay. Khi đọc lại ảnh đã che theo từ, OCR kiểm tra cả rule OCR và VLM để phát hiện dữ liệu còn sót.
 
 Admin UI dùng bố cục dashboard Material: sidebar trên desktop, Drawer điều hướng trên mobile; theme màu/typography tập trung tại `network/admin/ui/src/main.jsx`. Các control dùng MUI Select, TextField, Checkbox và Button; nút có kích thước cố định. Font Roboto được build và phục vụ cùng ứng dụng, không tải font từ bên ngoài lúc mở trang.
 
@@ -139,6 +148,7 @@ Tab **Monitoring** đọc bảng `metrics` (số liệu theo giờ, không có n
 - **Hiệu năng**: p50 / p95 / p99 từng bước, lần gọi NER / vision, cache, model đã dùng.
 - **Luồng**: đồ thị luồng tổng hợp (số request qua / bị chặn tại từng bước) và sơ đồ ứng dụng → quy tắc endpoint → kết quả.
 - **Phát hiện**: theo service, nhãn, rule.
+- **Service** ([thiết kế](docs/design/2026-12-11-service-health.md)): mỗi service một panel (Proxy, Inspector, NER, OCR, VLM) với trạng thái hiện tại, % uptime, thời gian down, số sự cố, thời gian không có dữ liệu, độ trễ healthz và thanh uptime 90 ô. Khoảng mặc định 7 ngày; chọn 24 giờ / 30 / 90 ngày hoặc tuỳ chọn từ–đến (tối đa 90 ngày, dữ liệu cũ hơn tự xoá). Không có dữ liệu (bên giám sát tắt) hiện màu xám, không tính là down. Nút **Restart** chỉ admin thấy, có hộp xác nhận nêu ảnh hưởng, tối đa 1 lần / phút mỗi service; OCR và VLM chạy chung process vision nên restart cả hai. Mỗi lần restart ghi lại người yêu cầu và kết quả.
 
 Tất cả request dùng phần `default` trong policy đang kích hoạt. Các mục `departments` cũ vẫn được giữ để đọc/import kho policy hiện có, chưa được dùng để chọn policy cho request network. Policy mặc định che mọi nhãn phát hiện được và chặn ảnh/tệp chưa quét được; PDF, ảnh URL và file id chưa được quét nội dung.
 
@@ -164,16 +174,19 @@ Credential nằm ở `network/secrets/database.url` (inspector) và `network/sec
 
 Audit ở `network/logs/audit.jsonl`; trace ở `network/logs/traces.db`, giữ 2000 request gần nhất (`PROXY_TRACE_KEEP=0` tắt trace và metrics). Bảng `metrics` trong cùng file không bị giới hạn này cắt và không tự xoá; xoá bằng tay khi cần (`DELETE FROM metrics WHERE hour < '2026-01-01'`, chạy khi proxy dừng). Chỉ request có body hoặc bị chặn mới có audit/trace. Header token/cookie bị thay bằng `***`; body chỉ lưu bản đã che; endpoint `pass` không lưu body; phản hồi chỉ lưu cho endpoint `mask` (có thể chứa giá trị policy cho phép và câu trả lời của provider). Xem trên Admin UI > **Traces**, hoặc đọc cục bộ bằng SQLite / `proxy/traces.py`.
 
+Log của từng service ([thiết kế](docs/design/2026-12-11-service-logs.md)): mỗi service tự ghi file JSONL của mình, chỉ có số liệu (không chữ, ảnh hay body), kèm `request_id` mà inspector gửi qua header `X-Request-Id`: `network/logs/inspector/inspector.jsonl`, `network/logs/ner/ner.jsonl`, `network/logs/vision/{ocr,vlm,vision}.jsonl`. Mọi file log, kể cả `audit.jsonl`, xoay vòng ở 10 MB và giữ 5 bản (`*_LOG_DIR` để rỗng thì chỉ in stdout; `*_LOG_MAX_BYTES`, `*_LOG_KEEP`; audit dùng `PROXY_AUDIT_MAX_BYTES`, `PROXY_AUDIT_KEEP`). Admin UI > **Logs** đọc gộp các file này theo thời gian và lọc được theo service, mức, request; viewer không thấy câu hỏi đã che / IP trong log của proxy.
+
 ## Kiểm thử
 
 Từ `network/`, cần Postgres local có quyền tạo database/role (đổi bằng `DEPT_TEST_ADMIN_URL`):
 
 ```sh
 uv run python -m unittest discover -s proxy -p 'test_*.py'
-uv run python -m unittest admin.test_admin admin.test_dev db.test_setup
+uv run python -m unittest discover -s control -p 'test_*.py'
+uv run python -m unittest admin.test_admin admin.test_logs admin.test_dev db.test_setup
 ```
 
-Test tạo database tạm, chạy mitmproxy thật → inspector thật (HTTP) → upstream HTTPS giả trên `localhost`, không gọi provider thật; có test kiểm tra process mitmproxy không nạp lõi / Postgres. Test phần xử lý ảnh không cần model chạy từ `network/vision/`: `uv run python -m unittest test_server`.
+Test tạo database tạm, chạy mitmproxy thật → inspector thật (HTTP) → upstream HTTPS giả trên `localhost`, không gọi provider thật; có test kiểm tra process mitmproxy không nạp lõi / Postgres. Test phần xử lý ảnh và log của vision không cần model chạy từ `network/vision/`: `uv run python -m unittest test_server`; log của NER (model giả) chạy từ `network/ner/` bằng cùng lệnh.
 
 Kiểm thử UI React (từ gốc repo):
 

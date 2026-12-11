@@ -97,8 +97,8 @@ TOKEN_COLUMNS = dict(zip(TOKEN_KEYS, ("input_tokens", "output_tokens", "cache_re
 SERVICES = ("dictionary", "regex", "names", "ner", "ocr", "vlm")
 # passed: gửi đi, không che gì; filtered: đã che rồi gửi; blocked: không gửi; failed: client huỷ / lỗi upstream.
 RESULTS = ("passed", "filtered", "blocked", "failed")
-BLOCKED_BY = ("endpoint", "label", "image", "file", "format", "policy_error", "detection_error", "ner_error",
-              "vision_error", "inspector_error", "proxy_error")  # như inspection.BLOCKED_BY (module này không import nó)
+BLOCKED_BY = ("endpoint", "label", "keyword", "image", "file", "format", "policy_error", "detection_error",
+              "ner_error", "vision_error", "inspector_error", "proxy_error")  # như inspection.BLOCKED_BY (module này không import nó)
 # Các bước đo độ trễ: tổng, inspector, các span của inspector, lớp detector, ảnh, provider.
 STEPS = ("total", "inspect", "policy", "mask", "dictionary", "regex", "ner", "names", "images", "resize", "ocr",
          "image_detect", "vlm", "redact", "recheck", "upstream")
@@ -279,7 +279,7 @@ def flow_of(row: dict, detail: dict) -> dict:
     by = row.get("blocked_by") or ""
     at = None
     if result == "blocked":
-        if by == "label":
+        if by in ("label", "keyword"):
             blocked = [f for f in findings if f.get("blocked")] or findings
             at = service_of(blocked[0]) if blocked else "result"
         elif by == "format":

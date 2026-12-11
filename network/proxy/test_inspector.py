@@ -11,9 +11,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from proxy import inspection, inspector, pipeline
+from proxy import inspection, inspector, pipeline, request_id
 from proxy.endpoints import parse_endpoints
+from proxy.images.client import VisionClient
 from proxy.inspector_client import InspectorClient, InspectorUnavailable
+from proxy.ner.client import NerClient
+from proxy.servicelog import ServiceLog
 
 ENDPOINTS = parse_endpoints({"hosts": [{"host": "api.anthropic.com"}, {"host": "*.example.com"}], "endpoints": [
     {"id": "messages", "host": "api.anthropic.com", "method": "POST", "path": "/v1/messages", "action": "mask",
@@ -42,6 +45,12 @@ class InspectorApiTest(unittest.TestCase):
     def setUp(self):
         snapshot = SimpleNamespace(version=7, sha256="ab" * 32, endpoints=ENDPOINTS)
         patcher = patch.object(pipeline, "DETECTOR", SimpleNamespace(snapshot=lambda: snapshot))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        import tempfile
+        self.log_dir = Path(tempfile.mkdtemp())
+        patcher = patch.object(inspector, "LOG", ServiceLog("inspector", inspector.LOG.fields, self.log_dir,
+                                                            echo=False))
         patcher.start()
         self.addCleanup(patcher.stop)
         self.server = serve(type("H", (inspector.Handler,), {"inspector": inspector.Inspector()}))
@@ -89,6 +98,66 @@ class InspectorApiTest(unittest.TestCase):
                 "body": base64.b64encode("Nguyễn Văn An".encode()).decode()}).encode())
         self.assertEqual(status, 500)
         self.assertNotIn("Nguyễn", json.dumps(data, ensure_ascii=False))
+        [entry] = self.log_lines()
+        self.assertEqual((entry["event"], entry["status"], entry["error"]), ("error", 500, "RuntimeError"))
+
+    def log_lines(self) -> list[dict]:
+        text = (self.log_dir / "inspector.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("Nguyễn", text)
+        return [json.loads(line) for line in text.splitlines()]
+
+    def test_each_request_writes_one_log_line_and_sets_the_request_id_for_ner_and_vision(self):
+        seen = []
+
+        def fake_inspect(*args):
+            seen.append(request_id.CURRENT.get())
+            return inspection.Decision("block", 403, blocked_by="label", endpoint="messages", rule_action="mask",
+                                       ctx={"request_id": args[-1], "policy_version": 7,
+                                            "masked": {"PERSON_NAME": 2}})
+        with patch.object(pipeline, "inspect", side_effect=fake_inspect):
+            status, _ = post(self.server.server_port, "/v1/inspect", json.dumps({
+                "request_id": "req-42", "host": "api.anthropic.com", "method": "POST", "path": "/v1/messages",
+                "body": base64.b64encode("Nguyễn Văn An".encode()).decode()}).encode())
+        self.assertEqual((status, seen, request_id.CURRENT.get()), (200, ["req-42"], None))
+        [entry] = self.log_lines()
+        self.assertEqual({k: v for k, v in entry.items() if k not in ("ts", "duration_ms")},
+                         {"service": "inspector", "level": "warn", "event": "call", "request_id": "req-42",
+                          "status": 403, "action": "block", "rule": "mask", "blocked_by": "label",
+                          "endpoint": "messages", "host": "api.anthropic.com", "method": "POST", "masked": 2,
+                          "labels": {"PERSON_NAME": 2}, "policy_version": 7})
+
+
+class RequestIdHeaderTest(unittest.TestCase):
+    """Client NER / vision gửi X-Request-Id của request đang xử lý (để log của service nối được với request)."""
+
+    def test_ner_and_vision_clients_send_the_header(self):
+        headers = []
+
+        class Fake(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("content-length") or 0))
+                headers.append(self.headers.get("x-request-id"))
+                data = json.dumps({"model": "m", "entities": [[]], "regions": []}).encode()
+                self.send_response(200)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = serve(Fake)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}"
+        NerClient(url).entities("không có request")
+        token = request_id.CURRENT.set("req-7")
+        try:
+            NerClient(url).entities("xin chào")
+            VisionClient(url).ocr(b"\x89PNG\r\n\x1a\nanh")
+        finally:
+            request_id.CURRENT.reset(token)
+        self.assertEqual(headers, [None, "req-7", "req-7"])
 
 
 class FakeInspector(BaseHTTPRequestHandler):

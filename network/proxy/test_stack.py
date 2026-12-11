@@ -6,10 +6,12 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+from control import health
 from proxy import stack
 
 # Service giả: /healthz báo sẵn sàng sau FAKE_DELAY giây (FAKE_NEVER: không bao giờ); FAKE_EXIT: thoát ngay với mã
@@ -186,6 +188,108 @@ class StackTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(processes), 1)
         self.assert_all_stopped(processes)
+
+
+
+class SuperviseTest(unittest.TestCase):
+    """Restart từng process qua API điều khiển và lấy mẫu health (stack chạy nền, service giả)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        (self.dir / "service.py").write_text(FAKE_SERVICE)
+        (self.dir / "proxy.py").write_text(FAKE_PROXY)
+        quiet = patch.object(stack, "log")
+        quiet.start()
+        self.addCleanup(quiet.stop)
+
+    def start(self, **kwargs):
+        port = free_port()
+        self.ner = stack.Service("ner", [sys.executable, str(self.dir / "service.py")], self.dir,
+                                 {"FAKE_PORT": str(port)}, f"http://127.0.0.1:{port}/healthz")
+        self.proxy = stack.Service("proxy", [sys.executable, str(self.dir / "proxy.py")], self.dir,
+                                   {"FAKE_MARKER": str(self.dir / "proxy.started")})
+        self.runner = stack.Stack([self.ner], self.proxy, 10, poll=0.05, grace=5, **kwargs)
+        self.code = None
+
+        def run():
+            self.code = self.runner.run()
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.stop)
+        self.wait(lambda: (self.dir / "proxy.started").exists())
+        return port
+
+    def stop(self):
+        self.runner.request_stop()
+        self.thread.join(20)
+
+    def wait(self, condition, seconds=15):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            if time.monotonic() > deadline:
+                self.fail("quá thời gian chờ")
+            time.sleep(0.05)
+
+    def test_restart_one_process_keeps_the_group_running(self):
+        self.start()
+        before = self.ner.process.pid
+        self.runner.restart("ner")
+        self.assertNotEqual(self.ner.process.pid, before)
+        self.assertIsNone(self.ner.process.poll())
+        self.assertIsNone(self.proxy.process.poll())
+        self.assertTrue(self.thread.is_alive())
+        with self.assertRaises(RuntimeError):
+            self.runner.restart("vision")  # không do launcher mở
+        self.ner.process.kill()  # tự dừng (không phải restart): dừng cả nhóm như cũ
+        self.thread.join(20)
+        self.assertEqual(self.code, -9)
+        self.assertIsNotNone(self.proxy.process.poll())
+
+    def test_control_api_restarts_and_sampler_records(self):
+        token = "k" * 40
+        log = health.HealthLog(self.dir / "health.db", step=0.05)
+        self.addCleanup(log.close)
+        control_port = free_port()
+        self.start(health_log=log, probe_fn=lambda: [("proxy", "up", 1), ("ner", "up", 2)],
+                   control_port=control_port, token=token)
+        url = f"http://127.0.0.1:{control_port}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        request = urllib.request.Request(
+            url + "/v1/restart/proxy", data=b'{"actor": "admin"}', method="POST",
+            headers={"authorization": f"Bearer {token}"})
+        before = self.proxy.process.pid
+        with opener.open(request, timeout=5) as response:
+            self.assertEqual(response.status, 202)
+        self.wait(lambda: self.runner.control.status()["services"]["proxy"]["last"] == "ok")
+        self.assertNotEqual(self.proxy.process.pid, before)
+        self.assertTrue(self.thread.is_alive())
+        self.wait(lambda: health.summary(0, 4e9, self.dir / "health.db", now=time.time())["services"]["ner"]
+                  ["current"] == "up")
+        events = health.summary(0, 4e9, self.dir / "health.db")["events"]
+        self.assertEqual([(e["service"], e["result"], e["actor"]) for e in reversed(events)],
+                         [("proxy", "requested", "admin"), ("proxy", "ok", "admin")])
+        self.assertFalse(self.runner.control.status()["services"]["vision"]["managed"])
+
+    def test_probe_reports_each_service(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Ready)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        runner = stack.Stack([], stack.Service("proxy", None, tcp=("127.0.0.1", free_port())), 1)
+        probe = stack.Probe({"PROXY_INSPECTOR_URL": url, "PROXY_NER_URL": "",
+                             "PROXY_VISION_URL": f"http://127.0.0.1:{free_port()}"}, runner)
+        samples = {name: status for name, status, _ in probe()}
+        self.assertEqual(samples, {"proxy": "down", "inspector": "up", "ner": "disabled", "ocr": "down",
+                                   "vlm": "down"})
+
+    def test_proxy_address(self):
+        self.assertEqual(stack.proxy_address({}), ("127.0.0.1", 8080))
+        self.assertEqual(stack.proxy_address({"PROXY_HOST": "0.0.0.0", "PROXY_PORT": "9000"}), ("127.0.0.1", 9000))
+        self.assertEqual(stack.proxy_address({"PROXY_HOST": "127.0.0.1,192.168.64.1"}), ("127.0.0.1", 8080))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
-# Chỉ network: proxy (mitmproxy) + inspector (lõi che) + Admin UI + NER + OCR/VLM + Postgres (policy, tài khoản admin).
+# Chỉ network: proxy (mitmproxy) + inspector (lõi che) + Admin UI + NER + OCR/VLM + Postgres (policy, tài khoản admin)
+# + control (giám sát uptime, restart service theo yêu cầu của Admin UI; giữ Docker socket, không ra internet).
 # Proxy là service duy nhất ra internet và không tới được Postgres / NER / vision; inspector, NER, vision nhận dữ liệu
 # chưa che nên không ra được internet.
 # docker compose run --rm init  (lần đầu), rồi docker compose up -d
@@ -88,6 +89,7 @@ services:
       PROXY_NER_URL: http://ner:8090
       PROXY_VISION_URL: http://vision:8091
     volumes:
+      - ./network/logs/inspector:/app/logs/inspector  # inspector.jsonl: chỉ số liệu, không body
       - ./network/data:/app/data:ro
       - ./network/proxy/policy.json:/app/proxy/policy.json:ro
       - ./network/proxy/rules:/app/proxy/rules:ro
@@ -119,10 +121,17 @@ services:
       ADMIN_HOST: 0.0.0.0
       ADMIN_PORT: "8070"
       ADMIN_SESSION_KEY_FILE: /app/state/admin-session.key
+      ADMIN_CONTROL_URL: http://control:8093  # Monitoring › Service: restart qua container control
     volumes:
       - admin-state:/app/state
       # traces.db: Admin UI mở SQLite ở chế độ chỉ đọc (mode=ro); thư mục vẫn phải ghi được vì SQLite WAL cần file -shm.
       - ./network/logs:/app/logs
+      # tab Logs: log của từng service, chỉ đọc
+      - ./network/logs/inspector:/app/logs/inspector:ro
+      - ./network/logs/ner:/app/logs/ner:ro
+      - ./network/logs/vision:/app/logs/vision:ro
+      # Monitoring › Service: logs/health/health.db (đọc qua mount logs ở trên, mode=ro) + token gọi control
+      - ./network/secrets/control:/app/secrets/control:ro
       - type: bind
         source: ./network/secrets/database.url
         target: /app/secrets/database.url
@@ -137,7 +146,7 @@ services:
           create_host_path: false
     ports:
       - "127.0.0.1:8070:8070"
-    networks: [db, admin]
+    networks: [db, admin, control]
     depends_on:
       postgres:
         condition: service_healthy
@@ -153,6 +162,8 @@ services:
     environment:
       NER_HOST: 0.0.0.0
       NER_PORT: "8090"
+    volumes:
+      - ./network/logs/ner:/app/logs  # ner.jsonl: chỉ số liệu (servicelog.py); NER không thấy log của service khác
     networks: [ner]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u, json; assert json.load(u.urlopen('http://127.0.0.1:8090/healthz', timeout=2))['ready']"]
@@ -167,13 +178,35 @@ services:
     environment:
       VISION_HOST: 0.0.0.0
       VISION_PORT: "8091"
+    volumes:
+      - ./network/logs/vision:/app/logs  # ocr.jsonl, vlm.jsonl, vision.jsonl: chỉ số liệu, không ảnh / chữ
     networks: [vision]
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request as u, json; assert json.load(u.urlopen('http://127.0.0.1:8091/healthz', timeout=2))['ready']"]
+      # In {"ready", "vlm": bool} để control biết VLM có bị tắt không (đọc từ kết quả healthcheck của Docker).
+      test: ["CMD", "python", "-c", "import urllib.request as u, json; d = json.load(u.urlopen('http://127.0.0.1:8091/healthz', timeout=2)); print(json.dumps({'ready': d['ready'] is True, 'vlm': d.get('vlm') is not None})); assert d['ready']"]
       interval: 5s
       timeout: 3s
       retries: 20
       start_period: 300s  # nạp PaddleOCR + Qwen3.5-2B (khoảng 4,5 GB) trên CPU
+
+  control:  # bên giám sát: lấy mẫu health từ Docker, restart proxy / inspector / ner / vision cho Admin UI
+    <<: *network
+    command: ["python", "control/docker.py"]
+    environment:
+      CONTROL_HOST: 0.0.0.0
+      CONTROL_PORT: "8093"
+      CONTROL_PROJECT: pii-network
+    volumes:
+      # Quyền tương đương root trên máy: control chỉ gọi 3 đường cố định của Docker API (control/docker.py).
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./network/logs/health:/app/logs/health  # health.db: chỉ tên service, trạng thái, số
+      - ./network/secrets/control:/app/secrets/control  # control.token: sinh lần đầu, Admin đọc chỉ đọc
+    networks: [control]  # internal: chỉ Admin gọi được, không ra internet
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u, json; assert json.load(u.urlopen('http://127.0.0.1:8093/healthz', timeout=2))['ready']"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 networks:
   egress: {}
@@ -186,6 +219,8 @@ networks:
   db:
     internal: true
   admin: {}  # chỉ để publish cổng 8070 lên loopback của máy
+  control:  # admin <-> control: yêu cầu restart (có token)
+    internal: true
 
 volumes:
   pgdata: {}  # project pii-network dùng volume riêng, không xoá volume demo cũ

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Chip, Drawer, Tab, Tabs, useMediaQuery, TextField, Paper, Checkbox, FormControlLabel } from '@mui/material';
-import { FilterSelect, FixedButton, query, useAdmin } from './ui.jsx';
-import { RESULTS, RESULT, BLOCKED_BY, SERVICES, TR_RANGES, appName, duration, hostPath, localTime, num, parseJson, serviceByPlaceholder } from './traceData.js';
+import { ActionMenu, FilterSelect, FixedButton, query, useAdmin } from './ui.jsx';
+import { Icon } from './icons.jsx';
+import { RESULTS, BLOCKED_BY, SERVICES, TR_RANGES, appName, duration, hostPath, localTime, num, parseJson, serviceByPlaceholder } from './traceData.js';
 import TraceView, { download, highlighted, resultBadge, senderCell, serviceChips } from './TraceViews.jsx';
 const FILTER_NAMES = {
   blocked_by: 'Chặn bởi',
@@ -180,9 +181,8 @@ export default function Traces({
     }
   }
   const select = (key, label, options) => <FilterSelect key={key} label={label} options={options} value={form[key] ?? ''} onChange={e => change(key, e.target.value)} />;
-  const totals = data?.analytics?.totals;
   return <>
-    <div className="section-head"><div><h2>Trace request</h2><p className="muted">Từng request có body hoặc bị chặn trên các host được giải mã: ai gửi, đã lọc hay bị chặn, service phát hiện. Body là bản đã che; token, cookie đã ẩn. Chi tiết, xuất và IP máy chỉ dành cho admin. Số liệu tổng hợp ở tab Monitoring.</p></div></div>
+    <div className="section-head"><div><h2>Trace request</h2></div></div>
     <Paper className="card filters" onSubmit={e => {
       e.preventDefault();
       apply(form);
@@ -211,9 +211,9 @@ export default function Traces({
           htmlInput: {
             "aria-label": "Đến"
           }
-        }} /><FixedButton type="submit">Áp dụng</FixedButton></span>}
+        }} /><FixedButton type="submit" icon="check">Áp dụng</FixedButton></span>}
       {select('result', 'Kết quả', [['', 'Mọi kết quả'], ...RESULTS.map(([k, label]) => [k, label])])}
-      <FixedButton type="submit">Tìm</FixedButton><FixedButton className="ghost" onClick={() => apply({
+      <FixedButton type="submit" icon="search">Tìm</FixedButton><FixedButton className="ghost" icon="close" onClick={() => apply({
         range: '24h'
       })}>Bỏ lọc</FixedButton><span className="spacer" />
       {Object.entries(filters).some(([key, value]) => FILTER_NAMES[key] && value) && <div className="active-filters" aria-label="Bộ lọc từ Monitoring">
@@ -231,13 +231,11 @@ export default function Traces({
       </div>}
     </Paper>
     {data?.empty && <p className="muted empty">Chưa có file trace: proxy chưa ghi request nào (hoặc PROXY_TRACE_KEEP=0).</p>}
-    <div className="trace-toolbar"><div className="result-counts">{totals && <><span className="muted">{num(totals.requests)} request theo bộ lọc:</span>
-      {[['filtered', totals.detected_requests - totals.blocked_requests], ['blocked', totals.rejected]].map(([key, n]) => <FixedButton key={key} className={`badge r-${key}`} onClick={() => apply({
-            ...form,
-            result: key
-          })}>{RESULT[key].icon} {RESULT[key].label}: {num(Math.max(n, 0))}</FixedButton>)}</>}</div>
-      <div className="row trace-actions"><FormControlLabel className="inline" control={<Checkbox checked={auto} onChange={e => setAuto(e.target.checked)} />} label="Tự tải lại" />
-      <FixedButton disabled={loading} onClick={() => load()}>Tải lại</FixedButton>{isAdmin && <FixedButton onClick={exportTraces}>Xuất JSONL</FixedButton>}</div></div>
+    <div className="trace-toolbar"><div className="row trace-actions"><FormControlLabel className="inline" control={<Checkbox checked={auto} onChange={e => setAuto(e.target.checked)} />} label="Tự tải lại" />
+      <ActionMenu aria-label="Thao tác traces" items={[
+        { label: 'Tải lại', icon: 'refresh', disabled: loading, onClick: () => load() },
+        ...(isAdmin ? [{ label: 'Xuất JSONL', icon: 'download', onClick: exportTraces }] : [])
+      ]} /></div></div>
     <Paper className="card" variant="outlined"><div className="table-scroll"><table className="grid traces"><thead><tr>{['Thời gian', 'Request', 'Người gửi', 'Endpoint · version', 'Kết quả', 'Service phát hiện', 'Token vào / ra', 'Xử lý', ...(isAdmin ? ['Câu hỏi (đã che) / lý do'] : [])].map(h => <th key={h}>{h}</th>)}</tr></thead>
       <tbody>{rows.map(row => {
               const [host, path] = hostPath(row.path);
@@ -256,7 +254,7 @@ export default function Traces({
         </tr>;
             })}</tbody></table></div>
       {!rows.length && <p className="muted empty">{loading ? 'Đang tải…' : 'Không có request nào khớp bộ lọc.'}</p>}
-      {next && <div className="row center"><FixedButton disabled={loading} onClick={() => load({
+      {next && <div className="row center"><FixedButton disabled={loading} icon="more" onClick={() => load({
           more: true
         })}>Tải thêm</FixedButton></div>}
     </Paper>
@@ -273,8 +271,8 @@ export default function Traces({
     }}>
       <div className="drawer-head"><div className="grow"><div id="tr-detail-title" className="drawer-title">{detail ? <>{resultBadge(detail)}<span className="mono">{detail.method} {detail.path}</span></> : 'Chi tiết request'}</div>
         <div className="muted small">{detail && `${localTime(detail.ts)} · ${duration(detail.duration_ms)} · id ${detail.id}`}</div></div>
-        <FixedButton disabled={!detail?.previous_id} onClick={() => openTrace(detail.previous_id)}>← Trước</FixedButton><FixedButton disabled={!detail?.next_id} onClick={() => openTrace(detail.next_id)}>Sau →</FixedButton>
-        <FixedButton className="ghost icon" aria-label="Đóng" title="Đóng (Esc)" onClick={close}>×</FixedButton></div>
+        <FixedButton disabled={!detail?.previous_id} icon="prev" onClick={() => openTrace(detail.previous_id)}>Trước</FixedButton><FixedButton disabled={!detail?.next_id} endIcon="next" onClick={() => openTrace(detail.next_id)}>Sau</FixedButton>
+        <FixedButton className="ghost icon" aria-label="Đóng" title="Đóng (Esc)" onClick={close}><Icon name="close" /></FixedButton></div>
       <Tabs value={detailTab} onChange={(_, value) => setDetailTab(value)} variant="scrollable" scrollButtons="auto" aria-label="Chi tiết trace">
         {DETAIL_TABS.map(([key, label]) => <Tab key={key} value={key} label={label} id={`detail-${key}`} aria-controls="trace-detail-panel" />)}
       </Tabs>

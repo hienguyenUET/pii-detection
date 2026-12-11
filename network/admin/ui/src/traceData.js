@@ -5,7 +5,7 @@ const LAYER_NAME = { dictionary: "từ điển", regex: "regex", names: "rule t�
 // Kết quả của request: màu trạng thái + biểu tượng + chữ.
 const RESULTS = [["passed", "Qua", "✓"], ["filtered", "Đã lọc", "◐"], ["blocked", "Bị chặn", "⛔"], ["failed", "Lỗi / huỷ", "!"]];
 const RESULT = Object.fromEntries(RESULTS.map(([key, label, icon]) => [key, { label, icon }]));
-const BLOCKED_BY = { endpoint: "Bảng endpoint", label: "Nhãn cấm", image: "Ảnh không che được", file: "Tệp chưa quét",
+const BLOCKED_BY = { endpoint: "Endpoint config", label: "Nhãn cấm", keyword: "Keyword bị chặn", image: "Ảnh không che được", file: "Tệp chưa quét",
   format: "Request không hợp lệ", policy_error: "Policy / cấu hình lỗi", detection_error: "Detector lỗi",
   ner_error: "NER lỗi", vision_error: "Vision lỗi", inspector_error: "Inspector không trả lời", proxy_error: "Lỗi proxy" };
 const APPS = { "claude-code": "Claude Code", codex: "Codex", "claude-desktop": "Claude Desktop",
@@ -95,7 +95,11 @@ function readResponse(response) {
       const type = data.type;
       const block = data.content_block || {};
       if (type === "content_block_start" && block.type === "text" && block.text) answer.push(block.text);
-      if (type === "content_block_start" && block.type === "tool_use") tool(`a${data.index}`, block.name);
+      if (type === "content_block_start" && block.type === "thinking" && block.thinking) thinking.push(block.thinking);
+      if (type === "content_block_start" && block.type === "tool_use") {
+        const call = tool(`a${data.index}`, block.name);
+        if (block.input && Object.keys(block.input).length) call.args = JSON.stringify(block.input);
+      }
       if (type === "content_block_delta") {
         const d = data.delta || {};
         if (d.type === "text_delta") answer.push(d.text || "");
@@ -118,7 +122,7 @@ function readResponse(response) {
       tools: [...tools.values()].map((c) => ({ name: c.name, args: prettyArgs(c.args) })), error };
   }
   const json = parseJson(response.body);
-  if (json === undefined || typeof json !== "object" || json === null) return { ...empty, kind: "text" };
+  if (json === undefined || typeof json !== "object" || json === null) return { ...empty, kind: "text", answer: typeof json === "string" ? json : response.body };
   let text = "", think = "", calls = [];
   if (Array.isArray(json.content)) {
     text = json.content.filter((b) => b && b.type === "text").map((b) => b.text).join("\n\n");
@@ -126,10 +130,12 @@ function readResponse(response) {
     calls = json.content.filter((b) => b && b.type === "tool_use").map((b) => ({ name: b.name, args: prettyArgs(b.input) }));
   } else if (Array.isArray(json.output)) {
     text = json.output.filter((i) => i && i.type === "message").map((i) => textOf(i.content)).join("\n\n");
+    think = json.output.filter((i) => i && i.type === "reasoning").map((i) => textOf(i.summary)).join("\n\n");
     calls = json.output.filter((i) => i && i.type === "function_call").map((i) => ({ name: i.name, args: prettyArgs(i.arguments) }));
   } else if (Array.isArray(json.choices)) {
     const message = (json.choices[0] || {}).message || {};
-    text = message.content || "";
+    text = textOf(message.content) || message.refusal || "";
+    think = message.reasoning_content || "";
     calls = (message.tool_calls || []).map((c) => ({ name: c.function && c.function.name, args: prettyArgs(c.function && c.function.arguments) }));
   }
   return { kind: "json", events: [], answer: text, thinking: think, tools: calls,
@@ -160,7 +166,7 @@ function partsOf(content) {
     const type = b && b.type;
     if (b && typeof b.text === "string" && ["text", "input_text", "output_text"].includes(type)) return { kind: "text", text: b.text };
     if (FILE_TYPES.has(type)) return { kind: "file", text: b.filename || (b.source && b.source.media_type) || type };
-    if (THINKING_TYPES.has(type)) return { kind: "thinking", text: "" };
+    if (THINKING_TYPES.has(type)) return { kind: "thinking", text: b.thinking || textOf(b.summary) };
     if (type === "tool_use" || type === "server_tool_use") return { kind: "tool_call", name: b.name, text: prettyArgs(b.input) };
     if (type === "tool_result" || (type || "").endsWith("_tool_result")) {
       return { kind: "tool_result", name: b.tool_use_id, error: Boolean(b.is_error),
@@ -196,7 +202,7 @@ function conversationOf(body) {
   return turns;
 }
 const ROLES = { system: "System", user: "Người dùng", assistant: "Assistant", tool: "Tool" };
-const PART_LABELS = { file: "Tệp (không quét được chữ)", thinking: "Suy luận (đã ký / mã hoá, không đổi)", tool_call: "Gọi tool",
+const PART_LABELS = { file: "Tệp (không quét được chữ)", thinking: "Suy luận", tool_call: "Gọi tool",
   tool_result: "Kết quả tool", other: "Khối khác" };
 
 const SKIP_HEADERS = new Set(["host", "content-length", "connection", "accept-encoding", "transfer-encoding", "proxy-connection"]);

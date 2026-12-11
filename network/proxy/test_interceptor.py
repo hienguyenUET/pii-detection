@@ -30,6 +30,7 @@ from cryptography.x509.oid import NameOID
 from proxy import database, inspection, inspector, interceptor, pipeline, traces
 from proxy.images import scan as images
 from proxy.detector import Detector
+from proxy.servicelog import ServiceLog
 from proxy.inspector_client import InspectorClient
 from proxy.pg_test import temporary_database
 from proxy.policy_store import PolicyStore
@@ -128,6 +129,8 @@ class InterceptorTest(unittest.TestCase):
         resources.enter_context(patch.object(detector_module, "NER", detector_module.NerClient(None)))
         resources.enter_context(patch.object(images, "VISION", images.VisionClient(None)))
         resources.enter_context(patch.object(inspection, "AUDIT_LOG", root / "audit.jsonl"))
+        resources.enter_context(patch.object(inspector, "LOG", ServiceLog("inspector", inspector.LOG.fields,
+                                                                          root / "inspector", echo=False)))
         resources.enter_context(patch.object(traces, "TRACE_DB", root / "traces.db"))
 
         cert, key = self_signed(root)
@@ -239,6 +242,31 @@ class InterceptorTest(unittest.TestCase):
         self.assertEqual((row["blocked_by"], row["client_addr"]), ("", "127.0.0.1"))
         self.assertIsNotNone(row["policy_version"])
         self.assertIn(",dictionary,", row["services"])
+
+    def test_keyword_actions(self):
+        before = self.policy.current()
+        content = json.loads(json.dumps(before.content))
+        content["dictionary"]["terms"] = [
+            {"label": "SECRET", "rule": "secret", "values": ["Mật danh Sao Mai"], "action": "block"},
+            {"label": "PRODUCT", "rule": "product", "values": ["Mr. Smith Cafe"], "action": "pass"}]
+        version, _ = self.policy.create(content, "test", activate=True)
+        self.addCleanup(self.policy.activate, before.version, "test")
+        status, _, _ = self.call("POST", "/v1/messages", {"model": "x", "messages": [
+            {"role": "user", "content": "Ghé Mr. Smith Cafe nhé"}]})
+        self.assertEqual(status, 200)
+        self.assertIn("Mr. Smith Cafe", json.loads(Upstream.requests[-1][3])["messages"][0]["content"])
+        sent = len(Upstream.requests)
+        status, body, _ = self.call("POST", "/v1/messages", {"model": "x", "messages": [
+            {"role": "user", "content": "Mật danh Sao Mai, ghé Mr. Smith Cafe"}]})
+        self.assertEqual(status, 403)
+        self.assertEqual(len(Upstream.requests), sent)  # không gửi gì
+        self.assertIn("rule secret", body.decode())
+        self.assertNotIn("Sao Mai", body.decode())
+        row = self.traces()[-1]
+        detail = json.dumps(dict(row), ensure_ascii=False)
+        self.assertEqual((row["blocked_by"], row["policy_version"]), ("keyword", version))
+        self.assertNotIn("Sao Mai", detail)
+        self.assertNotIn("Smith Cafe", detail)  # body của request bị chặn che cả keyword pass
 
     def last_blocked_by(self):
         return self.traces()[-1]["blocked_by"]

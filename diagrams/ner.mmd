@@ -8,7 +8,7 @@ flowchart TB
         TEXT["Đoạn chữ sau dictionary + regex<br/>(sentinel giữ chỗ placeholder)"]
         EXPAND["Mở sentinel thành chữ thật sẽ gửi đi<br/>(đúng chuỗi gửi upstream)"]
         CACHE{"Có trong cache RAM?<br/>(sha256, không lưu chữ)"}
-        CALL["POST /entities {texts}<br/>bỏ qua HTTP_PROXY"]
+        CALL["POST /entities {texts}<br/>header X-Request-Id, bỏ qua HTTP_PROXY"]
         MAP["Bỏ span chạm sentinel,<br/>map ngược về chuỗi có sentinel"]
         SNAP["Snap về biên từ (names.snap)"]
         TRIM["PERSON_NAME: bỏ kính ngữ, trợ từ,<br/>danh từ chung (trim_person);<br/>bỏ span Latin toàn chữ thường"]
@@ -31,7 +31,7 @@ flowchart TB
         WORD["splitter mặc định"]
         MODEL["gliner2.5-multi-v1<br/>labels: person -> PERSON_NAME,<br/>address -> ADDRESS"]
         MIN["Bỏ span < NER_MIN_SCORE (0.3)"]
-        REPLY["200 {model, entities: [[start, end, label, score]]}<br/>log: số đoạn, ký tự, span, ms (không chữ)"]
+        REPLY["200 {model, entities: [[start, end, label, score]]}<br/>logs/ner/ner.jsonl: request_id (X-Request-Id), số đoạn,<br/>ký tự, span theo nhãn, ms (không chữ; lỗi chỉ tên lớp)"]
         VALID -->|"có"| SPLIT
         SPLIT -->|"có"| MIXED --> MODEL
         SPLIT -->|"không"| WORD --> MODEL

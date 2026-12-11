@@ -20,5 +20,5 @@ build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-root = ""
-module-name = ["proxy", "admin"]
+module-name = ["proxy", "admin", "control"]
 namespace = true

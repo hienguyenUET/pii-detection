@@ -140,7 +140,8 @@ class PolicyStore:
             self._checked = None
 
     # --- ghi ---------------------------------------------------------------------------------------------------
-    def create(self, content: dict, author: str, note: str = "", activate: bool = False) -> tuple[int, bool]:
+    def create(self, content: dict, author: str, note: str = "", activate: bool = False,
+               base_version: int | None = None) -> tuple[int, bool]:
         """Kiểm tra rồi ghi thành version mới. Trùng nội dung với version mới nhất -> không tạo, trả (version đó,
         False). activate=True: kích hoạt luôn (trong cùng transaction)."""
         if not author.strip():
@@ -150,6 +151,10 @@ class PolicyStore:
         self.ensure_schema()
         with self.db.connect() as con:
             con.execute(WRITE_LOCK)
+            if base_version is not None:
+                state = con.execute("SELECT active_version FROM policy.policy_state WHERE id = 1").fetchone()
+                if not state or state["active_version"] != base_version:
+                    raise Conflict("version đang kích hoạt đã đổi")
             last = con.execute("SELECT version, sha256 FROM policy.policy_versions "
                                "ORDER BY version DESC LIMIT 1").fetchone()
             created = not (last and last["sha256"] == sha)
@@ -214,14 +219,19 @@ class PolicyStore:
                      activate: bool = False) -> tuple[int, bool]:
         """Version mới = version đang kích hoạt với một phần được thay (Admin UI sửa bảng endpoint). base_version: version
         người sửa đã xem; đã có người kích hoạt version khác -> ValueError (không ghi đè thay đổi của người khác)."""
-        if section not in SECTIONS:
-            raise ValueError(f"không có phần {section}")
+        return self.save_sections({section: value}, author, note, base_version, activate)
+
+    def save_sections(self, values: dict, author: str, note: str = "", base_version: int | None = None,
+                      activate: bool = False) -> tuple[int, bool]:
+        """Lưu nhiều phần trong một version; kiểm tra lại base_version dưới khoá ghi để tránh ghi đè."""
+        if not values or set(values) - set(SECTIONS):
+            raise ValueError("phần policy không hợp lệ")
         current = self.get()
         if current is None:
             raise ValueError("chưa có version nào được kích hoạt")
         if base_version is not None and current["version"] != base_version:
             raise Conflict(f"version đang kích hoạt là v{current['version']}, không phải v{base_version}")
-        return self.create({**current["content"], section: value}, author, note, activate)
+        return self.create({**current["content"], **values}, author, note, activate, current["version"])
 
     # --- endpoint đã gặp ------------------------------------------------------------------------------------------
     def record_seen(self, rows: list[dict]) -> None:

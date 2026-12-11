@@ -20,5 +20,7 @@ ENV NER_MODEL=$NER_MODEL
 RUN python -c "import os; from huggingface_hub import snapshot_download; snapshot_download(os.environ['NER_MODEL'])"
 ENV HF_HUB_OFFLINE=1
 
-COPY server.py ./
+COPY server.py servicelog.py ./
+# Log chỉ có số liệu (servicelog.py); docker-compose mount thư mục log riêng của service vào đây.
+ENV NER_LOG_DIR=/app/logs
 CMD ["python", "server.py"]

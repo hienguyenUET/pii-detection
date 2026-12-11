@@ -51,11 +51,11 @@ from typing import NamedTuple
 try:
     from . import names
     from .ner.client import NerClient, NerStats, NerUnavailable, timed  # noqa: F401 (pipeline dùng NerUnavailable)
-    from .rules_loader import DETECTION_DEFAULTS, RULES_DIR, FileSource, Snapshot, detection_config
+    from .rules_loader import DETECTION_DEFAULTS, RULES_DIR, SOURCES, FileSource, Snapshot, detection_config
 except ImportError:  # chạy trực tiếp (uv run proxy/detector.py) hoặc import từ interceptor (sys.path = proxy/)
     import names
     from ner.client import NerClient, NerStats, NerUnavailable, timed  # noqa: F401
-    from rules_loader import DETECTION_DEFAULTS, RULES_DIR, FileSource, Snapshot, detection_config
+    from rules_loader import DETECTION_DEFAULTS, RULES_DIR, SOURCES, FileSource, Snapshot, detection_config
 
 # Dictionary đọc dữ liệu trong network/data, hoặc PROXY_DATA_DIR; không cần backend.
 DATA_DIR = Path(os.environ.get("PROXY_DATA_DIR", Path(__file__).resolve().parents[1] / "data"))
@@ -152,8 +152,12 @@ def variants(value: str, label: str) -> set[str]:
     return {v for v in out if len(v) >= 2}
 
 
+ACTION_RANK = {"pass": 0, "mask": 1, "block": 2}
+
+
 class Dictionary(NamedTuple):
-    """Từ điển đã dựng cho một bộ data + một version policy: biến thể -> (bản ghi, nhãn, bảng.cột), và regex gộp."""
+    """Từ điển đã dựng cho một bộ data + một version policy: biến thể -> (bản ghi, nhãn, bảng.cột, action), và regex
+    gộp. action của keyword dictionary.json (mask / block / pass); bản ghi CSV luôn mask."""
     lookup: dict
     regex: "re.Pattern | None"
 
@@ -191,23 +195,28 @@ class Detector:
         self.source = source or FileSource(names.NameRules.from_config, rules_dir)
         self.records = records or CsvRecords(data_dir)
         self._stamp = None
-        self._dictionary = Dictionary({}, None)
+        self._dictionaries = {}
         self._lock = threading.Lock()
 
     def snapshot(self) -> Snapshot:
         """Bộ policy hiện hành (đã kiểm tra). Lỗi -> ValueError: proxy chặn request."""
         return self.source.current()
 
-    def dictionary(self, snapshot: Snapshot | None = None) -> Dictionary:
+    def dictionary(self, snapshot: Snapshot | None = None, source: str = "ner") -> Dictionary:
+        return self.dictionaries(snapshot)[source]
+
+    def dictionaries(self, snapshot: Snapshot | None = None) -> dict[str, Dictionary]:
         """Từ điển cho bộ policy `snapshot` (mặc định: hiện hành). Dựng lại khi data hoặc version đổi; request đang chạy
-        giữ object cũ nên không bị đổi giữa chừng."""
+        giữ cả ba từ điển cũ nên đổi từ chữ sang OCR/VLM không đọc lại CSV giữa chừng."""
         snapshot = snapshot or self.snapshot()
         catalog = self.data_dir / "catalog.json"
         stamp = (catalog.stat().st_mtime_ns if catalog.exists() else None, self.records.stamp(), snapshot.sha256)
         with self._lock:
             if stamp != self._stamp:
-                self._dictionary, self._stamp = self._build(snapshot.terms), stamp
-            return self._dictionary
+                dictionaries = {source: self._build([t for t in snapshot.terms if source in t.sources])
+                                for source in SOURCES}
+                self._dictionaries, self._stamp = dictionaries, stamp
+            return self._dictionaries
 
     def reload_if_changed(self) -> None:
         self.dictionary()
@@ -215,10 +224,18 @@ class Detector:
     def _build(self, terms) -> Dictionary:
         catalog = json.loads((self.data_dir / "catalog.json").read_text(encoding="utf-8"))
         lookup = {}
+
+        def put(key, entry):
+            # Cùng một biến thể ở nhiều nơi: block thắng mask, mask thắng pass (pass không làm lọt giá trị phải che).
+            old = lookup.get(key)
+            if old is None or ACTION_RANK[entry[3]] >= ACTION_RANK[old[3]]:
+                lookup[key] = entry
+
         for term in terms:  # dictionary.json. Bản ghi là số thứ tự, không phải giá trị (trace không chứa giá trị).
             for i, value in enumerate(term.values):
                 for v in variants(value, term.label):
-                    lookup[v.lower()] = (f"dictionary.json:{term.rule}#{i}", term.label, f"dictionary.json:{term.rule}")
+                    put(v.lower(), (f"dictionary.json:{term.rule}#{i}", term.label, f"dictionary.json:{term.rule}",
+                                    term.action))
         for table, spec in catalog.items():
             if table.startswith("_"):
                 continue
@@ -231,7 +248,7 @@ class Detector:
                     if len(value) < (2 if CJK.search(value) else 4):
                         continue
                     for v in variants(value, label):
-                        lookup[v.lower()] = (rec, label, f"{table}.{col}")
+                        put(v.lower(), (rec, label, f"{table}.{col}", "mask"))
                         seen.add(v.lower())
                     if label == "CUSTOMER_NAME" and CJK.search(value):
                         jp_names[col] = value
@@ -239,18 +256,21 @@ class Detector:
                     rule = f"{table}.{'+'.join(jp_names)}"  # customers.full_name+name_kana
                     for v in mixed_names(list(jp_names.values())):
                         if v.lower() not in seen:
-                            lookup[v.lower()] = (rec, "CUSTOMER_NAME", rule)
+                            put(v.lower(), (rec, "CUSTOMER_NAME", rule, "mask"))
         alts = sorted(lookup, key=len, reverse=True)  # dài trước để không khớp chuỗi con
         regex = re.compile(rf"(?<![{EDGE}])(?:" + "|".join(map(re.escape, alts)) + rf")(?![{EDGE}])",
                            re.IGNORECASE) if alts else None
         return Dictionary(lookup, regex)
 
     def session(self, allow_labels=(), detection: dict | None = None,
-                snapshot: Snapshot | None = None) -> "MaskSession":
+                snapshot: Snapshot | None = None, strict: bool = False) -> "MaskSession":
         """Session che cho một request. Proxy truyền snapshot đã lấy ở đầu request để policy phòng ban, ngưỡng và
-        mọi lớp phát hiện (chữ lẫn ảnh) dùng cùng một version."""
+        mọi lớp phát hiện (chữ lẫn ảnh) dùng cùng một version. strict: che cả keyword action pass (body lưu trong
+        trace của request bị chặn)."""
         snapshot = snapshot or self.snapshot()
-        return MaskSession(self, set(allow_labels), detection_config(detection), snapshot, self.dictionary(snapshot))
+        sess = MaskSession(self, set(allow_labels), detection_config(detection), snapshot, self.dictionaries(snapshot))
+        sess.strict = strict
+        return sess
 
 
 # Service NER (network/ner). Không đặt PROXY_NER_URL thì tắt.
@@ -266,16 +286,23 @@ class MaskSession:
     """Che dữ liệu cho một request. Cùng một bản ghi -> cùng một placeholder."""
 
     def __init__(self, det: Detector, allow: set[str], detection: dict | None = None,
-                 snapshot: Snapshot | None = None, dictionary: Dictionary | None = None):
+                 snapshot: Snapshot | None = None, dictionaries: dict[str, Dictionary] | None = None,
+                 source: str = "ner"):
         self.det, self.allow = det, allow
         # Bộ policy của cả request lấy một lần: đổi version giữa chừng không làm các trường (chữ, ảnh) lệch nhau.
         self.snapshot = snapshot or det.snapshot()
-        self.dictionary = dictionary or det.dictionary(self.snapshot)
-        self.patterns, self.name_rules = self.snapshot.patterns, self.snapshot.names
+        self.source = source
+        self.dictionaries = dictionaries or det.dictionaries(self.snapshot)
+        self.dictionary = self.dictionaries[source]
+        self.patterns = [p for p in self.snapshot.patterns if source in p.sources]
+        self.name_rules = self.snapshot.names
         self.detection = detection or dict(DETECTION_DEFAULTS)
         self.placeholders: dict[tuple[str, str], str] = {}
         self.masked = Counter()   # nhãn -> số lần đã che
         self.allowed = Counter()  # nhãn -> số lần phát hiện nhưng policy cho phép gửi
+        # Keyword có action block đã gặp (dictionary.json:<rule>): pipeline / images/scan.py chặn cả request.
+        self.blocked_rules: set[str] = set()
+        self.strict = False  # True: keyword action pass cũng bị che
         # Ứng viên tên: masked (rule chắc chắn), masked_without_ner (rule dự phòng, chưa bật NER),
         # masked_with_ner (rule dự phòng, NER cũng thấy tên ở đó, điểm bao nhiêu cũng được),
         # rejected_by_ner (rule dự phòng, NER không thấy tên: không che).
@@ -315,9 +342,11 @@ class MaskSession:
         return [dict(f, fields=list(f["fields"])) for f in self._findings.values()]
 
     def _token(self, label: str, canonical: str, original: str, method: str, rule: str,
-               score: float | None = None) -> str:
+               score: float | None = None, allow: bool = False) -> str:
+        """Placeholder của một giá trị, hoặc chính giá trị khi được cho gửi (nhãn trong allow_labels, hay keyword
+        action pass: allow=True)."""
         self._hits += 1
-        allowed = label in self.allow
+        allowed = allow or label in self.allow
         if allowed:
             self.allowed[label] += 1
             token = original
@@ -347,7 +376,7 @@ class MaskSession:
     ESCAPED_AT = re.compile(r"(?<=\w)\\@(?=\w)")
 
     def fork(self, ner: bool = True) -> "MaskSession":
-        """Session phụ cho chữ đọc từ ảnh (images/scan.py, gọi với ner=False): dùng chung rule, policy, placeholder và
+        """Session phụ cho chữ đọc từ ảnh (images/scan.py, gọi với ner=False): dùng chung version, policy, placeholder và
         tên đầy đủ đã gặp (cùng giá trị -> cùng placeholder với phần chữ), nhưng bộ đếm, findings và thời gian từng lớp
         riêng. images/scan.py đếm lại theo số lần xuất hiện trên ảnh (OCR và VLM cùng đọc thấy một chỗ chỉ tính một)
         rồi cộng vào session chính bằng merge(); thời gian trên ảnh vào span "images" của trace, không vào span "mask"."""
@@ -359,13 +388,22 @@ class MaskSession:
     def sibling(self) -> "MaskSession":
         """Session mới cùng policy, ngưỡng, từ điển và cờ NER nhưng không chung placeholder (images/scan.py kiểm tra lại
         ảnh đã che)."""
-        other = MaskSession(self.det, self.allow, self.detection, self.snapshot, self.dictionary)
-        other.use_ner = self.use_ner
+        other = MaskSession(self.det, self.allow, self.detection, self.snapshot, self.dictionaries, self.source)
+        other.use_ner, other.strict = self.use_ner, self.strict
         return other
 
     @property
     def ner_on(self) -> bool:
-        return self.use_ner and NER.enabled
+        return self.source == "ner" and self.use_ner and NER.enabled
+
+    def set_source(self, source: str) -> None:
+        """Đổi bộ rule cho chữ NER / OCR / VLM, giữ nguyên placeholder và findings của request."""
+        if source not in SOURCES:
+            raise ValueError("nguồn rule không hợp lệ")
+        if source != self.source:
+            self.dictionary = self.dictionaries[source]
+            self.patterns = [p for p in self.snapshot.patterns if source in p.sources]
+            self.source = source
 
     def finding_counts(self) -> dict[tuple, int]:
         """{khoá finding: số lần} để biết một lần quét thêm được những gì."""
@@ -415,8 +453,11 @@ class MaskSession:
         text = SENTINEL.sub(lambda m: protect(m.group()), text)
         if self.dictionary.regex:
             def dict_hit(m):
-                rec, label, column = self.dictionary.lookup[m.group().lower()]
-                return protect(self._token(label, rec, m.group(), "dictionary", column))
+                rec, label, column, action = self.dictionary.lookup[m.group().lower()]
+                if action == "block":  # vẫn che: trace của request bị chặn chỉ có bản đã che
+                    self.blocked_rules.add(column)
+                # pass: giữ nguyên chữ nhưng vẫn bọc ký tự đánh dấu để regex / tên / NER không che bên trong
+                return protect(self._token(label, rec, m.group(), "dictionary", column, allow=action == "pass" and not self.strict))
             text = self.dictionary.regex.sub(dict_hit, text)
         self._lap("dictionary")
         for pattern in self.patterns:  # rules/regex.json, theo thứ tự trong file
@@ -486,7 +527,7 @@ class MaskSession:
         # khít với ứng viên, phát hiện được ghi theo NER (gộp span bên dưới giữ hit đầu tiên khi dài bằng nhau).
         hits = [(s, e, label, "ner", model, score) for s, e, label, score, model in ner
                 if score >= self.detection["ner_min_score"]]
-        for c in self.name_rules.candidates(text):
+        for c in self.name_rules.candidates(text) if self.source in self.name_rules.sources else ():
             if c.sure:
                 hits.append((c.start, c.end, "PERSON_NAME", "regex", c.rule, None))
                 self.name_stats["masked"] += 1

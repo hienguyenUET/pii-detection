@@ -33,7 +33,7 @@ flowchart LR
 | 3 | Ép cả mạng | Chặn đường ra trừ qua proxy (router / firewall, UDP 443), proxy hệ thống hoặc transparent / VPN, cài CA qua MDM; danh tính người dùng và policy theo phòng ban | Chưa thiết kế |
 | 4 | Tích hợp và mở rộng | ICAP cho firewall doanh nghiệp (gọi cùng inspector); thêm lối vào khác dùng chung inspector; browser extension; trace sang Postgres / SIEM; nhiều replica | Chưa thiết kế |
 
-Thiết kế lẻ: [tách NER và quét ảnh](2026-12-11-split-ner-images.md) (đã duyệt và làm 11/12/2026). [Traces + Monitoring](2026-12-11-admin-monitoring.md) (giai đoạn 2, làm sớm theo yêu cầu; đã duyệt và làm 11/12/2026).
+Thiết kế lẻ: [tách NER và quét ảnh](2026-12-11-split-ner-images.md) (đã duyệt và làm 11/12/2026). [Traces + Monitoring](2026-12-11-admin-monitoring.md) (giai đoạn 2, làm sớm theo yêu cầu; đã duyệt và làm 11/12/2026). [Log theo service + tab Logs](2026-12-11-service-logs.md) (đã duyệt và làm 11/12/2026). [Uptime và restart service trong Monitoring](2026-12-11-service-health.md) (đã duyệt và làm 11/12/2026).
 
 Việc xuyên suốt: benchmark recall NER / OCR trên dữ liệu Việt–Nhật (REPORT-NER-VLM chưa có), bộ test rò rỉ cho mọi
 adapter, đánh giá pháp lý (luật bảo vệ dữ liệu cá nhân Việt Nam, APPI Nhật) trước khi giải mã traffic nhân viên.

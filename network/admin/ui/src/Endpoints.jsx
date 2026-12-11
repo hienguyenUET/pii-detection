@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { TextField, Paper, Checkbox, FormControlLabel } from '@mui/material';
-import { FixedButton, FilterSelect, clone, useAdmin } from './ui.jsx';
+import { TextField, Paper, Checkbox, FormControlLabel, Dialog, DialogTitle, DialogContent, DialogActions } from '@mui/material';
+import { ActionMenu, FixedButton, FilterSelect, clone, useAdmin } from './ui.jsx';
 import { cleanDraft, linkedTo } from './endpointData.js';
 export default function Endpoints({
   active
@@ -11,7 +11,7 @@ export default function Endpoints({
     isAdmin,
     draft,
     setDraft,
-    dirty,
+    markDirty,
     pendingEndpoint,
     setPendingEndpoint
   } = useAdmin();
@@ -21,11 +21,12 @@ export default function Endpoints({
   const [note, setNote] = useState(''),
     [saving, setSaving] = useState(false),
     [result, setResult] = useState(null);
+  const [editor, setEditor] = useState(null);
   const loading = useRef(false);
   const changed = !!draft && !!saved && JSON.stringify(draft) !== JSON.stringify(saved);
   useEffect(() => {
-    dirty.current = changed;
-  }, [changed, dirty]);
+    markDirty('endpoints', changed);
+  }, [changed, markDirty]);
   async function load() {
     if (loading.current) return;
     loading.current = true;
@@ -58,12 +59,45 @@ export default function Endpoints({
       return next;
     });
   }
-  const field = (value, change, label, props = {}) => <TextField value={value ?? ''} disabled={!isAdmin} className={`endpoint-input ${props.className || ''}`} placeholder={props.placeholder} slotProps={{
-    htmlInput: {
-      'aria-label': label
-    }
-  }} onChange={e => edit(d => change(d, e.target.value))} />;
-  const choice = (options, value, change, label, disabled = !isAdmin) => <FilterSelect options={options} value={value} label={label} disabled={disabled} onChange={e => edit(d => change(d, e.target.value))} />;
+  function openEditor(type, index = null) {
+    const value = index !== null ? draft[type][index] : type === 'hosts'
+      ? { host: '', unknown: 'block', note: '' }
+      : { id: '', app: '', host: draft.hosts.find(h => h.host)?.host || '', method: 'POST', path: '', action: 'block', note: '' };
+    setEditor({ type, index, value: { ...(type === 'hosts' ? { unknown: 'block' } : { method: '*' }), ...clone(value) } });
+  }
+  function updateEditor(key, value) {
+    setEditor(before => {
+      const next = { ...before, value: { ...before.value, [key]: value } };
+      if (key === 'action') {
+        if (value !== 'mask') delete next.value.parser;
+        else if (!next.value.parser && meta.parsers.length) next.value.parser = meta.parsers[0].name;
+      }
+      return next;
+    });
+  }
+  function applyEditor(event) {
+    event.preventDefault();
+    const { type, index } = editor;
+    const value = clone(editor.value);
+    value.host = value.host.trim().toLowerCase();
+    if (type === 'endpoints') value.id = value.id.trim();
+    edit(d => {
+      if (index === null) d[type].push(value);
+      else {
+        const oldHost = d[type][index].host;
+        d[type][index] = value;
+        if (type === 'hosts' && oldHost) d.endpoints.forEach(rule => {
+          if (rule.host === oldHost) rule.host = value.host;
+        });
+      }
+    });
+    setEditor(null);
+  }
+  const field = (key, label, props = {}) => <TextField label={label} value={editor.value[key] ?? ''}
+    onChange={e => updateEditor(key, e.target.value)} size="small" fullWidth {...props} />;
+  const choice = (key, label, options, disabled = false) => <div className="endpoint-form-choice"><span>{label}</span>
+    <FilterSelect options={options} value={editor.value[key] || ''} label={label} disabled={disabled}
+      onChange={e => updateEditor(key, e.target.value)} /></div>;
   async function save(activate) {
     setSaving(true);
     try {
@@ -99,94 +133,78 @@ export default function Endpoints({
       });
     }
   }
-  if (!draft || !meta) return <p role="status" className="empty">Đang tải bảng endpoint…</p>;
+  if (!draft || !meta) return <p role="status" className="empty">Đang tải Endpoint config…</p>;
   return <>
-    <div className="section-head"><div><h2>Bảng endpoint</h2><p className="muted">Đang sửa từ <b>v{meta.version}</b>. Chỉ host trong danh sách dưới được giải mã HTTPS; host khác đi tunnel. Endpoint xét từ trên xuống, dòng đầu khớp thắng. Request có body không khớp dòng nào bị xử lý theo cột “Chưa cấu hình” của host.</p></div>
+    <div className="section-head"><div><h2>Endpoint config</h2></div>
       <span id="dirty" className="badge warn" hidden={!changed}>Chưa lưu</span></div>
-    <Paper className="card" variant="outlined"><div className="card-head"><h3>Host được giải mã</h3>{isAdmin && <FixedButton className="w-wide" onClick={() => edit(d => d.hosts.push({
-          host: '',
-          unknown: 'block'
-        }))}>+ Thêm host</FixedButton>}</div>
-      <div className="table-scroll"><table className="grid"><thead><tr><th>Host</th><th className="c-unknown">Chưa cấu hình</th><th className="num c-count">Endpoint</th><th>Ghi chú</th><th className="c-x" /></tr></thead>
+    <Paper className="card endpoint-card" variant="outlined"><div className="card-head"><div><h3>1. Host được kiểm tra HTTPS</h3>
+      <p className="muted small">Proxy giải mã HTTPS để kiểm tra các host này; host khác đi qua tunnel. Chọn cách xử lý request có body chưa khớp endpoint.</p></div>
+      {isAdmin && <ActionMenu items={[
+        { label: 'Thêm host', icon: 'add', onClick: () => openEditor('hosts') }
+      ]} />}</div>
+      <div className="table-scroll"><table className="grid host-grid" aria-label="Host được kiểm tra HTTPS"><thead><tr><th>Host</th><th>Không khớp endpoint</th><th className="num">Số endpoint</th><th>Ghi chú</th>{isAdmin && <th className="endpoint-actions-col">Thao tác</th>}</tr></thead>
         <tbody>{draft.hosts.map((host, i) => <tr key={i}>
-          <td>{field(host.host, (d, v) => {
-                  const old = d.hosts[i].host,
-                    next = v.trim().toLowerCase();
-                  d.hosts[i].host = next;
-                  d.endpoints.forEach(r => {
-                    if (old && r.host === old) r.host = next;
-                  });
-                }, `Host ${i + 1}`, {
-                  placeholder: 'api.example.com'
-                })}</td>
-          <td>{choice([['block', 'Chặn'], ['pass', 'Cho qua']], host.unknown || 'block', (d, v) => {
-                  d.hosts[i].unknown = v;
-                }, `Chưa cấu hình host ${i + 1}`)}</td>
+          <td><code>{host.host || '—'}</code></td>
+          <td><span className={`badge ${host.unknown || 'block'}`}>{host.unknown === 'pass' ? 'Cho qua' : 'Chặn'}</span></td>
           <td className="num">{draft.endpoints.filter(r => linkedTo(host.host, r.host)).length}</td>
-          <td>{field(host.note, (d, v) => {
-                  d.hosts[i].note = v;
-                }, `Ghi chú host ${i + 1}`)}</td>
-          <td>{isAdmin && <FixedButton className="icon danger" aria-label="Xoá host" onClick={() => {
-                  const linked = draft.endpoints.filter(r => r.host === host.host);
-                  if (host.host && linked.length && !confirm(`Host ${host.host} có ${linked.length} endpoint. Xoá host sẽ xoá luôn các endpoint này?`)) return;
-                  edit(d => {
-                    d.hosts.splice(i, 1);
-                    d.endpoints = d.endpoints.filter(r => !host.host || r.host !== host.host);
-                  });
-                }}>×</FixedButton>}</td>
-        </tr>)}</tbody></table></div></Paper>
-    <Paper className="card" variant="outlined"><div className="card-head"><h3>Endpoint</h3>{isAdmin && <FixedButton className="w-wide" disabled={!draft.hosts.some(h => h.host)} onClick={() => edit(d => d.endpoints.push({
-          id: '',
-          app: '',
-          host: d.hosts[0]?.host || '',
-          method: 'POST',
-          path: '',
-          action: 'block'
-        }))}>+ Thêm endpoint</FixedButton>}</div>
-      <div className="table-scroll"><table className="grid endpoint-grid"><thead><tr>{[['c-order', ''], ['c-on', 'Bật'], ['c-id', 'ID'], ['c-app', 'App'], ['c-host', 'Host'], ['c-method', 'Method'], ['', 'Path (regex)'], ['c-action', 'Hành động'], ['c-parser', 'Parser'], ['c-note', 'Ghi chú'], ['c-x', '']].map(([cls, text], i) => <th key={i} className={cls}>{text}</th>)}</tr></thead>
-        <tbody>{draft.endpoints.map((rule, i) => {
-              const set = key => (d, v) => {
-                d.endpoints[i][key] = v;
-              };
-              const hosts = draft.hosts.map(h => h.host).filter(Boolean);
-              const covered = hosts.some(h => linkedTo(h, rule.host));
-              const hostOptions = hosts.map(h => [h, h]);
-              if (!hosts.includes(rule.host)) hostOptions.unshift([rule.host || '', rule.host ? `${rule.host}${covered ? '' : ' (chưa khai báo)'}` : '— chọn host —']);
-              return <tr key={i} className={rule.enabled === false ? 'disabled' : ''}>
-            <td>{isAdmin && <div className="order">{[-1, 1].map(delta => <FixedButton key={delta} className="icon" aria-label={delta < 0 ? 'Lên' : 'Xuống'} disabled={i + delta < 0 || i + delta >= draft.endpoints.length} onClick={() => edit(d => {
-                      [d.endpoints[i], d.endpoints[i + delta]] = [d.endpoints[i + delta], d.endpoints[i]];
-                    })}>{delta < 0 ? '↑' : '↓'}</FixedButton>)}</div>}</td>
-            <td><Checkbox checked={rule.enabled !== false} disabled={!isAdmin} onChange={e => edit(d => {
-                    if (e.target.checked) delete d.endpoints[i].enabled;else d.endpoints[i].enabled = false;
-                  })} slotProps={{
-                    input: {
-                      "aria-label": `Bật endpoint ${i + 1}`
-                    }
-                  }} /></td>
-            <td>{field(rule.id, (d, v) => {
-                    d.endpoints[i].id = v.trim();
-                  }, `ID endpoint ${i + 1}`)}</td>
-            <td>{field(rule.app, set('app'), `App endpoint ${i + 1}`)}</td>
-            <td><FilterSelect options={hostOptions} value={rule.host || ''} label={`Host endpoint ${i + 1}`} disabled={!isAdmin} aria-invalid={!covered} onChange={e => edit(d => {
-                    d.endpoints[i].host = e.target.value;
-                  })} /></td>
-            <td>{choice(meta.methods.map(m => [m, m === '*' ? 'Mọi method' : m]), rule.method || '*', set('method'), `Method endpoint ${i + 1}`)}</td>
-            <td>{field(rule.path, set('path'), `Path endpoint ${i + 1}`, {
-                    className: 'mono'
-                  })}</td>
-            <td>{choice([['mask', 'Che'], ['pass', 'Cho qua'], ['block', 'Chặn']], rule.action, (d, v) => {
-                    const r = d.endpoints[i];
-                    r.action = v;
-                    if (v !== 'mask') delete r.parser;else if (!r.parser && meta.parsers.length) r.parser = meta.parsers[0].name;
-                  }, `Hành động endpoint ${i + 1}`)}</td>
-            <td>{choice([['', '—'], ...meta.parsers.map(p => [p.name, p.name])], rule.parser || '', (d, v) => {
-                    if (v) d.endpoints[i].parser = v;else delete d.endpoints[i].parser;
-                  }, `Parser endpoint ${i + 1}`, !isAdmin || rule.action !== 'mask')}</td>
-            <td>{field(rule.note, set('note'), `Ghi chú endpoint ${i + 1}`)}</td>
-            <td>{isAdmin && <FixedButton className="icon danger" aria-label="Xoá endpoint" onClick={() => edit(d => d.endpoints.splice(i, 1))}>×</FixedButton>}</td>
-          </tr>;
-            })}</tbody></table></div>
+          <td>{host.note || '—'}</td>
+          {isAdmin && <td><ActionMenu aria-label={`Thao tác host ${i + 1}`} items={[
+            { label: 'Sửa', icon: 'edit', 'aria-label': `Sửa host ${i + 1}`, onClick: () => openEditor('hosts', i) },
+            { label: 'Xoá', icon: 'delete', className: 'danger', 'aria-label': `Xoá host ${i + 1}`, onClick: () => {
+              const linked = draft.endpoints.filter(r => r.host === host.host);
+              if (!confirm(linked.length ? `Xoá host ${host.host} và ${linked.length} endpoint thuộc host này?` : `Xoá host ${host.host}?`)) return;
+              edit(d => {
+                d.hosts.splice(i, 1);
+                d.endpoints = d.endpoints.filter(r => !host.host || r.host !== host.host);
+              });
+            } }
+          ]} /></td>}
+        </tr>)}{!draft.hosts.length && <tr><td colSpan={isAdmin ? 5 : 4} className="muted">Chưa có host. Thêm host trước khi cấu hình endpoint.</td></tr>}</tbody></table></div></Paper>
+    <Paper className="card endpoint-card" variant="outlined"><div className="card-head"><div><h3>2. Quy tắc endpoint</h3>
+      <p className="muted small">Mỗi endpoint thuộc một host ở trên. Xét từ trên xuống, áp dụng quy tắc đầu tiên khớp host, method và path.</p></div>
+      {isAdmin && <ActionMenu className="w-wide" items={[
+        { label: 'Thêm endpoint', icon: 'add', disabled: !draft.hosts.some(h => h.host), onClick: () => openEditor('endpoints') }
+      ]} />}</div>
+      <div className="table-scroll"><table className="grid endpoint-grid" aria-label="Quy tắc endpoint"><thead><tr><th>Endpoint / App</th><th>Host</th><th>Method</th><th>Path (regex) / Ghi chú</th><th>Hành động / Parser</th><th>Trạng thái</th>{isAdmin && <th className="endpoint-actions-col">Thao tác</th>}</tr></thead>
+        <tbody>{draft.endpoints.map((rule, i) => <tr key={i} className={rule.enabled === false ? 'disabled' : ''}>
+          <td><b>{rule.id || 'Chưa đặt ID'}</b><div className="muted small">{rule.app || '—'}</div></td>
+          <td><code>{rule.host || '—'}</code>{!draft.hosts.some(h => linkedTo(h.host, rule.host)) && <div className="error small">Host chưa khai báo</div>}</td>
+          <td>{!rule.method || rule.method === '*' ? 'Mọi method' : rule.method}</td>
+          <td><code>{rule.path || '—'}</code>{rule.note && <div className="muted small">{rule.note}</div>}</td>
+          <td><span className={`badge ${rule.action}`}>{{ mask: 'Che', pass: 'Cho qua', block: 'Chặn' }[rule.action]}</span>{rule.parser && <div className="muted small">{rule.parser}</div>}</td>
+          <td><span className={`badge ${rule.enabled === false ? 'off' : 'on'}`}>{rule.enabled === false ? 'Tắt' : 'Bật'}</span></td>
+          {isAdmin && <td><ActionMenu aria-label={`Thao tác endpoint ${i + 1}`} items={[
+            { label: 'Sửa', icon: 'edit', 'aria-label': `Sửa endpoint ${i + 1}`, onClick: () => openEditor('endpoints', i) },
+            { label: 'Xoá', icon: 'delete', className: 'danger', 'aria-label': `Xoá endpoint ${i + 1}`, onClick: () => {
+              if (confirm(`Xoá endpoint ${rule.id || i + 1}?`)) edit(d => d.endpoints.splice(i, 1));
+            } }
+          ]} /></td>}
+        </tr>)}{!draft.endpoints.length && <tr><td colSpan={isAdmin ? 7 : 6} className="muted">Chưa có quy tắc endpoint. Request có body được xử lý theo cấu hình host ở trên.</td></tr>}</tbody></table></div>
       <p className="muted small">Che: body JSON qua parser, các trường chữ được che rồi mới gửi. Cho qua: gửi nguyên văn, không quét, không lưu body. Chặn: trả lỗi, không gửi gì.</p></Paper>
+    <Dialog open={!!editor} onClose={() => setEditor(null)} fullWidth maxWidth="sm" aria-labelledby="endpoint-editor-title">
+      {editor && <form onSubmit={applyEditor}>
+        <DialogTitle id="endpoint-editor-title">{editor.index === null ? 'Thêm' : 'Sửa'} {editor.type === 'hosts' ? 'host' : 'endpoint'}</DialogTitle>
+        <DialogContent className="endpoint-editor">
+          <p className="muted small">Áp dụng vào bản nháp. Lưu version và kích hoạt để proxy sử dụng.</p>
+          {editor.type === 'hosts' ? <>
+            {field('host', 'Host', { required: true, autoFocus: true, placeholder: 'api.example.com' })}
+            {choice('unknown', 'Request có body không khớp endpoint', [['block', 'Chặn'], ['pass', 'Cho qua']])}
+            {field('note', 'Ghi chú')}
+          </> : <>
+            {field('id', 'ID endpoint', { required: true, autoFocus: true })}
+            {field('app', 'App')}
+            {choice('host', 'Host endpoint', [...new Set([editor.value.host, ...draft.hosts.map(h => h.host)].filter(Boolean))].map(h => [h, h]))}
+            {choice('method', 'Method endpoint', meta.methods.map(m => [m, m === '*' ? 'Mọi method' : m]))}
+            {field('path', 'Path (regex)', { required: true })}
+            {choice('action', 'Hành động endpoint', [['mask', 'Che'], ['pass', 'Cho qua'], ['block', 'Chặn']])}
+            {choice('parser', 'Parser endpoint', [['', '—'], ...meta.parsers.map(p => [p.name, p.name])], editor.value.action !== 'mask')}
+            {field('note', 'Ghi chú')}
+            <FormControlLabel control={<Checkbox checked={editor.value.enabled !== false} onChange={e => updateEditor('enabled', e.target.checked)} />} label="Bật endpoint" />
+          </>}
+        </DialogContent>
+        <DialogActions><FixedButton className="ghost" icon="close" onClick={() => setEditor(null)}>Huỷ</FixedButton><FixedButton type="submit" className="primary" icon="check">Áp dụng</FixedButton></DialogActions>
+      </form>}
+    </Dialog>
     <Paper className="card" variant="outlined"><h3>Thử với bảng đang soạn</h3><form className="row" onSubmit={check}>
       <FilterSelect name="method" value={checkMethod} onChange={e => setCheckMethod(e.target.value)} label="Method thử" className="w-method" options={meta.methods.filter(m => m !== '*').map(m => [m, m])} />
       <TextField name="url" type="url" className="grow" placeholder="https://api.anthropic.com/v1/messages" required slotProps={{
@@ -194,7 +212,7 @@ export default function Endpoints({
             "aria-label": "URL thử"
           }
         }} />
-      <FormControlLabel className="inline" control={<Checkbox name="has_body" defaultChecked />} label="Có body" /><FixedButton type="submit">Thử</FixedButton></form>
+      <FormControlLabel className="inline" control={<Checkbox name="has_body" defaultChecked />} label="Có body" /><FixedButton type="submit" icon="play">Thử</FixedButton></form>
       <p className="check-result" role="status">{result && <><span className={`badge ${result.decision}`}>{result.label}</span>{result.endpoint && ` theo endpoint ${result.endpoint}`}</>}</p></Paper>
     {isAdmin && <div className="savebar"><TextField value={note} onChange={e => setNote(e.target.value)} className="grow" placeholder="Ghi chú thay đổi (vào lịch sử version)" slotProps={{
         htmlInput: {
@@ -202,8 +220,10 @@ export default function Endpoints({
           "aria-label": "Ghi chú thay đổi"
         }
       }} />
-      <FixedButton className="ghost" disabled={saving} onClick={() => setDraft(clone(saved))}>Huỷ thay đổi</FixedButton>
-      <FixedButton className="w-wide" disabled={saving} onClick={() => save(false)}>Lưu version mới</FixedButton>
-      <FixedButton className="primary w-wide" disabled={saving} onClick={() => save(true)}>{saving ? 'Đang lưu…' : 'Lưu và kích hoạt'}</FixedButton></div>}
+      <ActionMenu aria-label="Thao tác bản nháp endpoint" className="primary w-wide" disabled={saving} label={saving ? 'Đang lưu…' : 'Thao tác'} items={[
+        { label: 'Lưu version mới', icon: 'save', onClick: () => save(false) },
+        { label: 'Lưu và kích hoạt', icon: 'activate', onClick: () => save(true) },
+        { label: 'Huỷ thay đổi', icon: 'undo', onClick: () => setDraft(clone(saved)) }
+      ]} /></div>}
   </>;
 }

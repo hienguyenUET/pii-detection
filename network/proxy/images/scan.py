@@ -200,11 +200,12 @@ class ImageScan:
         self.models: dict[str, str] = {}
         self.covered = Counter()   # số ô đã phủ: word (theo từ) / line (cả vùng chữ)
         self.blocked_labels: set[str] = set()    # nhãn trong block_labels
+        self.blocked_rules: set[str] = set()     # keyword action block (dictionary.json:<rule>)
         self.unmaskable: set[str] = set()        # nhãn phải che nhưng không che được trên ảnh
 
     @property
     def blocked(self) -> bool:
-        return bool(self.blocked_labels or self.unmaskable)
+        return bool(self.blocked_labels or self.blocked_rules or self.unmaskable)
 
     def check(self, path: str, data: bytes | None, limits: dict | None = None) -> tuple[str, bytes | None]:
         """(kết quả, ảnh phải thay vào body hoặc None = giữ ảnh gốc). Ảnh thay vào là ảnh đã che, hoặc ảnh đã thu nhỏ
@@ -239,12 +240,14 @@ class ImageScan:
         return result
 
     def _scan(self, img: "_Image", text: str, field: str, unit) -> tuple[list | None, list[str], set]:
-        """([(đầu, cuối, placeholder)] của dữ liệu phải che trong `text`, các placeholder, nhãn bị chặn). Danh sách
-        None = có dữ liệu mà không tách được vị trí (che cả vùng). `unit` ghi lại cho việc đếm theo vị trí.
+        """([(đầu, cuối, placeholder)] của dữ liệu phải che trong `text`, các placeholder, nhãn bị chặn và keyword
+        action block đã gặp: khác rỗng = chặn). Danh sách None = có dữ liệu mà không tách được vị trí (che cả vùng).
+        `unit` ghi lại cho việc đếm theo vị trí.
         Lỗi detector raise lên handler như với chữ thường: request bị chặn (fail closed)."""
         if not text.strip():
             return [], [], set()
         sess = img.sess
+        sess.set_source(unit[0])
         before, masked, allowed = sess.finding_counts(), Counter(sess.masked), Counter(sess.allowed)
         out = sess.scan_text(text, field)
         after = sess.finding_counts()
@@ -253,6 +256,8 @@ class ImageScan:
             img.units.append((unit, delta))
         blocked = (set(sess.masked - masked) | set(sess.allowed - allowed)) & self.block
         self.blocked_labels |= blocked
+        self.blocked_rules |= sess.blocked_rules
+        blocked = blocked | sess.blocked_rules
         if not sess.masked - masked:
             return [], [], blocked
         return masked_spans(text, out), list(dict.fromkeys(PLACEHOLDER.findall(out))), blocked
@@ -356,9 +361,17 @@ class ImageScan:
             if regions is None:
                 return False
             probe = img.sess.sibling()
+            sources = ["ocr"]
+            rules = [*probe.snapshot.patterns, *probe.snapshot.terms, probe.name_rules]
+            if any("vlm" in rule.sources and "ocr" not in rule.sources for rule in rules):
+                sources.append("vlm")
             for text, _, _, _ in regions:
-                probe.scan_text(BRACKETED.sub(" ", text), "")
-            return all(label in probe.allow for label, _, _, _ in probe.finding_counts())
+                # OCR đọc lại phải kiểm tra cả rule VLM để không lọt phần còn lại của dữ liệu VLM vừa che.
+                for source in sources:
+                    probe.set_source(source)
+                    probe.scan_text(BRACKETED.sub(" ", text), "")
+            # Chỉ còn giá trị được cho gửi (allow_labels, keyword action pass) thì ảnh đã che sạch.
+            return all(probe.finding_of(key)["action"] == "allowed" for key in probe.finding_counts())
         finally:
             self.recheck_runs += 1
             self.recheck_seconds += time.monotonic() - started

@@ -31,10 +31,10 @@ flowchart TB
     MATCH -->|"pass"| PASS
     MATCH -->|"mask"| JSON{"Body là JSON object<br/>và parser nhận path?"}
     JSON -->|"không"| E400["400 / 403"]
-    JSON -->|"có"| MASK["Che các trường của parser: dictionary (CSV + dictionary.json)<br/>→ regex → NER → ứng viên tên<br/>cùng giá trị → cùng placeholder"]
+    JSON -->|"có"| MASK["Che các trường của parser: dictionary (CSV + dictionary.json;<br/>keyword pass giữ nguyên, lớp sau không che)<br/>→ regex → NER → ứng viên tên<br/>cùng giá trị → cùng placeholder"]
     CSV[("data/catalog.json + CSV")] --> MASK
     MASK -->|"lỗi detection / NER"| E500B["500 api_error"]
-    MASK --> BLOCKL{"Có nhãn trong block_labels?"}
+    MASK --> BLOCKL{"Có nhãn trong block_labels<br/>hoặc keyword action block?"}
     BLOCKL -->|"có"| E403C["403"]
     BLOCKL -->|"không"| IMG{"Có ảnh base64 và đã bật vision?"}
     IMG -->|"có"| SCAN["Quét ảnh (vision.mmd):<br/>resize theo models.json → OCR / VLM →<br/>dictionary / regex / tên (không NER) → che → kiểm tra lại"]
@@ -54,5 +54,5 @@ flowchart TB
     E503I & E503 & E413 & E421 & E403W & E403U & E403B & E400 & E500B & E403C & E500C & E403D & E403E --> REJECT["rejected: không gửi đi"]
     RESPONSE --> AUDIT
     ERR --> AUDIT
-    REJECT --> AUDIT["Request có body hoặc bị chặn → audit.jsonl + traces.db:<br/>body đã che (bị chặn: che mọi nhãn; pass: không lưu body),<br/>header token / cookie = ***, findings không có giá trị gốc;<br/>blocked_by, người gửi (ứng dụng + IP), version;<br/>cộng bảng metrics (chỉ số, không IP)"]
+    REJECT --> AUDIT["Request có body hoặc bị chặn → audit.jsonl + traces.db:<br/>body đã che (bị chặn: che mọi nhãn; pass: không lưu body),<br/>header token / cookie = ***, findings không có giá trị gốc;<br/>blocked_by, người gửi (ứng dụng + IP), version;<br/>cộng bảng metrics (chỉ số, không IP).<br/>audit.jsonl xoay vòng 10 MB × 5; inspector ghi thêm<br/>logs/inspector/inspector.jsonl (quyết định + số liệu, không body)"]
     SNAP -.-> SEEN[("endpoint_seen (inspector ghi): host, method,<br/>path {id}, tên khoá body; ghi theo lô")]

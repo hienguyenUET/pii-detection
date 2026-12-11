@@ -1,6 +1,8 @@
 import { Children, useRef, useState } from 'react';
-import { FixedButton, useAdmin } from './ui.jsx';
-import { SERVICES, SERVICE_NAME, RESULT, BLOCKED_BY, appName, TR_ACTIONS, PLACEHOLDER, num, localTime, duration, parseJson, pretty, fieldText, readResponse, toolsOf, conversationOf, ROLES, PART_LABELS, curlOf } from './traceData.js';
+import { ActionMenu, FixedButton, useAdmin } from './ui.jsx';
+import { Icon } from './icons.jsx';
+import TraceSteps from './TraceSteps.jsx';
+import { SERVICES, SERVICE_NAME, RESULT, BLOCKED_BY, appName, TR_ACTIONS, PLACEHOLDER, num, localTime, parseJson, pretty, fieldText, readResponse, toolsOf, conversationOf, ROLES, PART_LABELS, curlOf } from './traceData.js';
 function highlighted(text, services = {}, onPick = null) {
   const nodes = [];
   let last = 0;
@@ -47,7 +49,7 @@ const FLOW_LAYOUT = {
   client: [1, 0, "Máy người dùng"],
   proxy: [1, 1, "Proxy"],
   inspector: [1, 2, "Inspector (lõi)"],
-  endpoint: [1, 3, "Bảng endpoint"],
+  endpoint: [1, 3, "Endpoint config"],
   dictionary: [0, 4, "Từ điển"],
   regex: [0, 5, "Regex"],
   names: [0, 6, "Rule tên"],
@@ -114,38 +116,18 @@ function flowDiagram(nodes, {
   return <div className={"flow-wrap"}><svg className={"flow"} viewBox={`0 0 ${width} ${height}`} role={"img"} aria-label={caption || "Đồ thị luồng xử lý request"}>{Children.toArray(root)}</svg><div className={"legend flow-legend"}><span><i className={"flow-key ok"} />{"đã chạy"}</span><span><i className={"flow-key error"} />{"⛔ chặn / lỗi tại đây"}</span><span><i className={"flow-key skip"} />{"không chạy"}</span>{SERVICES.map(([k, label], _index3) => <span key={_index3}><i className={`flow-key svc s-${k}`} />{label}</span>)}</div></div>;
 }
 
-// Luồng của một request (t.flow từ API): thời gian và số giá trị tìm thấy ở từng bước.
-function flowGraph(flow) {
-  const nodes = {};
-  for (const node of flow.nodes || []) {
-    const parts = [];
-    if (node.ms !== undefined && node.ms !== null) parts.push(duration(node.ms));
-    if (node.hits) parts.push(`${num(node.hits)} giá trị`);
-    if (node.id === "client" && node.app) parts.push(appName(node.app));
-    if (node.id === "inspector" && node.version) parts.push(`version ${node.version}`);
-    if (node.id === "endpoint" && node.state !== "skip") parts.push(node.endpoint ? `${node.endpoint} · ${node.rule || ""}` : "không khớp");
-    if (node.id === "provider" && node.status) parts.push(`HTTP ${node.status}`);
-    if (node.id === "result") parts.push((RESULT[node.result] || {}).label || node.result || "");
-    if (node.blocked_by) parts.push(BLOCKED_BY[node.blocked_by] || node.blocked_by);
-    nodes[node.id] = {
-      state: node.state,
-      sub: parts.filter(Boolean).join(" · "),
-      title: node.blocked_by ? `Chặn bởi: ${BLOCKED_BY[node.blocked_by] || node.blocked_by}` : ""
-    };
-  }
-  return flowDiagram(nodes, {
-    caption: "Luồng xử lý của request"
-  });
-}
 function kv(pairs) {
   return <dl className={"kv"}>{pairs.filter(([, v]) => v !== undefined).map(([k, v]) => [<dt key={k + "-0"}>{k}</dt>, <dd key={k + "-1"}>{v === null || v === "" ? "—" : v}</dd>])}</dl>;
 }
 function detailSummary(t, copy) {
   const out = [kv([["Người gửi", <span>{appName(t.client_app)}{t.client_addr ? <span className={"keys mono"}>{` · ${t.client_addr}`}</span> : null}</span>], ["Endpoint", t.endpoint ? <code>{t.endpoint}</code> : "không khớp dòng nào"], ["Model", t.model], ["Kiểu API", t.provider], ["Kết quả", <span>{actionBadge(t)}{t.reason ? ` ${t.reason}` : ""}</span>], ["Chặn bởi", t.blocked_by ? <span className={"block-text"}>{BLOCKED_BY[t.blocked_by] || t.blocked_by}</span> : undefined], ["Service phát hiện", (t.services || []).length ? <span className={"chips"}>{serviceChips(t)}</span> : null], ["Đã che / cho qua", `${num(t.masked)} / ${num(t.allowed)}`], ["Nhãn cấm", t.blocked.length ? t.blocked.join(", ") : null], ["Tệp chưa quét", num(t.unscanned_files || 0)], ["Token vào / ra", `${num(t.input_tokens)} / ${num(t.output_tokens)}`], ["Cache đọc / ghi", `${num(t.cache_read_tokens)} / ${num(t.cache_write_tokens)}`], ["Policy", t.policy ? `v${t.policy.version} (${String(t.policy.sha256 || "").slice(0, 12)})` : null]])];
-  if (t.flow) out.push(<h4>{"Luồng của request"}</h4>, flowGraph(t.flow));
-  out.push(<h4>{"Các bước xử lý"}</h4>, <Waterfall spans={t.spans || []} total={t.duration_ms} />);
+  out.unshift(<TraceSteps key={t.id} spans={t.spans || []} total={t.duration_ms} />);
   if (t.policy) out.push(<details><summary>{"Policy đã áp dụng"}</summary>{codeBlock(pretty(t.policy))}</details>);
-  out.push(<div className={"row actions"}><FixedButton className={"btn w-wide"} onClick={() => copy(curlOf(t), "lệnh curl")}>{"Sao chép curl"}</FixedButton><FixedButton className={"btn w-wide"} onClick={() => download(`trace-${t.id}.json`, JSON.stringify(stripDetail(t), null, 2))}>{"Tải trace JSON"}</FixedButton><FixedButton className={"btn w-btn"} onClick={() => copy(t.id, "id")}>{"Sao chép id"}</FixedButton></div>);
+  out.push(<div className="row actions"><ActionMenu aria-label="Thao tác chi tiết trace" items={[
+    { label: 'Sao chép curl', icon: 'terminal', onClick: () => copy(curlOf(t), 'lệnh curl') },
+    { label: 'Tải trace JSON', icon: 'download', onClick: () => download(`trace-${t.id}.json`, JSON.stringify(stripDetail(t), null, 2)) },
+    { label: 'Sao chép id', icon: 'hash', onClick: () => copy(t.id, 'id') }
+  ]} /></div>);
   return out;
 }
 const stripDetail = t => {
@@ -156,9 +138,6 @@ const stripDetail = t => {
   } = t;
   return rest;
 };
-function copyIcon() {
-  return <svg width={16} height={16} viewBox={"0 0 16 16"} fill={"none"} stroke={"currentColor"} strokeWidth={1.4} aria-hidden={"true"}><rect x={5.5} y={5.5} width={8} height={8} rx={1.5} /><path d={"M10.5 3.5v-.5A1.5 1.5 0 0 0 9 1.5H4A1.5 1.5 0 0 0 2.5 3v5A1.5 1.5 0 0 0 4 9.5h.5"} /></svg>;
-}
 const FINDING_ACTIONS = {
   masked: ["Che", "mask"],
   allowed: ["Cho qua", "pass"],
@@ -212,32 +191,47 @@ function entityItem(f, body, toBody, hover, key) {
     })[s] || s).join(", ") || null], ["Xử lý", <span className={`badge ${actionClass}`}>{actionLabel}</span>], ["Độ tin cậy", hasScore ? <span className={"score"}>{Number(f.score).toFixed(2)}</span> : MATCH_KIND[f.method] || null], ["Bản ghi", f.record ? <code>{f.record}</code> : undefined], ["Số lần", num(f.count)], ["Vị trí", positions(f, body)]])}</details>;
   return item;
 }
-function detailResponse(t) {
+function BodyModes({ value, onChange }) {
+  return <div className="body-modes" role="group" aria-label="Cách xem body">
+    {[['default', 'Mặc định'], ['json', 'JSON'], ['raw', 'Thô']].map(([key, label]) => <FixedButton key={key} aria-pressed={value === key} onClick={() => onChange(key)}>{label}</FixedButton>)}
+  </div>;
+}
+function ResponseView({ t }) {
+  const [view, setView] = useState('default');
+  const copy = useCopy();
   const response = t.response;
-  if (!response) {
-    return <p className={"muted"}>{t.action === "rejected" ? "Request bị chặn, không gửi đi: không có phản hồi của provider." : "Không lưu phản hồi (chỉ endpoint che mới lưu)."}</p>;
-  }
+  if (!response) return <p className="muted">{t.action === "rejected" ? "Request bị chặn, không gửi đi: không có phản hồi của provider." : "Không lưu phản hồi (chỉ endpoint che mới lưu)."}</p>;
   const read = readResponse(response);
-  const out = [kv([["Dòng trạng thái", response.status_line], ["Content-Type", response.content_type], ["Kích thước", `${num(response.size)} byte${response.truncated ? " (chỉ lưu phần đầu)" : ""}`]])];
-  if (read.error) out.push(<p className={"error"}>{`Lỗi: ${read.error}`}</p>);
-  if (read.thinking) out.push(<details><summary>{"Suy luận"}</summary>{codeBlock(read.thinking, t.methods)}</details>);
-  if (read.answer) out.push(<h4>{"Câu trả lời"}</h4>, codeBlock(read.answer, t.methods));
-  for (const call of read.tools) out.push(<h4>{`Gọi tool: ${call.name || "?"}`}</h4>, codeBlock(call.args));
-  if (read.kind === "sse") {
-    out.push(<details><summary>{`${read.events.length} event SSE`}</summary><div className={"events"}>{read.events.map((e, _index7) => <details key={_index7}><summary className={"mono"}>{e.event}</summary>{codeBlock(pretty(e.data))}</details>)}</div></details>);
-  }
-  out.push(<details open={!read.answer && !read.tools.length ? true : null}><summary>{"Body thô"}</summary>{codeBlock(read.kind === "json" ? pretty(parseJson(response.body)) : response.body, t.methods)}</details>);
-  return out;
+  const json = parseJson(response.body);
+  return <section className="panel trace-payload" aria-label="Response">
+    <div className="panel-head"><h3>Response</h3><span className="keys">{t.model}</span><span className="spacer" /><BodyModes value={view} onChange={setView} /><FixedButton className="icon" aria-label="Sao chép response" onClick={() => copy(response.body || '', 'response')}><Icon name="copy" /></FixedButton></div>
+    <div className="panel-body">
+      <div className="payload-meta"><span>{response.status_line}</span><span>{response.content_type}</span><span>{num(response.size)} byte</span><span>Output: {num(t.output_tokens)} token</span></div>
+      {response.truncated && <p className="warn-text">Body dài, chỉ lưu phần đầu.</p>}
+      {view === 'raw' ? codeBlock(response.body || '', t.methods) : view === 'json' ? codeBlock(JSON.stringify(json === undefined ? (read.kind === 'sse' ? read.events : response.body) : json, null, 2), t.methods) : <>
+        {read.error && <p className="error" role="alert">Lỗi: {read.error}</p>}
+        {read.thinking && <details className="payload-section"><summary>Suy luận</summary><div className="turn-text">{highlighted(read.thinking, t.methods)}</div></details>}
+        {read.answer && <div className="turn role-assistant"><div className="turn-role">Assistant · Response</div><div className="turn-text">{highlighted(read.answer, t.methods)}</div></div>}
+        {read.tools.map((call, index) => <details key={index} className="payload-section tool-call" open><summary>Gọi tool: <code>{call.name || '?'}</code></summary>{codeBlock(call.args, t.methods)}</details>)}
+        {!read.answer && !read.tools.length && !read.thinking && codeBlock(json === undefined ? response.body || 'Response không có body.' : pretty(json), t.methods)}
+        {read.kind === 'sse' && <details className="payload-section"><summary>SSE Events · {read.events.length}</summary><div className="events">{read.events.map((event, index) => <details key={index}><summary className="mono">{event.event}</summary>{codeBlock(pretty(event.data), t.methods)}</details>)}</div></details>}
+      </>}
+    </div>
+  </section>;
 }
 function detailTools(t) {
   const tools = toolsOf(t.body);
   if (!tools.length) return <p className={"muted"}>{"Request không khai báo tool."}</p>;
   return [<p className={"muted small"}>{`${tools.length} tool trong body request.`}</p>, ...tools.map((x, _index8) => <details key={_index8} className={"tool"}><summary><b>{x.name}</b>{x.type ? <span className={"keys"}>{` (${x.type})`}</span> : null}</summary>{x.description ? <p className={"tool-desc"}>{highlighted(x.description, t.methods)}</p> : null}{x.schema ? codeBlock(pretty(x.schema)) : <p className={"muted"}>{"Không có schema."}</p>}</details>)];
 }
+function Conversation({ turns, methods, onPick }) {
+  return <div className="turns">{turns.map((turn, index) => <div key={index} className={`turn role-${turn.role}`}><div className="turn-role">{ROLES[turn.role] || turn.role}<span className="keys"> #{index + 1}</span></div>{turn.parts.map((part, i) => part.kind === 'text'
+    ? <div key={i} className="turn-text">{highlighted(part.text, methods, onPick)}</div>
+    : <details key={i} className={`turn-part ${part.error ? 'error' : ''}`} open={part.kind !== 'thinking'}><summary>{PART_LABELS[part.kind] || part.kind}{part.name ? <code> · {part.name}</code> : null}</summary>{part.text && <pre className="code">{highlighted(part.text, methods, onPick)}</pre>}</details>)}</div>)}</div>;
+}
 function detailChat(t) {
   const turns = conversationOf(t.body);
-  if (!turns.length) return <p className={"muted"}>{"Không dựng được hội thoại từ body này."}</p>;
-  return <div className={"turns"}>{turns.map((turn, _index9) => <div key={_index9} className={`turn role-${turn.role}`}><div className={"turn-role"}>{ROLES[turn.role] || turn.role}</div>{turn.parts.map(part => part.kind === "text" ? <div className={"turn-text"}>{highlighted(part.text, t.methods)}</div> : <div className={`turn-part ${part.error ? "error" : ""}`}><div className={"keys"}>{`${PART_LABELS[part.kind] || part.kind}${part.name ? `: ${part.name}` : ""}`}</div>{part.text ? <pre className={"code"}>{highlighted(part.text, t.methods)}</pre> : null}</div>)}</div>)}</div>;
+  return <>{turns.length ? <Conversation turns={turns} methods={t.methods} /> : <p className="muted">Không dựng được hội thoại từ body này.</p>}<ResponseView key={t.id} t={t} /></>;
 }
 function headerTable(headers) {
   if (!headers || !headers.length) return <p className={"muted"}>{"Không có."}</p>;
@@ -247,33 +241,6 @@ function detailHeaders(t) {
   return [<p className={"muted small"}>{"Header chứa token, key, cookie đã được thay bằng ***."}</p>, <h4>{"Request (client gửi, đi nguyên văn tới provider)"}</h4>, headerTable((t.request || {}).headers), <h4>{"Phản hồi"}</h4>, headerTable((t.response || {}).headers)];
 }
 export { highlighted, resultBadge, serviceChip, serviceChips, senderCell, flowDiagram, FLOW_LAYOUT };
-function Waterfall({
-  spans,
-  total
-}) {
-  const [selected, setSelected] = useState(null);
-  if (!spans.length) return <p className="muted">Không có span.</p>;
-  const end = Math.max(total || 0, ...spans.map(s => (s.start_ms || 0) + (s.duration_ms || 0)), 0.1);
-  return <div><div className="spans">{spans.map((span, i) => {
-        const left = (span.start_ms || 0) / end * 100;
-        const width = Math.max((span.duration_ms || 0) / end * 100, 0.6);
-        return <button key={i} type="button" className={`span-row ${span.status === 'error' ? 'error' : ''}`} title="Xem thuộc tính" onClick={() => setSelected(span)}>
-      <span className="span-name" style={{
-            paddingLeft: (span.depth || 0) * 14
-          }}>{span.name}</span>
-      <span className="span-track"><i style={{
-              left: `${left}%`,
-              width: `${Math.min(width, 100 - left)}%`
-            }} /></span>
-      <span className="span-ms">{duration(span.duration_ms)}</span>
-    </button>;
-      })}</div>{selected && <pre className="code span-info">{selected.name + '\n' + pretty({
-        ...selected.attributes,
-        ...(selected.error ? {
-          error: selected.error
-        } : {})
-      })}</pre>}</div>;
-}
 function useCopy() {
   const {
     flash
@@ -305,7 +272,9 @@ function RequestView({
   const copy = useCopy();
   const request = t.request || {};
   const hasBody = request.body !== null && request.body !== undefined;
-  const [prettyBody, setPrettyBody] = useState(t.body !== undefined);
+  const [view, setView] = useState(t.body === undefined ? 'raw' : 'default');
+  const turns = conversationOf(t.body);
+  const parameters = t.body && typeof t.body === 'object' && !Array.isArray(t.body) ? Object.fromEntries(Object.entries(t.body).filter(([key]) => !['system', 'instructions', 'messages', 'input', 'tools'].includes(key))) : {};
   const bodyRef = useRef(null);
   const entitiesRef = useRef(null);
   const pulse = node => {
@@ -327,21 +296,33 @@ function RequestView({
     });
   };
   const toBody = ph => {
-    const marks = [...bodyRef.current.querySelectorAll("mark.ph")].filter(m => m.dataset.ph === ph);
+    const marks = [...(bodyRef.current?.querySelectorAll("mark.ph") || [])].filter(m => m.dataset.ph === ph);
     marks.forEach(pulse);
+    for (const mark of marks) for (let node = mark.parentElement; node && node !== bodyRef.current; node = node.parentElement) if (node.tagName === "DETAILS") node.open = true;
     if (marks.length) marks[0].scrollIntoView({
       block: "center",
       behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth"
     });
   };
-  const hover = (ph, on) => bodyRef.current.querySelectorAll("mark.ph").forEach(m => {
+  const hover = (ph, on) => bodyRef.current?.querySelectorAll("mark.ph").forEach(m => {
     if (m.dataset.ph === ph) m.classList.toggle("hl", on);
   });
-  const pre = <pre className={"code"} ref={bodyRef}>{highlighted(prettyBody ? JSON.stringify(t.body, null, 2) : request.body, t.methods, toEntity)}</pre>;
-  const toggle = <FixedButton className={"btn w-btn"} title={"Đổi cách hiển thị body"} onClick={() => setPrettyBody(value => !value)}>{prettyBody ? "Xem thô" : "Xem đẹp"}</FixedButton>;
+  const pre = <pre className="code">{highlighted(view === 'raw' ? request.body : JSON.stringify(t.body === undefined ? request.body : t.body, null, 2), t.methods, toEntity)}</pre>;
   let requestPanel;
   if (hasBody) {
-    requestPanel = <section className={"panel"}><div className={"panel-head"}><h3>{"Request"}</h3>{legendServices()}<span className={"spacer"} />{t.body !== undefined ? toggle : null}<FixedButton className={"btn icon"} title={"Sao chép body"} aria-label={"Sao chép body"} onClick={() => copy(request.body, "body")}>{copyIcon()}</FixedButton></div><div className={"panel-body"}>{request.body_note ? <p className={"muted small"}>{`Ghi chú: ${request.body_note}`}</p> : null}{request.body_truncated ? <p className={"warn-text"}>{"Body dài, chỉ lưu phần đầu."}</p> : null}{pre}</div></section>;
+    requestPanel = <section className="panel trace-payload" aria-label="Request"><div className="panel-head"><h3>Request</h3><span className="keys">{t.model}</span><span className="spacer" /><BodyModes value={view} onChange={setView} /><ActionMenu aria-label="Thao tác request" items={[
+      { label: 'Sao chép body', icon: 'copy', onClick: () => copy(request.body, 'body') },
+      { label: 'Sao chép curl', icon: 'terminal', onClick: () => copy(curlOf(t), 'lệnh curl') }
+    ]} /></div><div className="panel-body">
+      <div className="payload-meta"><span>Input: {num(t.input_tokens)} token</span>{legendServices()}</div>
+      {request.body_note && <p className="muted small">Ghi chú: {request.body_note}</p>}{request.body_truncated && <p className="warn-text">Body dài, chỉ lưu phần đầu.</p>}
+      <div ref={bodyRef}>{view === 'default' && turns.length ? <>
+        {turns.some(turn => turn.role === 'system') && <details className="payload-section" open><summary>System prompt</summary><Conversation turns={turns.filter(turn => turn.role === 'system')} methods={t.methods} onPick={toEntity} /></details>}
+        <details className="payload-section" open><summary>Messages · {turns.filter(turn => turn.role !== 'system').length}</summary><Conversation turns={turns.filter(turn => turn.role !== 'system')} methods={t.methods} onPick={toEntity} /></details>
+        {toolsOf(t.body).length > 0 && <details className="payload-section"><summary>Tools · {toolsOf(t.body).length}</summary>{detailTools(t)}</details>}
+        {Object.keys(parameters).length > 0 && <details className="payload-section"><summary>Parameters</summary>{codeBlock(pretty(parameters), t.methods)}</details>}
+      </> : pre}</div>
+    </div></section>;
   } else {
     requestPanel = <section className={"panel"}><div className={"panel-head"}><h3>{"Request"}</h3></div><div className={"panel-body"}><p className={"muted"}>{request.body_note ? `Không lưu body (${request.body_note}).` : "Request không có body."}</p></div></section>;
   }
@@ -357,7 +338,7 @@ export default function TraceView({
   const views = {
     summary: () => detailSummary(trace, copy),
     request: () => <RequestView key={trace.id} t={trace} />,
-    response: () => detailResponse(trace),
+    response: () => <ResponseView key={trace.id} t={trace} />,
     tools: () => detailTools(trace),
     chat: () => detailChat(trace),
     headers: () => detailHeaders(trace)

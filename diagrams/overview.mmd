@@ -20,13 +20,27 @@ flowchart LR
     end
 
     PROXY <-->|"1 lần / request: body chưa che (base64)<br/>→ forward (body đã che) / block<br/>GET /v1/hosts: host được giải mã"| INSPECTOR
-    INSPECTOR <-->|"chữ chưa che"| NER
-    INSPECTOR <-->|"ảnh chưa quét"| VISION
+    INSPECTOR <-->|"chữ chưa che<br/>X-Request-Id"| NER
+    INSPECTOR <-->|"ảnh chưa quét<br/>X-Request-Id"| VISION
     INSPECTOR <-->|"snapshot policy, ghi endpoint đã gặp"| DB
     CSV[("network/data/<br/>catalog.json + CSV<br/>nạp lại khi đổi file")] --> INSPECTOR
     PROXY --> LOG[("network/logs/<br/>audit.jsonl + traces.db<br/>chỉ bản đã che")]
+    SLOG[("network/logs/{inspector,ner,vision}/<br/>inspector.jsonl · ner.jsonl · ocr / vlm / vision.jsonl<br/>chỉ số liệu, mỗi service tự ghi thư mục của mình,<br/>xoay vòng 10 MB × 5")]
+    INSPECTOR -->|"1 dòng / request"| SLOG
+    NER -->|"1 dòng / lần gọi"| SLOG
+    VISION -->|"1 dòng / lần gọi"| SLOG
 
-    ADMINUSER["Người quản trị (trình duyệt)"] -->|"http://127.0.0.1:8070"| ADMIN["Admin UI :8070 (network/admin)<br/>service riêng: uv run admin, không thuộc nhóm uv run proxy<br/>bảng endpoint, đã gặp, version, traces, monitoring"]
+    ADMINUSER["Người quản trị (trình duyệt)"] -->|"http://127.0.0.1:8070"| ADMIN["Admin UI :8070 (network/admin)<br/>service riêng: uv run admin, không thuộc nhóm uv run proxy<br/>Endpoint config, API History, version, traces,<br/>monitoring (gồm Service: uptime + restart), logs"]
     ADMIN <-->|"đăng nhập (dept_admin)<br/>version mới của bảng endpoint (dept_proxy)"| DB
     LOG -.->|"traces.db chỉ đọc (mode=ro)<br/>Traces: viewer chỉ danh sách, không IP; admin: chi tiết<br/>Monitoring (bảng metrics): mọi tài khoản"| ADMIN
+    SLOG -.->|"Logs: đọc gộp chỉ đọc cùng audit.jsonl<br/>viewer không thấy preview / IP của audit"| ADMIN
     CLI["Dòng lệnh<br/>db/setup.py, admin/users.py,<br/>policy_store.py import / activate"] --> DB
+
+    SUP["Bên giám sát (docs/design/2026-12-11-service-health.md)<br/>máy dev: uv run proxy (stack.py) mở / giám sát các process<br/>Docker: container control (giữ Docker socket, mạng internal control)"]
+    SUP -.->|"mỗi 30 giây: /healthz, process / cổng<br/>(Docker: trạng thái container + healthcheck)"| PROXY
+    SUP -.-> INSPECTOR
+    SUP -.-> NER
+    SUP -.-> VISION
+    SUP -->|"chỉ tên service, up / down / disabled, số<br/>giữ 90 ngày"| HDB[("network/logs/health/health.db")]
+    HDB -.->|"Monitoring › Service: uptime / sự cố, chỉ đọc"| ADMIN
+    ADMIN -->|"POST /v1/restart/{proxy, inspector, ner, vision}<br/>token secrets/control/control.token, chỉ role admin,<br/>tối đa 1 lần / phút"| SUP

@@ -17,6 +17,8 @@ db/secrets/
 
 # Sinh ra khi chạy
 network/logs/*.jsonl
+network/logs/*.jsonl.*
+network/logs/*/
 network/logs/traces.db*
 # Kho policy masking SQLite cũ (giờ nằm trong Postgres, chuyển bằng policy_store.py import-sqlite)
 network/policy/

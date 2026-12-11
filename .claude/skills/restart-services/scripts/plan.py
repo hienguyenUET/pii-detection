@@ -1,45 +1,60 @@
 #!/usr/bin/env python3
-"""Service nào của dept-system đang chạy cần restart: có file code / cấu hình đọc lúc khởi động mới hơn lúc process bắt
-đầu. Chỉ dùng thư viện chuẩn, chỉ đọc (ps, lsof, mtime), không dừng hay chạy gì.
+"""Service nào của dept-system đang chạy cần restart, và restart bằng cách nào. Chỉ dùng thư viện chuẩn, chỉ đọc
+(ps, lsof, mtime, đọc source để tìm import), không dừng hay chạy gì.
 
-    python3 .claude/skills/restart-services/scripts/plan.py [--json]
+    python3 -I .claude/skills/restart-services/scripts/plan.py [--json]
 
-File đọc lại theo từng request (hot reload) không tính: models.json, network/data/*.
-`uv run proxy` (network/proxy/stack.py) tự mở ner / vision / inspector làm process con: khi đó cột "trong proxy" là có, và cần
-restart pane proxy (cả nhóm) thay vì pane riêng của ner / vision.
-Policy masking nằm trong Postgres (schema policy, có version): kích hoạt version mới không cần restart; sửa
-proxy/policy.json hay proxy/rules/*.json chỉ có hiệu lực sau khi import (policy_store.py). Test (test_*.py) và tài liệu cũng không.
+Một process cần restart khi có file nó đọc lúc khởi động mới hơn lúc nó bắt đầu. File .py được tính theo import thật:
+đi từ file chạy (server.py, inspector.py, interceptor.py, stack.py) theo các câu import tới file .py trong repo.
+
+`uv run proxy` (launcher, network/proxy/stack.py) mở ner / vision / inspector / proxy (mitmproxy, interceptor.py) làm
+process con. Cách restart (cột action trong --json):
+- api: process con của launcher, restart riêng nó qua API điều khiển của launcher (scripts/restart.py), các process
+  khác chạy tiếp;
+- launcher: code của chính launcher đổi, hoặc file mà process con nhận qua launcher đổi (network/.env: con thừa
+  hưởng env của launcher; network/pyproject.toml / uv.lock: chỉ `uv run proxy` mới sync lại .venv) -> restart pane
+  launcher, cả nhóm chạy lại;
+- pane: service chạy ở pane riêng (launcher chỉ dùng lại) -> restart pane đó;
+- none: không cần.
+File đọc lại theo từng request (hot reload) không tính: models.json, network/data/*. Policy masking nằm trong Postgres
+(có version): kích hoạt version mới không cần restart; sửa proxy/policy.json hay proxy/rules/*.json chỉ có hiệu lực sau
+khi import (policy_store.py). Test (test_*.py) và tài liệu cũng không.
 """
+import ast
 import json
-import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[4]
+NETWORK = ROOT / "network"
 
-# name: (thư mục chạy lệnh, lệnh, chữ báo sẵn sàng, cách nhận process, các file đọc lúc khởi động)
+# File cấu hình của project network/ mà process con chỉ nhận lại khi launcher chạy lại (xem docstring).
+LAUNCHER_ONLY = ["network/.env", "network/pyproject.toml", "network/uv.lock"]
+
+# name: (thư mục chạy lệnh, lệnh khi chạy ở pane riêng, chữ báo sẵn sàng, cách nhận process, file chạy,
+#        file khác đọc lúc khởi động)
 SERVICES = {
     "ner": ("network/ner", "uv run server.py", "sẵn sàng tại",
-            ("cwd", "network/ner", "server.py"),
-            ["network/ner/server.py", "network/ner/pyproject.toml", "network/ner/uv.lock"]),
+            ("cwd", "network/ner", "server.py"), "network/ner/server.py",
+            ["network/ner/pyproject.toml", "network/ner/uv.lock"]),
     "vision": ("network/vision", "uv run server.py", "sẵn sàng tại",
-               ("cwd", "network/vision", "server.py"),
-               ["network/vision/server.py", "network/vision/pyproject.toml", "network/vision/uv.lock"]),
+               ("cwd", "network/vision", "server.py"), "network/vision/server.py",
+               ["network/vision/pyproject.toml", "network/vision/uv.lock"]),
     # inspector (lõi che): thường là process con của launcher; chạy riêng thì launcher dùng lại.
     "inspector": ("network", "uv run proxy/inspector.py", "[inspector] sẵn sàng tại",
-                  ("cmd", "proxy/inspector.py"),
-                  ["network/proxy/**/*.py", "network/.env", "network/secrets/database.url", "network/pyproject.toml",
-                   "network/uv.lock"]),
-    # proxy = launcher (mitmproxy + inspector là process con). Admin UI là service riêng (`uv run admin`, tự khởi động
-    # lại khi sửa code) nên sửa network/admin không cần khởi động lại proxy.
-    "proxy": ("network", "uv run proxy", "mitmproxy nghe tại",
-              ("cmd", "bin/proxy"),
-              ["network/proxy/**/*.py", "network/.env", "network/secrets/database.url", "network/pyproject.toml",
-               "network/uv.lock"]),
+                  ("cmd", "proxy/inspector.py"), "network/proxy/inspector.py",
+                  ["network/secrets/database.url"] + LAUNCHER_ONLY),
+    # proxy = mitmproxy (interceptor.py), luôn là process con của launcher khi chạy bằng `uv run proxy`.
+    "proxy": ("network", "uv run proxy/interceptor.py", "mitmproxy nghe tại",
+              ("cmd", "proxy/interceptor.py"), "network/proxy/interceptor.py", LAUNCHER_ONLY),
+    # launcher: `uv run proxy`. Admin UI là service riêng (`uv run admin`, tự khởi động lại khi sửa code) nên sửa
+    # network/admin không cần đụng tới nhóm này.
+    "launcher": ("network", "uv run proxy", "mitmproxy nghe tại",
+                 ("cmd", "bin/proxy"), "network/proxy/stack.py", LAUNCHER_ONLY),
 }
-
+CHILDREN = ("ner", "vision", "inspector", "proxy")
 
 SHELLS = {"sh", "bash", "zsh", "dash", "fish"}
 PARENTS: dict[int, int] = {}  # pid -> ppid, điền trong processes()
@@ -90,36 +105,97 @@ def find(match, procs) -> tuple[int, float] | None:
     return None
 
 
-def changed(patterns: list[str], since: float) -> list[str]:
-    files = {p for pattern in patterns for p in ROOT.glob(pattern) if p.is_file()}
+def module_file(base: Path, dotted: str) -> Path | None:
+    path = base.joinpath(*dotted.split("."))
+    for candidate in (path.with_suffix(".py"), path / "__init__.py"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def local_imports(entry: Path) -> set[Path]:
+    """File .py trong repo mà entry import (cả import trong hàm / nhánh except: thà thừa còn hơn thiếu). Tìm theo thư
+    mục của entry và network/ (sys.path mà các service tự thêm)."""
+    bases = [entry.parent, NETWORK]
+    seen, todo = set(), [entry]
+    while todo:
+        path = todo.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+        for node in ast.walk(tree):
+            names: list[tuple[Path, str]] = []
+            if isinstance(node, ast.Import):
+                names = [(base, alias.name) for alias in node.names for base in bases]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:  # from . import x / from .a import b: tính từ package của file
+                    base = path.parent
+                    for _ in range(node.level - 1):
+                        base = base.parent
+                    roots = [(base, node.module or "")]
+                else:
+                    roots = [(base, node.module) for base in bases]
+                for base, module in roots:
+                    if module:
+                        names.append((base, module))
+                    names += [(base, f"{module}.{alias.name}" if module else alias.name) for alias in node.names]
+            for base, dotted in names:
+                found = module_file(base, dotted)
+                if found is not None and ROOT in found.parents:
+                    todo.append(found)
+    return seen
+
+
+def changed(files: set[Path], since: float) -> list[str]:
     return sorted(str(p.relative_to(ROOT)) for p in files
-                  if not p.name.startswith(("test_", "pg_test", "migrate_")) and p.stat().st_mtime > since)
+                  if p.is_file() and not p.name.startswith(("test_", "pg_test", "migrate_"))
+                  and p.stat().st_mtime > since)
 
 
 def main():
     procs = processes()
-    plan = []
-    for name, (cwd, command, ready, match, patterns) in SERVICES.items():
+    plan = {}
+    for name, (cwd, command, ready, match, entry, extra) in SERVICES.items():
         running = find(match, procs)
-        newer = changed(patterns, running[1]) if running else []
-        plan.append({"service": name, "running": bool(running), "pid": running and running[0],
-                     "started": running and time.strftime("%d/%m %H:%M:%S", time.localtime(running[1])),
-                     "restart": bool(newer), "changed": newer, "cwd": str(ROOT / cwd), "command": command,
-                     "ready": ready, "in_proxy": False})
-    proxy = next(item for item in plan if item["service"] == "proxy")
-    for item in plan:
-        if item is not proxy and item["running"] and proxy["running"] and descends_from(item["pid"], proxy["pid"]):
-            item["in_proxy"] = True  # con của launcher: restart = restart cả pane proxy
-            if item["restart"]:
-                proxy["restart"] = True
-                proxy["changed"] += item["changed"]
+        files = local_imports(ROOT / entry) | {ROOT / p for p in extra}
+        plan[name] = {"service": name, "running": bool(running), "pid": running and running[0],
+                      "started": running and time.strftime("%d/%m %H:%M:%S", time.localtime(running[1])),
+                      "changed": changed(files, running[1]) if running else [], "cwd": str(ROOT / cwd),
+                      "command": command, "ready": ready, "in_launcher": False, "action": "none"}
+    launcher = plan["launcher"]
+    if launcher["changed"]:
+        launcher["action"] = "launcher"
+    for name in CHILDREN:
+        item = plan[name]
+        if not item["running"]:
+            continue
+        item["in_launcher"] = launcher["running"] and descends_from(item["pid"], launcher["pid"])
+        if not item["changed"]:
+            continue
+        if not item["in_launcher"]:
+            item["action"] = "pane"
+        elif launcher["action"] == "launcher" or set(item["changed"]) & set(LAUNCHER_ONLY):
+            item["action"] = "launcher"  # chỉ launcher chạy lại mới nhận file này; restart cả nhóm
+            launcher["action"] = "launcher"
+        else:
+            item["action"] = "api"
+    if launcher["action"] == "launcher":  # cả nhóm chạy lại: không restart riêng process con nào nữa
+        for name in CHILDREN:
+            if plan[name]["in_launcher"]:
+                plan[name]["action"] = "launcher"
     if "--json" in sys.argv:
-        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        print(json.dumps(list(plan.values()), ensure_ascii=False, indent=2))
         return
-    for item in plan:
+    labels = {"none": ", không cần", "api": " -> RESTART riêng (API điều khiển)",
+              "pane": " -> RESTART pane riêng", "launcher": " -> RESTART cả nhóm (pane launcher)"}
+    for item in plan.values():
         state = ("không chạy" if not item["running"] else
-                 f"pid {item['pid']} từ {item['started']}" + (" (trong proxy)" if item["in_proxy"] else "")
-                 + (" -> RESTART" if item["restart"] else ", không cần"))
+                 f"pid {item['pid']} từ {item['started']}" + (" (trong launcher)" if item["in_launcher"] else "")
+                 + labels[item["action"]])
         print(f"{item['service']:<9} {state}")
         for path in item["changed"]:
             print(f"          {path}")

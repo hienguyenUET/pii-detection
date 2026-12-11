@@ -6,6 +6,8 @@ import Shell, { NAV_ITEMS } from './Shell.jsx';
 import { Seen, Versions } from './PolicyPages.jsx';
 import Traces from './Traces.jsx';
 import Monitoring from './Monitoring.jsx';
+import Rules from './Rules.jsx';
+import Logs from './Logs.jsx';
 
 const TABS = NAV_ITEMS.map(([key, label]) => [key, label]);
 const initialTab = () => TABS.some(([key]) => key === location.hash.slice(1).split('/')[0]) ? location.hash.slice(1).split('/')[0] : 'endpoints';
@@ -23,11 +25,21 @@ export default function App() {
   const [pendingEndpoint, setPendingEndpoint] = useState(null);
   const requests = useRef(new AbortController());
   const dirty = useRef(false);
+  const dirtySections = useRef(new Set());
+  const markDirty = useCallback((section, changed) => {
+    if (changed) dirtySections.current.add(section);
+    else dirtySections.current.delete(section);
+    dirty.current = dirtySections.current.size > 0;
+  }, []);
+  const refreshEndpoints = useCallback(() => {
+    if (!dirtySections.current.has('endpoints')) setDraft(null);
+  }, []);
   const flash = useCallback((message, error = false) => setNotice({ message, error, id: Date.now() }), []);
   const clearSession = useCallback(() => {
     requests.current.abort();
     requests.current = new AbortController();
     dirty.current = false;
+    dirtySections.current.clear();
     setMe(null); setDraft(null); setPendingEndpoint(null); setPreset(null); setNotice(null); setLoginError('');
   }, []);
   const api = useCallback(async (path, body) => {
@@ -110,18 +122,20 @@ export default function App() {
       <TextField label="Tên đăng nhập" name="username" autoComplete="username" required slotProps={{ htmlInput: { maxLength: 64 } }} fullWidth />
       <TextField label="Mật khẩu" name="password" type="password" autoComplete="current-password" required fullWidth />
       <p className="error" role="alert">{loginError}</p>
-      <FixedButton className="primary w-wide" type="submit" disabled={loggingIn}>{loggingIn ? 'Đang đăng nhập…' : 'Đăng nhập'}</FixedButton>
+      <FixedButton className="primary w-wide" icon="login" type="submit" disabled={loggingIn}>{loggingIn ? 'Đang đăng nhập…' : 'Đăng nhập'}</FixedButton>
     </Paper></div>
   </section>;
-  const context = { me, isAdmin: me.role === 'admin', api, flash, clearSession, navigate, draft, setDraft, dirty, pendingEndpoint, setPendingEndpoint };
+  const context = { me, isAdmin: me.role === 'admin', api, flash, clearSession, navigate, draft, setDraft, dirty, markDirty, refreshEndpoints, pendingEndpoint, setPendingEndpoint };
   return <AdminContext.Provider value={context}>
     <Shell me={me} tab={tab} navigate={navigate} onLogout={logout}>
       {TABS.map(([key, label]) => <section key={key} id={`tab-${key}`} className="tab-panel" role="region" aria-label={label} hidden={tab !== key}>
         {key === 'endpoints' && <Endpoints active={tab === key} />}
+        {key === 'rules' && <Rules active={tab === key} />}
         {key === 'seen' && <Seen active={tab === key} />}
         {key === 'versions' && <Versions active={tab === key} />}
         {key === 'traces' && <Traces active={tab === key} preset={preset} />}
         {key === 'monitoring' && <Monitoring active={tab === key} />}
+        {key === 'logs' && <Logs active={tab === key} />}
       </section>)}
     </Shell>
     <Snackbar open={!!notice} key={notice?.id} autoHideDuration={notice?.error ? 10000 : 5000} onClose={() => setNotice(null)} anchorOrigin={{ vertical: 'top', horizontal: 'right' }}>

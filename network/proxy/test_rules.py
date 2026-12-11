@@ -87,6 +87,23 @@ class RuleFilesTest(unittest.TestCase):
         self.assertEqual({f["rule"] for f in s.findings}, {"dictionary.json:project_codes"})
         self.assertNotIn("Phoenix", json.dumps(s.findings, ensure_ascii=False))  # trace không chứa giá trị
 
+    def test_keyword_actions(self):
+        self.edit("dictionary.json", lambda d: d.update(terms=[
+            {"label": "SECRET", "rule": "secret", "values": ["Mật danh Sao Mai"], "action": "block"},
+            {"label": "PRODUCT", "rule": "product", "values": ["Mr. Smith Cafe", "Nguyễn Văn An"], "action": "pass"},
+            {"label": "PROJECT_NAME", "rule": "project", "values": ["Project Dawn"]}]))
+        out, s = self.mask("Mật danh Sao Mai, Project Dawn")
+        self.assertEqual(out, "[SECRET_1], [PROJECT_NAME_1]")  # block vẫn che (trace), pipeline chặn request
+        self.assertEqual(s.blocked_rules, {"dictionary.json:secret"})
+        # pass: giữ nguyên, rule tên (Mr. + tên) không che bên trong keyword
+        out, s = self.mask("Ghé Mr. Smith Cafe nhé")
+        self.assertEqual(out, "Ghé Mr. Smith Cafe nhé")
+        self.assertEqual((dict(s.allowed), dict(s.masked), s.blocked_rules), ({"PRODUCT": 1}, {}, set()))
+        self.assertEqual(s.findings[0]["action"], "allowed")
+        # pass không thắng dữ liệu CSV trùng giá trị; strict (body trace của request bị chặn) che cả keyword pass
+        self.assertEqual(self.mask("Nguyễn Văn An")[0], "[CUSTOMER_NAME_1]")
+        self.assertEqual(self.det.session(strict=True).mask_text("Mr. Smith Cafe"), "[PRODUCT_1]")
+
     def test_name_lists(self):
         self.assertEqual(self.mask("Hỏi Mr. Smith nhé")[0], "Hỏi Mr. [PERSON_NAME_1] nhé")
         self.edit("names.json", lambda d: d["latin_stop"]["words"].append("Smith"))
@@ -105,6 +122,8 @@ class RuleFilesTest(unittest.TestCase):
             ("names.json", lambda d: d.update(weights={})),  # trọng số đã bỏ: khoá lạ
             ("names.json", lambda d: d.update(typo_list={"words": []})),
             ("dictionary.json", lambda d: d["terms"].append({"label": "X_ID", "rule": "x", "values": "abc"})),
+            ("dictionary.json", lambda d: d["terms"].append({"label": "X_ID", "rule": "x", "values": ["abc"],
+                                                             "action": "drop"})),
         ]
         for name, change in broken:
             with self.subTest(name=name):
@@ -122,6 +141,55 @@ class RuleFilesTest(unittest.TestCase):
         (self.rules / "regex.json").unlink()
         with self.assertRaises(ValueError):
             self.mask("KH007")
+
+    def test_rules_shared_or_scoped_and_snapshot_stays_pinned(self):
+        self.edit("dictionary.json", lambda d: d["terms"].extend([
+            {"label": "SECRET", "rule": source, "values": [f"secret-{source}"], "applies_to": [source]}
+            for source in ("ner", "ocr", "vlm")]))
+        self.edit("regex.json", lambda d: d["patterns"].extend([
+            {"label": "INTERNAL_ID", "rule": f"id_{source}", "pattern": f"ID-{source}", "applies_to": [source]}
+            for source in ("ner", "ocr", "vlm")]))
+        self.edit("names.json", lambda d: d.update(applies_to=["ocr"]))
+        sess = self.det.session()
+        for source in ("ner", "ocr", "vlm"):
+            probe = sess.fork(ner=False)
+            probe.set_source(source)
+            out = probe.mask_text("secret-ner secret-ocr secret-vlm ID-ner ID-ocr ID-vlm an@x.test Mr. Smith")
+            for other in ("ner", "ocr", "vlm"):
+                self.assertEqual(f"secret-{other}" in out, source != other)
+                self.assertEqual(f"ID-{other}" in out, source != other)
+            self.assertNotIn("an@x.test", out)  # rule cũ không có applies_to vẫn dùng chung
+            self.assertEqual("Smith" in out, source != "ocr")
+        self.edit("dictionary.json", lambda d: d.update(terms=[]))
+        sess.set_source("vlm")
+        self.assertRegex(sess.mask_text("secret-vlm"), r"^\[SECRET_\d+\]$")
+        fresh = self.det.session()
+        fresh.set_source("vlm")
+        self.assertEqual(fresh.mask_text("secret-vlm"), "secret-vlm")
+
+    def test_source_switch_keeps_csv_data_of_the_request(self):
+        sess = self.det.session()
+        (self.data / "customers.csv").write_text("customer_id,full_name\nKH002,Nguyễn Văn Bảo\n", encoding="utf-8")
+        self.det.reload_if_changed()
+        sess.set_source("ocr")
+        self.assertEqual(sess.mask_text("Nguyễn Văn An"), "[CUSTOMER_NAME_1]")
+        fresh = self.det.session()
+        fresh.set_source("vlm")
+        self.assertEqual(fresh.mask_text("Nguyễn Văn Bảo"), "[CUSTOMER_NAME_1]")
+        self.assertEqual(sess.mask_text("Nguyễn Văn An"), "[CUSTOMER_NAME_1]")
+
+    def test_invalid_scope_fails_closed_even_on_disabled_rules(self):
+        for sources in ([], ["ocr", "ocr"], ["text"], "ocr", [None], [["ocr"]]):
+            for name in ("dictionary.json", "regex.json", "names.json"):
+                with self.subTest(sources=sources, name=name):
+                    original = (self.rules / name).read_text(encoding="utf-8")
+                    def change(d):
+                        entry = d["terms"][0] if name == "dictionary.json" else d["patterns"][0] if name == "regex.json" else d
+                        entry["applies_to"] = sources
+                    self.edit(name, change)
+                    with self.assertRaisesRegex(ValueError, "applies_to"):
+                        self.det.session()
+                    (self.rules / name).write_text(original, encoding="utf-8")
 
 
 if __name__ == "__main__":

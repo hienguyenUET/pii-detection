@@ -15,15 +15,23 @@ GET /healthz    -> {"model": "...", "ready": true}
 
 Biến môi trường: NER_HOST (127.0.0.1), NER_PORT (8090), NER_MODEL (fastino/gliner2.5-multi-v1),
 NER_MIN_SCORE (0.3), NER_MAX_CHARS (200000 ký tự mỗi request, vượt -> 413).
+
+Log: mỗi lần gọi một dòng JSON trong logs/ner/ner.jsonl (servicelog.py, chỉ số liệu: số đoạn, ký tự, span theo nhãn,
+thời gian, request_id từ header X-Request-Id của inspector). NER_LOG_DIR (rỗng = chỉ in stdout), NER_LOG_MAX_BYTES,
+NER_LOG_KEEP.
 """
 import json
 import os
 import re
 import time
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Lock
 
 from gliner2 import AutoExtractor
+
+from servicelog import ServiceLog
 
 HOST = os.environ.get("NER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("NER_PORT", "8090"))
@@ -38,6 +46,8 @@ CJK = re.compile(f"[{CJK_CHARS}]")
 # Tiếng Nhật viết liền nên mỗi ký tự là một token; từ Latin / tiếng Việt (kể cả có dấu: "Mở", "Nguyễn") giữ
 # nguyên. Splitter "char" có sẵn của gliner2 chỉ giữ từ ASCII, nên cắt "Mở" thành "M" + "ở" và span lấn sang.
 MIXED_TOKEN = re.compile(rf"[{CJK_CHARS}]|[^\W{CJK_CHARS}]+|\S")
+LOG = ServiceLog.from_env("ner", "NER", {"texts": "int", "chars": "int", "spans": "int", "labels": "counts",
+                                         "load_ms": "int"}, Path(__file__).resolve().parent.parent / "logs" / "ner")
 
 
 def mixed_splitter(text: str, lower: bool = True):
@@ -90,36 +100,55 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"model": MODEL_NAME, "ready": MODEL is not None})
         self.reply(404, {"error": "notFound"})
 
+    def reject(self, status: int, error: str, **values):
+        LOG.write("reject", "warn", request_id=self.headers.get("x-request-id"), status=status, error=error, **values)
+        self.reply(status, {"error": error, **({"max_chars": MAX_CHARS} if error == "tooLarge" else {})})
+
     def do_POST(self):
         if self.path != "/entities":
-            return self.reply(404, {"error": "notFound"})
+            return self.reject(404, "notFound")
+        request_id = self.headers.get("x-request-id")
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)))
             texts = body["texts"]
             if not isinstance(texts, list) or not all(isinstance(t, str) for t in texts):
                 raise ValueError
         except (ValueError, KeyError, TypeError):
-            return self.reply(400, {"error": "badRequest"})
+            return self.reject(400, "badRequest")
         chars = sum(map(len, texts))
         if chars > MAX_CHARS:
-            return self.reply(413, {"error": "tooLarge", "max_chars": MAX_CHARS})
+            return self.reject(413, "tooLarge", texts=len(texts), chars=chars)
         started = time.monotonic()
         try:
             found = [entities(text) for text in texts]
-        except Exception as e:  # không trả chi tiết (có thể chứa chữ của request)
-            print(f"[ner] lỗi model: {type(e).__name__}", flush=True)
+        except Exception as e:  # không trả chi tiết (có thể chứa chữ của request), log chỉ có tên lớp lỗi
+            LOG.write("error", "error", request_id=request_id, status=500, error=type(e).__name__, model=MODEL_NAME,
+                      texts=len(texts), chars=chars, duration_ms=round((time.monotonic() - started) * 1000))
             return self.reply(500, {"error": "modelError"})
-        ms = round((time.monotonic() - started) * 1000)
-        print(f"[ner] {len(texts)} đoạn, {chars} ký tự, {sum(map(len, found))} span, {ms} ms", flush=True)
+        labels = Counter(span["label"] for spans in found for span in spans)
+        LOG.write("call", request_id=request_id, status=200, model=MODEL_NAME, texts=len(texts), chars=chars,
+                  spans=sum(labels.values()), labels=dict(labels),
+                  duration_ms=round((time.monotonic() - started) * 1000))
         self.reply(200, {"model": MODEL_NAME, "entities": found})
 
 
 def main():
-    print(f"[ner] đang nạp {MODEL_NAME}...", flush=True)
-    load_model()
+    LOG.write("start", model=MODEL_NAME)
+    started = time.monotonic()
+    try:
+        load_model()
+    except Exception as e:
+        LOG.write("error", "error", model=MODEL_NAME, error=type(e).__name__)
+        raise
     server = ThreadingHTTPServer((HOST, PORT), Handler)
+    LOG.write("ready", model=MODEL_NAME, load_ms=round((time.monotonic() - started) * 1000))
     print(f"[ner] sẵn sàng tại http://{HOST}:{PORT}", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        LOG.write("stop", model=MODEL_NAME)
 
 
 if __name__ == "__main__":

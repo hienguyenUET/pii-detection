@@ -26,6 +26,11 @@ import re
 import unicodedata
 from typing import NamedTuple
 
+try:
+    from .rules_loader import SOURCES, rule_sources
+except ImportError:
+    from rules_loader import SOURCES, rule_sources
+
 
 class Candidate(NamedTuple):
     start: int
@@ -81,8 +86,9 @@ def _alternation(words) -> str:
 class NameRules:
     """names.json đã kiểm tra và biên dịch. Dựng bằng from_config()."""
 
-    def __init__(self, lists: dict[str, frozenset]):
+    def __init__(self, lists: dict[str, frozenset], sources=SOURCES):
         self.lists = lists
+        self.sources = sources
         # Kính ngữ một kanji (様, 氏, 君, 殿) theo sau là kanji khác thì là từ khác (様子, 氏名, 君主, 殿堂).
         strong = "|".join(re.escape(word) + (f"(?![{KANJI}])" if re.fullmatch(f"[{KANJI}]", word) else "")
                           for word in sorted(lists["jp_honorifics"], key=len, reverse=True)) or NEVER
@@ -106,7 +112,8 @@ class NameRules:
     def from_config(cls, data) -> "NameRules":
         if not isinstance(data, dict):
             raise ValueError("phải là object")
-        unknown = {k for k in data if not k.startswith("_")} - set(WORD_LISTS)
+        sources = rule_sources(data)
+        unknown = {k for k in data if not k.startswith("_")} - set(WORD_LISTS) - {"applies_to"}
         if unknown:
             raise ValueError(f"khoá lạ: {', '.join(sorted(unknown))}")
         lists = {}
@@ -115,7 +122,7 @@ class NameRules:
             if not isinstance(words, list) or not all(isinstance(w, str) and w.strip() for w in words):
                 raise ValueError(f"{key}.words phải là danh sách chuỗi")
             lists[key] = frozenset(norm(w.strip()) for w in words)
-        return cls(lists)
+        return cls(lists, sources)
 
     def _latin(self, text: str):
         lists = self.lists

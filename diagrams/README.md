@@ -1,6 +1,6 @@
 # Sơ đồ network
 
-- [overview.mmd](overview.mmd): client → mitmproxy → provider (host khai báo được giải mã, host khác đi tunnel), inspector (lõi che) và các service nội bộ phía sau, Admin UI, vùng mạng; client không đặt proxy vẫn gọi thẳng được provider.
+- [overview.mmd](overview.mmd): client → mitmproxy → provider (host khai báo được giải mã, host khác đi tunnel), inspector (lõi che) và các service nội bộ phía sau, Admin UI, bên giám sát (stack.py / container control: lấy mẫu health, restart), vùng mạng; client không đặt proxy vẫn gọi thẳng được provider.
 - [proxy.mmd](proxy.mmd): CONNECT → giải mã hay tunnel → gọi inspector → bảng endpoint (mask / pass / block / chưa cấu hình) → che → gửi; mọi nhánh chặn kèm mã lỗi, audit/trace, endpoint đã gặp.
 - [ner.mmd](ner.mmd): service NER và lớp phát hiện trong inspector.
 - [vision.mmd](vision.mmd): resize, OCR, VLM, che chữ và kiểm tra lại ảnh.

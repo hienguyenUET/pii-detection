@@ -1,6 +1,8 @@
 %% Luồng quét ảnh: ImageScan trong inspector (network/proxy/images/scan.py + client.py)
 %% gọi service vision (network/vision/server.py, :8091: /resize, /ocr, /vlm, /redact).
-%% Service nhận ảnh chưa quét, mạng nội bộ (Docker network vision), không ra internet, chỉ log kích thước / số lượng / ms.
+%% Service nhận ảnh chưa quét, mạng nội bộ (Docker network vision), không ra internet, chỉ log kích thước / số lượng / ms:
+%% logs/vision/ocr.jsonl (/ocr), vlm.jsonl (/vlm), vision.jsonl (/resize, /redact, nạp model), kèm request_id từ header
+%% X-Request-Id mà client trong inspector gửi theo request đang xử lý; lỗi chỉ ghi tên lớp exception.
 %% Chữ đọc từ ảnh không qua NER (NER chỉ cho chữ của body): rule tên dự phòng luôn che trên ảnh.
 %% Tổng quan: overview.mmd · proxy: proxy.mmd
 flowchart TB
@@ -22,7 +24,7 @@ flowchart TB
     end
 
     REPLACE0 --> OCR
-    SCAN -->|"block_labels"| BLOCKED["403 cả request, không gọi VLM"]
+    SCAN -->|"block_labels / keyword block"| BLOCKED["403 cả request, không gọi VLM"]
     SCAN --> NEEDVLM{"Không có vùng / vùng rỗng /<br/>điểm < ocr_min_score (0.9) /<br/>có chữ Latin (OCR rơi dấu tiếng Việt)?"}
 
     subgraph Vlm["vlm"]

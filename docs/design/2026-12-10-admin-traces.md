@@ -22,7 +22,7 @@ Admin UI.
 | Token theo nhóm model / phòng ban / người dùng | **Chỉ theo model và theo endpoint**: chưa có danh tính, mọi request là `default` |
 | Danh sách request: tìm kiếm (cả tìm sâu trong body), lọc khoảng thời gian (có tuỳ chọn từ–đến), action, kết quả, phương pháp, nhãn, model; tự tải lại 5 giây; tải thêm; xuất JSONL | **Giữ**. Bỏ lọc phòng ban / nguồn; thêm lọc host, endpoint (cột `endpoint` mới) |
 | Gom phiên theo hội thoại web / người gửi | **Bỏ** ở bản này: chưa có `conversation_id` và danh tính trong proxy tầng mạng |
-| Chi tiết: tóm tắt (status, thời gian, model, provider), span dạng danh sách + đồ thị luồng có zoom/kéo | **Giữ dạng waterfall** (thanh thời gian theo span, bấm xem thuộc tính). Bỏ đồ thị zoom/kéo |
+| Chi tiết: tóm tắt (status, thời gian, model, provider), span dạng danh sách + đồ thị luồng có zoom/kéo | **Graph / Step** (cập nhật 11/12): cùng các span đã ghi; Graph nối bước cha–con, Step có thứ tự và thanh thời gian. Bấm xem trạng thái, thời gian, lỗi, thuộc tính; giữ lựa chọn khi đổi chế độ. Không thêm zoom/kéo |
 | Body request tô màu placeholder theo phương pháp (dictionary / regex / NER); xem thô / đẹp | **Giữ** |
 | Phản hồi: ghép luồng SSE thành câu trả lời, xem thô | **Giữ** |
 | Tab phát hiện (nhãn, phương pháp, rule, che / cho qua / chặn), policy đã áp dụng, tệp chưa quét | **Giữ** |
@@ -64,8 +64,11 @@ Tab mới **Traces** trong Admin UI, có 3 mục con: **Tổng quan**, **Request
 giống mục "sensitive" cũ). Chi tiết một trace mở ở khung bên phải (đóng bằng Esc), có các tab: Tổng quan · Request ·
 Phản hồi · Tool · Hội thoại · So sánh · Header. Nút giữ kích thước cố định (như các tab khác).
 
-Tab Request (người dùng yêu cầu 10/12/2026, theo kiểu trang guardrail của LiteLLM): khối **Request** (body đã che,
-xem đẹp / thô, nút sao chép dạng icon) và bên dưới khối **Thông tin che dữ liệu** gồm trạng thái, endpoint, parser,
+Tab Request (cập nhật 11/12/2026 theo MLflow và claude-tap): khối **Request** có ba chế độ **Mặc định / JSON / Thô**.
+Mặc định tách System prompt, Messages theo vai trò, Tools và Parameters thành các khối mở/đóng; giữ màu và liên kết
+placeholder, sao chép body và cURL. Response dùng cùng ba chế độ, hiện câu trả lời, suy luận, tool call và SSE Events;
+JSON của SSE là danh sách event đã parse. Tab Hội thoại gồm cả request và response. Bên dưới Request vẫn có
+khối **Thông tin che dữ liệu** gồm trạng thái, endpoint, parser,
 chế độ, phương pháp, policy, tóm tắt theo nhãn (`EMAIL: 2`, nhãn cho qua, nhãn cấm) và danh sách giá trị phát hiện,
 mỗi giá trị một mục mở được (nhãn, placeholder, phương pháp + rule, xử lý, độ tin cậy, bản ghi, số lần, vị trí).
 Bấm placeholder trong body thì mở mục của nó; bấm placeholder trong mục thì cuộn về chỗ đó trong body; rê chuột

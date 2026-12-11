@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Admin UI của proxy: cấu hình bảng endpoint (host nào được giải mã, endpoint nào che / cho qua / chặn), xem endpoint
 proxy đã gặp, xem / kích hoạt version policy, xem trace request (docs/design/2026-12-10-admin-traces.md) và
-Monitoring: số liệu tổng hợp theo version, so sánh version kiểu MLflow (docs/design/2026-12-11-admin-monitoring.md).
+Monitoring: số liệu tổng hợp theo version, so sánh version kiểu MLflow (docs/design/2026-12-11-admin-monitoring.md),
+và Monitoring › Service: uptime / downtime, restart service (docs/design/2026-12-11-service-health.md, admin/services.py).
 
     cd network && uv run admin/server.py                              # http://127.0.0.1:8070
     cd network && uv run admin/users.py add <tên> --role admin       # tạo tài khoản (hỏi mật khẩu)
@@ -41,12 +42,15 @@ from proxy.envfile import ENV_FILE, load_env_file  # noqa: E402
 
 load_env_file(ENV_FILE)
 
+from admin import logs as service_logs  # noqa: E402
 from admin import monitoring as version_params  # noqa: E402
+from admin.services import ServiceError, Services  # noqa: E402
 from admin.accounts import Accounts  # noqa: E402
 from proxy import database, parsers, traces  # noqa: E402
 from proxy.endpoints import ACTIONS, METHODS, UNKNOWN, parse_endpoints  # noqa: E402
 from proxy.policy_store import Conflict, PolicyStore  # noqa: E402
 from proxy.seen import path_regex  # noqa: E402
+from proxy.rules_loader import DETECTION_DEFAULTS  # noqa: E402
 
 HOST = os.environ.get("ADMIN_HOST", "127.0.0.1")
 PORT = int(os.environ.get("ADMIN_PORT", "8070"))
@@ -121,10 +125,31 @@ def describe_rule(endpoints, host: str, method: str, path: str, has_body: bool =
 class Admin:
     """Logic API, tách khỏi HTTP để test."""
 
-    def __init__(self, accounts: Accounts, policy: PolicyStore, trace_db: Path | None = None, dev_reload: bool = False):
+    def __init__(self, accounts: Accounts, policy: PolicyStore, trace_db: Path | None = None, dev_reload: bool = False,
+                 services: Services | None = None):
         self.accounts, self.policy, self._trace_db = accounts, policy, trace_db
         self.dev_reload = dev_reload
         self.throttle = LoginThrottle()
+        self.services = services or Services()
+
+    # --- trạng thái service (health.db chỉ đọc + API điều khiển của bên giám sát) -------------------------------
+    def service_health(self, query: str) -> dict:
+        params = {key: values[-1][:100] for key, values in parse_qs(query).items() if key in ("range", "from", "to")}
+        try:
+            return self.services.health(params)
+        except ServiceError as error:
+            raise HttpError(error.status, str(error)) from None
+        except sqlite3.Error as error:
+            print(f"[admin] lỗi đọc health.db: {type(error).__name__}", flush=True)
+            raise HttpError(503, "không đọc được health.db") from None
+
+    def restart_service(self, user: dict, name: str) -> dict:
+        try:
+            result = self.services.restart(name, user["username"])
+        except ServiceError as error:
+            raise HttpError(error.status, str(error)) from None
+        print(f"[admin] restart {name} theo yêu cầu của {user['username']}", flush=True)
+        return result
 
     # --- trace (chỉ đọc) -----------------------------------------------------------------------------------------
     def trace_db(self) -> Path:
@@ -162,6 +187,20 @@ class Admin:
                 row.pop("client_addr", None)
             data["facets"]["addrs"] = []
         return {**data, "full": full}
+
+    # --- logs của các service (chỉ đọc, docs/design/2026-12-11-service-logs.md) -----------------------------------
+    log_dir: Path | None = None  # None = admin/logs.LOG_DIR (test đặt thư mục tạm)
+
+    def logs(self, user: dict, query: str) -> dict:
+        params = {key: values[-1][:500] for key, values in parse_qs(query).items()}
+        full = user["role"] == "admin"
+        try:
+            return {**service_logs.search(params, full, self.log_dir), "full": full}
+        except ValueError as error:
+            raise HttpError(400, str(error)) from None
+
+    def log_sources(self) -> dict:
+        return {"sources": service_logs.sources(self.log_dir)}
 
     # --- monitoring (chỉ đọc: bảng metrics + nội dung version) --------------------------------------------------
     @staticmethod
@@ -265,6 +304,35 @@ class Admin:
             raise HttpError(400, "thiếu base_version (version đang sửa)")
         try:
             version, created = self.policy.save_section("endpoints", value, user["username"], note, base,
+                                                        activate=data.get("activate") is True)
+        except Conflict as error:
+            raise HttpError(409, f"Đã có người kích hoạt version khác ({error}). Tải lại rồi sửa tiếp.") from None
+        except ValueError as error:
+            raise HttpError(400, str(error)) from None
+        return {"version": version, "created": created, "activated": data.get("activate") is True}
+
+    def rules(self) -> dict:
+        current = self.active()
+        content = current["content"]
+        return {"version": current["version"], "rules": {key: content[key] for key in
+                ("regex", "dictionary", "names")},
+                "detection": {**DETECTION_DEFAULTS, **content["policy"].get("detection", {})}}
+
+    def save_rules(self, user: dict, data: dict) -> dict:
+        values, base = data.get("rules"), data.get("base_version")
+        if not isinstance(values, dict) or set(values) != {"regex", "dictionary", "names"}:
+            raise HttpError(400, "rules phải gồm regex, dictionary, names")
+        if not isinstance(base, int) or isinstance(base, bool):
+            raise HttpError(400, "thiếu base_version (version đang sửa)")
+        if not isinstance(data.get("detection"), dict):
+            raise HttpError(400, "thiếu ngưỡng detection")
+        current = self.active()
+        if current["version"] != base:
+            raise HttpError(409, "Đã có người kích hoạt version khác. Tải lại rồi sửa tiếp.")
+        policy = {**current["content"]["policy"], "detection": data["detection"]}
+        note = str(data.get("note") or "").strip()[:300] or "sửa rule che dữ liệu qua Admin UI"
+        try:
+            version, created = self.policy.save_sections({**values, "policy": policy}, user["username"], note, base,
                                                         activate=data.get("activate") is True)
         except Conflict as error:
             raise HttpError(409, f"Đã có người kích hoạt version khác ({error}). Tải lại rồi sửa tiếp.") from None
@@ -413,8 +481,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, self.admin.traces(user, query))
         if path == "/api/monitoring":
             return self.json(200, self.admin.monitoring(query))
+        if path == "/api/logs":
+            return self.json(200, self.admin.logs(user, query))
+        if path == "/api/logs/sources":
+            return self.json(200, self.admin.log_sources())
+        if path == "/api/services/health":
+            return self.json(200, self.admin.service_health(query))
         if path == "/api/monitoring/compare":
             return self.json(200, self.admin.compare(query))
+        if path == "/api/rules":
+            self.need("admin")  # keyword có thể là dữ liệu nội bộ nhạy cảm
+            return self.json(200, self.admin.rules())
         if path == "/api/traces/export":
             self.need("admin")
             data, truncated = self.admin.export_traces(query)
@@ -446,8 +523,12 @@ class Handler(BaseHTTPRequestHandler):
         user = self.need("admin")
         if path == "/api/endpoints":
             return self.json(200, self.admin.save_endpoints(user, data))
+        if path == "/api/rules":
+            return self.json(200, self.admin.save_rules(user, data))
         if path == "/api/seen/clear":
             return self.json(200, {"deleted": self.admin.policy.forget_seen()})
+        if match := re.fullmatch(r"/api/services/([a-z]{1,20})/restart", path):
+            return self.json(202, self.admin.restart_service(user, match.group(1)))
         if match := re.fullmatch(r"/api/versions/(\d{1,9})/activate", path):
             return self.json(200, self.admin.activate(user, int(match.group(1)), data))
         raise HttpError(404, f"Không có API {path} (Admin UI có thể đang chạy bản cũ: khởi động lại)")

@@ -15,17 +15,23 @@ from pathlib import Path
 
 try:
     from . import parsers, traces
+    from .servicelog import RotatingFile, env_int
 except ImportError:
     import parsers
     import traces
+    from servicelog import RotatingFile, env_int
 
 ROOT = Path(__file__).resolve().parent.parent  # network/
 AUDIT_LOG = Path(os.environ.get("PROXY_AUDIT_LOG", ROOT / "logs" / "audit.jsonl"))
+# audit.jsonl xoay vòng như log của các service (servicelog.py): audit.jsonl.1 ... .5, mỗi file tối đa 10 MB.
+AUDIT_MAX_BYTES = env_int("PROXY_AUDIT_MAX_BYTES", 10 * 1024 * 1024)
+AUDIT_KEEP = env_int("PROXY_AUDIT_KEEP", 5)
+_AUDIT_FILES: dict = {}
 DECISIONS = ("forward", "block", "ignore")
 STYLES = ("anthropic", "openai", "plain")
 # Bước đã chặn request, ghi ngay lúc quyết định (trace / Monitoring không đoán lại từ câu chữ reason).
-BLOCKED_BY = ("endpoint", "label", "image", "file", "format", "policy_error", "detection_error", "ner_error",
-              "vision_error", "inspector_error", "proxy_error")
+BLOCKED_BY = ("endpoint", "label", "keyword", "image", "file", "format", "policy_error", "detection_error",
+              "ner_error", "vision_error", "inspector_error", "proxy_error")
 # Ứng dụng gửi request, đoán từ User-Agent (chỉ để thống kê, không phải danh tính). Thứ tự: mẫu đầu tiên khớp.
 CLIENT_APPS = (("claude-code", re.compile(r"claude-cli|claude-code", re.I)),
                ("codex", re.compile(r"codex", re.I)),
@@ -184,9 +190,11 @@ def from_wire(data, request_id: str, called_at: float, had_body: bool) -> Decisi
 # --- audit + trace ---------------------------------------------------------------------------------------------------
 def audit(entry: dict) -> dict:
     entry = {"ts": now_iso(), **entry}
-    AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
-    with AUDIT_LOG.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    key = (AUDIT_LOG, AUDIT_MAX_BYTES, AUDIT_KEEP)
+    target = _AUDIT_FILES.get(key)
+    if target is None:
+        target = _AUDIT_FILES[key] = RotatingFile(*key)
+    target.write_line(json.dumps(entry, ensure_ascii=False))
     print(f"[proxy] {entry['action']:<9} {entry.get('status', '-')!s:<4} {entry.get('host', '')}{entry.get('path', '')} "
           f"[{entry.get('endpoint') or '-'}] masked={entry.get('masked', {})} {entry.get('reason', '')}", flush=True)
     return entry

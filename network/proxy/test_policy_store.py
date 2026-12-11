@@ -99,6 +99,22 @@ class PolicyStoreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.save_section("endpoints", {"hosts": "sai"}, "admin", base_version=2)
 
+    def test_save_sections_rechecks_base_if_activation_changes_before_create(self):
+        self.store.bootstrap()
+        original = self.store.create
+        other = self.changed(lambda c: c["policy"]["detection"].update(ner_min_score=0.8))
+        version, _ = original(other, "khác")
+
+        def create_after_activation(*args, **kwargs):
+            self.store.activate(version, "khác")
+            return original(*args, **kwargs)
+
+        with patch.object(self.store, "create", side_effect=create_after_activation):
+            with self.assertRaises(policy_store.Conflict):
+                self.store.save_sections({"dictionary": {"terms": []}}, "admin", base_version=1, activate=True)
+        self.assertEqual(self.store.get()["version"], version)
+        self.assertEqual(len(self.store.versions()), 2)
+
     def test_new_version_takes_effect_only_when_activated(self):
         self.store.bootstrap()
         det = Detector(self.data, source=self.store)

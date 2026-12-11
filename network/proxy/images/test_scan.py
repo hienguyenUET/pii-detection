@@ -3,6 +3,7 @@
 Chạy từ network/: uv run python -m unittest proxy.images.test_scan
 """
 import ast
+import copy
 import base64
 import json
 import re
@@ -19,6 +20,8 @@ from proxy.images.scan import (ImageScan, check_image_config, has_latin, image_b
                           replace_image, skeleton)
 from proxy.ner.client import NerClient
 from proxy.images.client import VisionClient
+from proxy.rules_loader import build_snapshot
+from proxy.names import NameRules
 
 PNG = b"\x89PNG\r\n\x1a\n"
 
@@ -254,6 +257,37 @@ class ImageScanTest(unittest.TestCase):
                 break
         return scan, results
 
+    def scoped_session(self, terms):
+        content = copy.deepcopy(self.det.snapshot().content)
+        content["dictionary"]["terms"] = terms
+        snapshot = build_snapshot(content, NameRules.from_config, require_policy=False)
+        return self.det.session(snapshot=snapshot)
+
+    def test_ocr_and_vlm_apply_their_own_and_shared_rules(self):
+        sess = self.scoped_session([
+            {"label": label, "rule": source, "values": [value], "applies_to": [source]}
+            for source, label, value in [("ner", "TEXT_ONLY", "本文専用"), ("ocr", "OCR_ONLY", "光学専用"),
+                                         ("vlm", "VLM_ONLY", "視覚専用")]] + [
+            {"label": "SHARED", "rule": "shared", "values": ["共通機密"]}])
+        text = "本文専用 光学専用 視覚専用 共通機密"
+        image = png("scoped")
+        self.fake.set(image, [(text, 0.5)], vlm(text))
+        scan, results = self.scan(image, sess=sess)
+        self.assertEqual(results[0][0], "masked")
+        self.assertEqual(dict(sess.masked), {"OCR_ONLY": 1, "VLM_ONLY": 1, "SHARED": 1})
+        self.assertEqual({f["fields"][0].split("#")[-1] for f in sess.findings}, {"ocr", "vlm"})
+
+    def test_recheck_keeps_vlm_only_rules_when_ocr_reads_residue(self):
+        sess = self.scoped_session([
+            {"label": "SECRET", "rule": "vlm_secret", "values": ["視覚機密"], "applies_to": ["vlm"]}])
+        image = png("vlm-residue")
+        self.fake.set(image, [("視覚機密", 0.5, [10, 10, 400, 40], True)], vlm("視覚機密"))
+        self.fake.set(PNG + b"redacted:" + image, [("視覚機密", 0.99)])
+        scan, results = self.scan(image, sess=sess)
+        self.assertEqual(results[0][0], "masked")
+        self.assertEqual(scan.reasons["word_fallback"], 1)
+        self.assertEqual(len(self.fake.redactions), 2)
+
     def test_clear_non_latin_ocr_without_data_is_clean_and_skips_vlm(self):
         image = png("clean")
         self.fake.set(image, [("第3四半期の売上報告", 0.98), ("合計 120 件", 0.95)])
@@ -434,6 +468,20 @@ class ImageScanTest(unittest.TestCase):
         scan, results = self.scan(image, block=["CREDIT_CARD"])
         self.assertEqual((results, scan.blocked_labels), ([("blocked", None)], {"CREDIT_CARD"}))
         self.assertEqual(self.fake.calls, ["ocr"])
+
+    def test_keyword_actions_on_the_image(self):
+        sess = self.scoped_session([{"label": "SECRET", "rule": "secret", "values": ["極秘計画"], "action": "block"},
+                                    {"label": "PRODUCT", "rule": "product", "values": ["公開製品"], "action": "pass"}])
+        image = png("keyword-pass")
+        self.fake.set(image, [("公開製品 のご案内", 0.99)], vlm=vlm("公開製品 のご案内"))
+        scan, results = self.scan(image, sess=sess)
+        self.assertEqual((results[0][0], scan.blocked_rules), ("clean", set()))
+        self.assertEqual(dict(scan.sess.allowed), {"PRODUCT": 1})
+        image = png("keyword-block")
+        self.fake.set(image, [("極秘計画 の資料", 0.99)], vlm=vlm("極秘計画 の資料"))
+        scan, results = self.scan(image, sess=sess.sibling())
+        self.assertEqual((results, scan.blocked_rules), ([("blocked", None)], {"dictionary.json:secret"}))
+        self.assertTrue(scan.blocked)
 
     def test_allow_labels_stay_visible_on_the_image(self):
         image = png("customer")
