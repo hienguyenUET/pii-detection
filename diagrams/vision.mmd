@@ -1,0 +1,68 @@
+%% Luồng quét ảnh: ImageScan trong inspector (network/proxy/images/scan.py + client.py)
+%% gọi service vision (network/vision/server.py, :8091: /resize, /ocr, /vlm, /redact).
+%% Service nhận ảnh chưa quét, mạng nội bộ (Docker network vision), không ra internet, chỉ log kích thước / số lượng / ms.
+%% Chữ đọc từ ảnh không qua NER (NER chỉ cho chữ của body): rule tên dự phòng luôn che trên ảnh.
+%% Tổng quan: overview.mmd · proxy: proxy.mmd
+flowchart TB
+    START(["Body đã che chữ, có block ảnh<br/>(cả lịch sử hội thoại)"]) --> COLLECT["image_blocks: ảnh base64<br/>(Anthropic image, input_image, image_url data URL)"]
+    COLLECT --> KIND{"base64 PNG / JPEG / GIF / WebP?"}
+    KIND -->|"URL, file id, base64 hỏng, định dạng khác"| INC
+    KIND -->|"có, lần lượt từng ảnh"| RESIZE
+
+    subgraph Prepare["resize"]
+        RESIZE["POST /resize: thu về cỡ model đích xử lý<br/>(models.json: patch + sizes theo detail),<br/>xoay EXIF, nền trong suốt -> trắng"]
+        REPLACE0["Ảnh resize thay vào body<br/>(ảnh gửi đi = ảnh được quét)"]
+        RESIZE --> REPLACE0
+    end
+
+    subgraph Read["ocr + detector"]
+        OCR["POST /ocr: PP-OCRv6 small<br/>vùng chữ + điểm + toạ độ + toạ độ từng từ"]
+        SCAN["scan_text từng vùng<br/>(dictionary, regex, names; không NER;<br/>findings #ocr)"]
+        OCR --> SCAN
+    end
+
+    REPLACE0 --> OCR
+    SCAN -->|"block_labels"| BLOCKED["403 cả request, không gọi VLM"]
+    SCAN --> NEEDVLM{"Không có vùng / vùng rỗng /<br/>điểm < ocr_min_score (0.9) /<br/>có chữ Latin (OCR rơi dấu tiếng Việt)?"}
+
+    subgraph Vlm["vlm"]
+        VLMCALL["POST /vlm: Qwen3.5-2B<br/>{text, legible, sensitive}"]
+        VLMSCAN["scan_text từng dòng (#vlm);<br/>dòng có dữ liệu -> ghép vùng OCR<br/>(skeleton + SequenceMatcher >= 0.6)"]
+        VLMCALL --> VLMSCAN
+    end
+
+    NEEDVLM -->|"có"| VLMCALL
+    NEEDVLM -->|"không"| PLACE
+    VLMSCAN --> PLACE
+    VLMCALL -->|"503 vlm tắt / lỗi"| INC
+
+    PLACE{"Có dữ liệu cần che?"}
+    PLACE -->|"không"| CLEAN["clean"]
+    PLACE -->|"có"| WHERE{"Biết chắc vị trí từng từ?<br/>(OCR: khoảng ký tự; VLM: map_span)"}
+
+    subgraph Redact["redact + recheck"]
+        WORDS["POST /redact theo từ<br/>ô trắng + placeholder,<br/>đẩy phần sau sang phải nếu placeholder dài"]
+        LINES["POST /redact cả dòng OCR"]
+        RECHECK["recheck: OCR lại ảnh đã che<br/>(session tạm, không NER)"]
+        WORDS --> RECHECK
+        RECHECK -->|"còn dữ liệu dictionary / regex / tên,<br/>OCR lỗi"| LINES
+    end
+
+    WHERE -->|"có"| WORDS
+    WHERE -->|"không"| LINES
+    WHERE -->|"không ghép được dòng VLM / vùng không có toạ độ"| UNMASK["unmaskable -> 403"]
+    LINES -->|"lỗi"| UNMASK
+    RECHECK -->|"sạch"| MASKED
+    LINES --> MASKED["masked: ảnh đã che thay vào body<br/>(replace_image, placeholder chung với chữ)"]
+
+    RESIZE -->|"lỗi / trả về không phải PNG-JPEG"| INC
+    OCR -->|"lỗi / timeout / 422 nhiều frame"| INC
+    VLMSCAN -->|"legible: false / sensitive"| INC
+
+    INC["inconclusive = tệp chưa quét<br/>(dữ liệu đã thấy vẫn được che)"]
+    INC --> POLICY{"allow_unscanned_files?"}
+    POLICY -->|"không"| REJECT["403"]
+    POLICY -->|"có"| NEXT
+    CLEAN --> NEXT["Ảnh tiếp theo / gửi upstream"]
+    MASKED --> NEXT
+    NEXT --> AUDIT["audit images: clean / masked / blocked / inconclusive,<br/>resized, covered word / line, calls, ms, labels<br/>(không bao giờ ghi chữ đọc được)"]

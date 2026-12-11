@@ -1,0 +1,69 @@
+%% Sơ đồ tổng quan (high level): Laptop -> Backend -> Network -> Internet.
+%% Laptop không thấy proxy: mọi request qua firewall trước, đích proxy:8080 (luật internal) mới tới proxy xét prompt.
+%% Chi tiết từng component nằm ở file riêng:
+%%   frontend.mmd · backend.mmd · proxy.mmd · ner.mmd · vision.mmd · firewall.mmd
+%% Bảng dữ liệu: database.mmd · sơ đồ cũ một file (không cập nhật nữa): old/flow.mmd
+%% Nét liền = đã implement, nét đứt = khuyến nghị / chưa implement
+%% Mũi tên A --> B: A gọi B; "gửi" = A gửi cho B (input của B), "nhận" = B trả về A (output của B).
+flowchart LR
+    subgraph Laptops["Laptop nhân viên (MDM, chỉ giữ device token)"]
+        direction TB
+        subgraph L1["Laptop HR"]
+            direction LR
+            L1C["CLI<br/>chat.py · Claude Code"]
+            L1W["Web<br/>trình duyệt"]
+            L1D[("File dữ liệu<br/>CSV")]
+        end
+        subgraph L2["Laptop IT"]
+            direction LR
+            L2C["CLI<br/>chat.py · Claude Code"]
+            L2W["Web<br/>trình duyệt"]
+            L2D[("File dữ liệu<br/>CSV")]
+        end
+        subgraph L3["Laptop Sale"]
+            direction LR
+            L3C["CLI<br/>chat.py · Claude Code"]
+            L3W["Web<br/>trình duyệt"]
+            L3D[("File dữ liệu<br/>CSV")]
+        end
+    end
+
+    subgraph Backend["Backend"]
+        direction TB
+        UI["Web UI :3000"]
+        API["Web API :8000"]
+        PG[("Postgres")]
+    end
+
+    subgraph Network["Network"]
+        direction TB
+        FW{"Firewall :3128<br/>đích trong rules.json?"}
+        FWBLOCK["403 firewall chặn<br/>(không tới proxy)"]
+        PROXY{"Reverse proxy :8080<br/>xét prompt theo policy phòng ban"}
+        PBLOCK["403 / 500<br/>không gửi đi"]
+        NER["NER<br/>gliner2.5-multi-v1"]
+        VISION["Vision<br/>PP-OCRv6 + Qwen3.5-2B"]
+    end
+
+    subgraph Internet["Internet"]
+        direction TB
+        ANT["Anthropic API<br/>Claude Opus 5.5 · Claude Sonnet 4.6"]
+        OAI["OpenAI API<br/>GPT-5.5 · GPT-5.4 mini"]
+        WEB["Web được phép"]
+    end
+
+    Laptops -->|"web chat"| UI
+    UI --> API
+    API --- PG
+    API -->|"service token<br/>(đi thẳng, không qua firewall)"| PROXY
+    Laptops -->|"mọi request: CLI gọi AI<br/>(device token) + duyệt web"| FW
+
+    FW -->|"internal: proxy:8080<br/>gửi: nguyên request của CLI (prompt chưa che)<br/>nhận: câu trả lời (SSE) nguyên vẹn"| PROXY
+    FW -->|"block: gọi thẳng AI provider,<br/>AI ngoài công ty<br/>-> 403 về laptop"| FWBLOCK
+    FW -->|"allow / default<br/>gửi: request (chỉ xét host, không giải mã TLS)<br/>nhận: trang web"| WEB
+
+    PROXY -->|"gửi: văn bản chưa che<br/>nhận: vị trí tên / địa chỉ + score"| NER
+    PROXY -->|"gửi: ảnh base64 (resize, OCR, VLM, redact)<br/>nhận: ảnh đã thu nhỏ / che,<br/>vùng chữ + box, text VLM"| VISION
+    PROXY -->|"token sai, block_labels,<br/>file chưa quét, lỗi (fail closed)<br/>-> trả lỗi về client"| PBLOCK
+    PROXY -->|"gửi: /v1/messages đã che + x-api-key tổ chức<br/>nhận: câu trả lời (SSE), vẫn còn placeholder"| ANT
+    PROXY -->|"gửi: /v1/chat/completions, /v1/responses<br/>đã che + Bearer key tổ chức<br/>nhận: câu trả lời (SSE), vẫn còn placeholder"| OAI

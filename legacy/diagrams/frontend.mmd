@@ -1,0 +1,41 @@
+%% Luồng của UI (frontend/, React + Material UI, nginx :3000). Mọi gọi API đi qua /api -> backend.
+%% Tổng quan: overview.mmd
+flowchart TB
+    START(["Mở http://127.0.0.1:3000"]) --> SESSION{"GET /api/session<br/>còn phiên?"}
+    SESSION -->|"không"| LOGIN["/login<br/>POST /api/login"]
+    LOGIN -->|"sai"| LOGIN
+    LOGIN -->|"đúng: cookie dept_session (HttpOnly)"| CHAT
+    SESSION -->|"có"| CHAT
+
+    subgraph ChatPage["/chat (mọi tài khoản)"]
+        CHAT["Danh sách hội thoại<br/>GET /api/conversations"]
+        MODELS["Chọn model + effort<br/>GET /api/models (available do proxy quyết định)"]
+        EDITOR["PromptEditor + tệp đính kèm"]
+        SEND["POST /api/chat (luôn stream)"]
+        TURN["event dept.turn<br/>id hội thoại, câu hỏi gốc"]
+        STREAM["SSE câu trả lời + tóm tắt suy nghĩ<br/>(chatStream.js)"]
+        STOP["Dừng: đóng kết nối"]
+        HIST["Xem lại / đánh dấu<br/>/api/conversations/id, /api/messages/id/bookmark,<br/>/api/attachments/id"]
+        ERR["Lỗi proxy (vd 403 bị chặn)<br/>hiện thông báo, câu hỏi không lưu"]
+        CHAT --> MODELS --> EDITOR --> SEND --> TURN --> STREAM
+        STREAM --> STOP
+        SEND -->|"4xx / 5xx"| ERR
+        CHAT --> HIST
+    end
+
+    CHAT -->|"role = admin"| ADMIN
+
+    subgraph AdminPages["Trang quản trị (chỉ admin)"]
+        ADMIN{"Chọn trang"}
+        USERS["/users<br/>tạo / sửa / xoá tài khoản, đặt lại mật khẩu<br/>/api/users[/name[/password]]"]
+        TRACES["/traces · /traces/requests ·<br/>/traces/sensitive · /traces/tokens<br/>GET /api/traces[?filters, /sessions, /export]"]
+        DETAIL["TraceDetail: span (List / Graph),<br/>phát hiện, diff với request trước<br/>GET /api/traces/id"]
+        POLICY["/traces/policy (Policy.jsx, chỉ xem)<br/>GET /api/policy[?version=N]"]
+        ADMIN --> USERS
+        ADMIN --> TRACES --> DETAIL
+        ADMIN --> POLICY
+    end
+
+    LOGOUT["Đăng xuất<br/>POST /api/logout"]
+    CHAT --> LOGOUT
+    EXPIRED["401 (phiên hết hạn / bị thu hồi)"] --> LOGIN

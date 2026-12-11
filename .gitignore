@@ -24,5 +24,20 @@ __pycache__/
 *.pyc
 .venv/
 node_modules/
+.vite/
 frontend/dist/
+legacy/backend/mdm/tokens.local.json
+legacy/backend/mdm/tokens/
+legacy/backend/mdm/devices.json
+legacy/backend/history/
+legacy/backend/secrets/
+legacy/db/secrets/
+legacy/frontend/dist/
+network/db/secrets/
 .DS_Store
+network/admin/static/
+network/admin/ui/test-results/
+network/admin/ui/playwright-report/
+
+# Bản sao lưu database cũ (có hash mật khẩu, dữ liệu demo): không commit
+legacy/db/backups/

@@ -1,0 +1,60 @@
+%% Luồng của web backend (backend/web/app.py, :8000). Chỉ phục vụ /api/* và /healthz, không giữ key provider.
+%% Tổng quan: overview.mmd · bảng: database.mmd
+flowchart TB
+    REQ(["Request /api/* từ frontend (nginx)"]) --> PUBLIC{"/api/login hoặc /api/logout?"}
+    PUBLIC -->|"login"| PWD["So mật khẩu PBKDF2<br/>(accounts.users)"]
+    PWD -->|"đúng"| SIGN["Ký token phiên<br/>v1.payload.HMAC, hạn 24h<br/>-> cookie dept_session"]
+    PWD -->|"sai"| E401["401"]
+    PUBLIC -->|"logout"| REVOKE["Ghi revoked_sessions"]
+    PUBLIC -->|"khác"| VERIFY
+
+    subgraph Session["Kiểm tra phiên (web/sessions.py)"]
+        VERIFY{"Chữ ký hợp lệ, chưa hết hạn,<br/>dấu mật khẩu khớp,<br/>không bị thu hồi?"}
+        KEY[("secrets/session.key<br/>dòng đầu ký, mọi dòng kiểm tra")]
+        KEY --> VERIFY
+    end
+    VERIFY -->|"không"| E401
+    VERIFY -->|"khoá / Postgres lỗi"| E503["503 (fail closed)"]
+    VERIFY -->|"có"| ROUTE{"Route"}
+
+    ROUTE -->|"/api/models"| MODELS["Relay GET /internal/models<br/>(service token + X-Auth-User)"]
+    ROUTE -->|"/api/conversations, /api/messages,<br/>/api/attachments"| HISTORY["Lịch sử của chính tài khoản<br/>(người khác -> 404),<br/>trả bản gốc, không trả masked_content"]
+    ROUTE -->|"/api/users (admin)"| USERS["Ghi trong một transaction<br/>LOCK accounts.users,<br/>kiểm tra admin cuối,<br/>phòng ban từ /internal/departments,<br/>đổi tên / xoá / reset -> session_epochs"]
+    ROUTE -->|"/api/traces, /api/policy (admin)"| RELAY["Relay /internal/traces[...] (TRACE_FILTERS),<br/>/internal/policy; backend không lưu trace"]
+    ROUTE -->|"POST /api/chat"| CHAT
+
+    subgraph Chat["/api/chat (luôn stream)"]
+        CHAT["Kiểm tra model + effort<br/>theo danh sách của proxy"]
+        FILES["Tệp đính kèm (file_kind):<br/>ảnh / PDF -> block base64,<br/>chữ UTF-8 -> block text, khác -> 415"]
+        BUILD["Dựng lịch sử từ original_content<br/>+ 'Tệp đính kèm: tên' trước mỗi tệp, câu hỏi cuối"]
+        TURNEV["Gửi trình duyệt event dept.turn<br/>(id hội thoại mới được cấp trước)"]
+        CALL["Gọi proxy: service token, X-Auth-User,<br/>X-Conversation-Id"]
+        MASKED{"Nhận event dept.masked?"}
+        SAVEQ["Lưu câu hỏi: bản gốc + bản đã che<br/>(masked_parts theo thứ tự block)"]
+        RELAYSSE["Chuyển SSE câu trả lời cho trình duyệt<br/>(không chuyển dept.masked)"]
+        SAVEA["Kết thúc stream: lưu câu trả lời<br/>complete / stopped / error"]
+        DELQ["Lỗi trước khi có chữ trả lời:<br/>xoá câu hỏi"]
+        CHAT --> FILES --> BUILD --> TURNEV --> CALL --> MASKED
+        MASKED -->|"có"| SAVEQ --> RELAYSSE --> SAVEA
+        RELAYSSE -->|"lỗi"| DELQ
+        MASKED -->|"thiếu"| E502["502, không lưu gì"]
+        CALL -->|"proxy 4xx / 5xx (vd 403 chặn)"| PASS["Trả nguyên status + JSON của proxy"]
+    end
+
+    PROXY["Reverse proxy (proxy.mmd)"]
+    MODELS --> PROXY
+    RELAY --> PROXY
+    USERS -->|"/internal/departments"| PROXY
+    CALL --> PROXY
+
+    subgraph PG["Postgres (role dept_backend)"]
+        ACC[("accounts.users")]
+        CHATDB[("chat: conversations, messages,<br/>attachments, revoked_sessions,<br/>session_epochs")]
+    end
+    PWD --> ACC
+    USERS --> ACC
+    VERIFY --> CHATDB
+    HISTORY --> CHATDB
+    SAVEQ --> CHATDB
+    SAVEA --> CHATDB
+    PURGE["WEB_CHAT_RETENTION_DAYS > 0:<br/>xoá hội thoại cũ lúc khởi động + mỗi giờ"] --> CHATDB

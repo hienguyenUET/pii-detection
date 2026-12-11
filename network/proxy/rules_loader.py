@@ -5,9 +5,11 @@ NER, OCR / VLM trên ảnh). Một bộ gồm bốn phần, mỗi phần là n�
                                  detection (ner_min_score, ocr_min_score) dùng chung
     regex       regex.json       regex che dữ liệu (email, SĐT, mã KH / HĐ, CCCD...), chạy theo thứ tự trong file
     names       names.json       danh sách từ của lớp ứng viên tên người (names.py)
-    dictionary  dictionary.json  từ khoá tự thêm cho lớp dictionary (ngoài DB / CSV theo backend/data/catalog.json)
+    dictionary  dictionary.json  từ khoá tự thêm cho lớp dictionary (ngoài CSV theo network/data/catalog.json)
+    endpoints   endpoints.json   host được giải mã HTTPS và endpoint phải che / cho qua / chặn (endpoints.py; sửa qua
+                                 Admin UI)
 
-build_snapshot kiểm tra cả bộ và trả một Snapshot bất biến. Proxy lấy Snapshot từ policy_store (SQLite, đánh số
+build_snapshot kiểm tra cả bộ và trả một Snapshot bất biến. Proxy lấy Snapshot từ policy_store (Postgres, đánh số
 version, cache trong RAM); FileSource đọc thẳng các file (proxy/policy.json + proxy/rules/, đổi thư mục rule bằng
 PROXY_RULES_DIR): là nguồn để import thành version mới, và dùng trong test. Bộ sai (JSON hỏng, regex không biên dịch
 được, thiếu / sai khoá) -> ValueError: không bao giờ chạy tiếp với bộ rule thiếu (fail closed).
@@ -20,14 +22,20 @@ from pathlib import Path
 from threading import Lock
 from typing import NamedTuple
 
+try:
+    from .endpoints import Endpoints, parse_endpoints
+except ImportError:
+    from endpoints import Endpoints, parse_endpoints
+
 RULES_DIR = Path(os.environ.get("PROXY_RULES_DIR", Path(__file__).resolve().parent / "rules"))
 POLICY_FILE = Path(__file__).resolve().parent / "policy.json"
-SECTIONS = {"policy": "policy.json", "regex": "regex.json", "names": "names.json", "dictionary": "dictionary.json"}
+SECTIONS = {"policy": "policy.json", "regex": "regex.json", "names": "names.json", "dictionary": "dictionary.json",
+            "endpoints": "endpoints.json"}
 DEPARTMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .-]{0,39}")
 DEPARTMENT_KEYS = {"allow_labels", "block_labels", "allow_unscanned_files", "allowed_paths"}
 
 # Ngưỡng mặc định; policy.json "detection" ghi đè từng khoá. ner_min_score so với confidence của model NER.
-# ocr_min_score: vùng chữ OCR (images.py) có điểm nhận dạng dưới mức này thì ảnh được chuyển cho VLM. 0.9 là giá trị
+# ocr_min_score: vùng chữ OCR (images/scan.py) có điểm nhận dạng dưới mức này thì ảnh được chuyển cho VLM. 0.9 là giá trị
 # tạm, CHƯA có benchmark trên ảnh Việt / Nhật của dự án (xem REPORT-NER-VLM.md).
 DETECTION_DEFAULTS = {"ner_min_score": 0.5, "ocr_min_score": 0.9}
 LABEL = re.compile(r"[A-Z][A-Z0-9_]{1,40}")
@@ -132,6 +140,7 @@ def _department(name: str, data) -> None:
             raise ValueError(f"{name}.{key}: phải là danh sách nhãn CHỮ_HOA")
     if not isinstance(data.get("allow_unscanned_files", False), bool):
         raise ValueError(f"{name}.allow_unscanned_files: phải là true / false")
+    # allowed_paths: chỉ còn trong version cũ (proxy API key), không còn tác dụng; bảng endpoint thay thế.
     paths = data.get("allowed_paths", [])
     if not isinstance(paths, list) or not all(isinstance(p, str) and p.startswith("/") for p in paths):
         raise ValueError(f"{name}.allowed_paths: phải là danh sách path bắt đầu bằng /")
@@ -172,6 +181,7 @@ class Snapshot(NamedTuple):
     patterns: list[Pattern]
     names: object         # names.NameRules
     terms: list[Term]
+    endpoints: Endpoints | None = None
 
 
 def build_snapshot(content, parse_names, version: int | None = None, require_policy: bool = True) -> Snapshot:
@@ -185,7 +195,7 @@ def build_snapshot(content, parse_names, version: int | None = None, require_pol
         raise ValueError(f"bộ policy thiếu {sorted(missing)} / thừa {sorted(unknown)}")
     parsed = {}
     for section, parse in (("policy", parse_policy), ("regex", parse_patterns), ("names", parse_names),
-                           ("dictionary", parse_dictionary)):
+                           ("dictionary", parse_dictionary), ("endpoints", parse_endpoints)):
         if section not in content:
             parsed[section] = None
             continue
@@ -194,7 +204,7 @@ def build_snapshot(content, parse_names, version: int | None = None, require_pol
         except ValueError as e:
             raise ValueError(f"{SECTIONS[section]}: {e}") from None
     return Snapshot(version, content_hash(content), content, parsed["policy"], parsed["regex"], parsed["names"],
-                    parsed["dictionary"])
+                    parsed["dictionary"], parsed["endpoints"])
 
 
 def read_files(rules_dir: Path = RULES_DIR, policy_file: Path | None = POLICY_FILE) -> dict:

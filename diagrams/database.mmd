@@ -1,153 +1,110 @@
-%% Các bảng dữ liệu của hệ thống, lấy từ CREATE TABLE trong code:
-%%   Postgres database dept (db/setup.py), mỗi schema một chủ:
-%%     accounts.users            backend/web/auth.py        (dept_backend ghi, dept_proxy chỉ đọc)
-%%     chat.*                    backend/web/history.py     (chỉ dept_backend)
-%%     policy.*                  network/proxy/policy_store.py (chỉ dept_proxy)
-%%   SQLite company.db           backend/data/seed.py       (dữ liệu giả, cùng cột với customers.csv / contracts.csv;
-%%                               cột không khai kiểu, ghi TEXT; chú thích viết hoa = nhãn che trong catalog.json)
-%%   SQLite logs/traces.db       network/proxy/traces.py
-%% Nét liền = khoá ngoại thật trong DB, nét đứt = chỉ liên kết theo giá trị (không có FK).
+%% Dữ liệu của network.
+%% Postgres schema policy (network/proxy/policy_store.py; role dept_proxy do network/db/setup.py tạo):
+%%   version bất biến (trigger chặn UPDATE / DELETE / TRUNCATE), rollback = kích hoạt version cũ.
+%%   endpoint_seen: endpoint proxy đã gặp (bảng thường, cộng dồn), chỉ host / method / path {id} / tên khoá body.
+%% Postgres accounts.users (role dept_admin, network/db/setup.py tạo): tài khoản đăng nhập Admin UI (network/admin); proxy
+%%   không đọc được. Chưa có khoá ngoại tới policy: author / activated_by vẫn là chữ tự do.
+%% Schema legacy_accounts, legacy_chat, legacy_company, legacy_policy: dữ liệu demo cũ, không vẽ (legacy/README-LEGACY.md).
+%% SQLite network/logs/traces.db (network/proxy/traces.py): giữ PROXY_TRACE_KEEP request gần nhất (mặc định 2000),
+%%   chỉ lưu request đã che. Cột source, username, device_id, user, department, conversation_id còn từ bản demo cũ
+%%   (network ghi source = network, department = default) nên không vẽ. audit.jsonl là file log từng dòng, trùng request_id với traces.id.
+%%   metrics: số liệu tổng hợp theo giờ cho tab Monitoring, proxy cộng cùng transaction với trace; không bị PROXY_TRACE_KEEP
+%%   cắt, không tự xoá (xoá bằng tay: DELETE FROM metrics WHERE hour < '...'). Chỉ có số và tên, không body / placeholder / IP.
+%%   Không có khoá ngoại tới traces (trace cũ bị cắt nhưng số liệu vẫn giữ).
 erDiagram
-    %% ---------- Postgres: schema accounts ----------
-    users["accounts.users"] {
-        TEXT username PK
-        TEXT password_hash "PBKDF2, không lưu mật khẩu"
-        TEXT role "user | admin"
-        TEXT department "khoá phòng ban của policy đang kích hoạt"
-        TEXT full_name
-        TEXT device_id "laptop MDM (mdm/devices.json), có index"
+    POLICY_VERSIONS ||--o| POLICY_STATE : "active_version"
+    POLICY_VERSIONS ||--o{ POLICY_EVENTS : "version"
+    POLICY_VERSIONS {
+        int version PK
+        text created_at
+        text author
+        text note
+        text sha256
+        text content "JSON policy.json + rules/* (gồm endpoints), bất biến"
     }
-
-    %% ---------- Postgres: schema chat ----------
-    conversations["chat.conversations"] {
-        TEXT id PK "ngẫu nhiên"
-        TEXT username FK "ON UPDATE / DELETE CASCADE"
-        TEXT title "từ câu hỏi đầu (bản gốc)"
-        BIGINT created_at "epoch ms"
-        BIGINT updated_at "epoch ms, dùng để xoá theo hạn"
+    POLICY_STATE {
+        int id PK "luôn = 1"
+        int active_version FK
+        text activated_at
+        text activated_by
     }
-    messages["chat.messages"] {
-        BIGINT id PK "tăng dần = thứ tự trong hội thoại"
-        TEXT conversation_id FK "ON DELETE CASCADE"
-        TEXT role "user | assistant"
-        TEXT original_content
-        TEXT masked_content
-        TEXT model "câu trả lời: model đã dùng"
-        TEXT effort
-        TEXT status "complete | stopped | error"
-        BOOLEAN bookmarked
-        BIGINT created_at "epoch ms"
+    POLICY_EVENTS {
+        bigint id PK
+        text at
+        text action "create, activate"
+        int version FK
+        text author
+        text note
     }
-    attachments["chat.attachments"] {
-        BIGINT id PK "tăng dần = thứ tự trong câu hỏi"
-        BIGINT message_id FK "ON DELETE CASCADE"
-        TEXT kind "text | image | pdf"
-        TEXT media_type
-        INTEGER size "byte của tệp gốc"
-        TEXT original_name
-        TEXT masked_name
-        BYTEA original_content "tệp gốc"
-        TEXT masked_content "tệp chữ đã che; ảnh / PDF: NULL"
+    ENDPOINT_SEEN {
+        text host PK
+        text method PK
+        text path PK "đoạn giống id thay bằng {id}, không query"
+        text endpoint_id "dòng endpoint khớp lần cuối"
+        text action "mask, pass, block, unknown, nobody, websocket"
+        bigint count
+        bigint blocked
+        int last_status
+        text content_type
+        text body_keys "JSON tên khoá cấp một, không giá trị"
+        text first_seen
+        text last_seen
     }
-    revoked_sessions["chat.revoked_sessions"] {
-        TEXT id PK "id phiên đã đăng xuất (claim i)"
-        BIGINT expires_at "hạn token, quá hạn thì xoá"
+    ACCOUNTS_USERS {
+        text username PK "1-64 ký tự"
+        text password_hash "pbkdf2_sha256$vòng$salt$hash"
+        text role "admin, viewer"
+        bool disabled
+        timestamptz created_at
+        timestamptz last_login_at
     }
-    session_epochs["chat.session_epochs"] {
-        TEXT username PK "không FK: còn sau khi xoá / đổi tên"
-        BIGINT not_before "token phát hành trước mốc này bị từ chối"
+    TRACES {
+        int seq PK
+        text id UK "request_id, trùng audit.jsonl"
+        text ts
+        text method
+        text path "host + path, không query"
+        text provider "kiểu API: anthropic, openai, plain"
+        text model
+        text action "forwarded, rejected, cancelled, upstream_error (dry_run: trace cũ)"
+        int status
+        text reason
+        real duration_ms
+        text endpoint "id dòng bảng endpoint khớp (NULL: không khớp)"
+        int masked "số giá trị đã che"
+        int allowed "số giá trị policy cho gửi nguyên văn"
+        text blocked "nhãn làm request bị chặn"
+        text methods "dictionary, regex, ner"
+        text labels
+        text preview "câu hỏi cuối, đã che"
+        int input_tokens
+        int output_tokens
+        int cache_read_tokens
+        int cache_write_tokens
+        text detections "JSON phương pháp:NHÃN:rule -> số lần"
+        int policy_version "version policy đã quyết định"
+        text blocked_by "bước đã chặn: endpoint, label, image, file, format, ner_error..."
+        text services "service đã tìm thấy: dictionary, regex, names, ner, ocr, vlm"
+        text client_app "ứng dụng theo User-Agent (claude-code, codex, browser...)"
+        text client_addr "IP máy gửi (chỉ admin thấy)"
+        text detail "JSON request đã che, response, spans, findings, policy"
     }
-
-    %% ---------- Postgres: schema policy ----------
-    policy_versions["policy.policy_versions"] {
-        INTEGER version PK "không sửa / xoá được (trigger)"
-        TEXT created_at
-        TEXT author
-        TEXT note
-        TEXT sha256 "hash nội dung"
-        TEXT content "JSON: policy, regex, names, dictionary"
+    METRICS {
+        text hour PK "đầu giờ UTC"
+        int policy_version PK
+        text endpoint PK
+        text result PK "passed, filtered, blocked, failed"
+        text blocked_by PK
+        text client_app PK
+        text model PK
+        int requests
+        int masked
+        int allowed
+        int input_tokens
+        int output_tokens
+        int cache_read_tokens
+        int cache_write_tokens
+        int requests_with_usage
+        real duration_ms
+        text data "JSON: số theo service / nhãn / rule, histogram độ trễ từng bước, luồng, NER / vision"
     }
-    policy_state["policy.policy_state"] {
-        INTEGER id PK "luôn = 1 (một dòng)"
-        INTEGER active_version FK
-        TEXT activated_at
-        TEXT activated_by
-    }
-    policy_events["policy.policy_events"] {
-        BIGINT id PK
-        TEXT at
-        TEXT action "create | activate"
-        INTEGER version FK
-        TEXT author
-        TEXT note
-    }
-
-    %% ---------- SQLite company.db (+ CSV cùng cột) ----------
-    customers["company.db customers"] {
-        TEXT customer_id PK "KH001..., khoá bản ghi của từ điển"
-        TEXT nationality "VN | JP"
-        TEXT full_name "CUSTOMER_NAME"
-        TEXT name_latin "CUSTOMER_NAME"
-        TEXT name_kana "CUSTOMER_NAME"
-        TEXT email "EMAIL"
-        TEXT phone "PHONE"
-        TEXT national_id "NATIONAL_ID"
-        TEXT address "ADDRESS"
-        TEXT city
-        TEXT segment
-    }
-    contracts["company.db contracts"] {
-        TEXT contract_id PK "HD2026-001..."
-        TEXT customer_id "trỏ tới customers, không FK"
-        TEXT product
-        TEXT value_vnd "CONTRACT_VALUE"
-        TEXT bank_account "BANK_ACCOUNT"
-        TEXT tax_code "TAX_CODE"
-        TEXT signed_date
-        TEXT status
-        TEXT sales_owner
-    }
-
-    %% ---------- SQLite logs/traces.db ----------
-    traces["traces.db traces"] {
-        INTEGER seq PK "AUTOINCREMENT, giữ PROXY_TRACE_KEEP dòng mới nhất"
-        TEXT id UK "request_id, trùng audit.jsonl"
-        TEXT ts
-        TEXT method
-        TEXT path
-        TEXT provider "anthropic | openai"
-        TEXT source "web | device"
-        TEXT username
-        TEXT device_id "laptop; NULL với web"
-        TEXT user
-        TEXT department
-        TEXT model
-        TEXT conversation_id "hội thoại web; NULL với laptop"
-        TEXT action
-        INTEGER status
-        TEXT reason
-        REAL duration_ms
-        INTEGER masked "số giá trị đã che"
-        INTEGER allowed "số giá trị gửi nguyên văn theo policy"
-        TEXT blocked "nhãn làm request bị chặn"
-        TEXT methods "dictionary, regex, ner"
-        TEXT labels
-        TEXT preview "câu hỏi cuối, đã che"
-        INTEGER input_tokens "NULL: không có usage"
-        INTEGER output_tokens
-        INTEGER cache_read_tokens
-        INTEGER cache_write_tokens
-        TEXT detections "JSON phương pháp:NHÃN:rule -> số lần"
-        TEXT detail "JSON request, response, span, findings, policy (đã che)"
-    }
-
-    %% ---------- Quan hệ ----------
-    users ||--o{ conversations : "sở hữu"
-    conversations ||--o{ messages : "gồm"
-    messages ||--o{ attachments : "đính kèm"
-    users ||..o| session_epochs : "theo username"
-    policy_versions ||--o| policy_state : "đang kích hoạt"
-    policy_versions ||--o{ policy_events : "tạo / kích hoạt"
-    customers ||..o{ contracts : "customer_id"
-    users ||..o{ traces : "username"
-    conversations ||..o{ traces : "conversation_id"

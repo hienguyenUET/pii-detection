@@ -1,4 +1,4 @@
-"""Test lớp dictionary của detector trên dữ liệu tạm (không đụng backend/data).
+"""Test lớp dictionary của detector trên dữ liệu tạm (không đụng network/data).
 
 Chạy từ network/: uv run python -m unittest proxy.test_detector
 """
@@ -8,8 +8,8 @@ import unittest
 from pathlib import Path
 
 from proxy import detector
-from proxy.detector import Detector, to_hiragana
-from proxy.ner_client import NerClient
+from proxy.detector import CsvRecords, Detector, to_hiragana
+from proxy.ner.client import NerClient
 
 CATALOG = {"customers": {"key": "customer_id", "columns": {
     "full_name": "CUSTOMER_NAME", "name_latin": "CUSTOMER_NAME", "name_kana": "CUSTOMER_NAME",
@@ -85,6 +85,23 @@ class DictionaryKanaTest(unittest.TestCase):
             out, s = self.mask(text)
             self.assertTrue(out.startswith("[PERSON_NAME_1]"), out)
             self.assertEqual(s.findings[0]["method"], "regex")
+
+
+class CsvRecordsTest(unittest.TestCase):
+    def test_missing_csv_or_sensitive_column_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            records = CsvRecords(root)
+            with self.assertRaises(FileNotFoundError):
+                list(records.rows('customers', ['id', 'name']))
+            (root / 'customers.csv').write_text('id,email\nKH001,a@example.com\n')
+            with self.assertRaises(ValueError):
+                list(records.rows('customers', ['id', 'name']))
+
+    def test_catalog_table_cannot_escape_data_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                list(CsvRecords(Path(directory)).rows('../customers', ['name']))
 
 
 if __name__ == "__main__":

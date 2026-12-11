@@ -12,7 +12,7 @@ from pathlib import Path
 
 from proxy import detector
 from proxy.detector import Detector
-from proxy.ner_client import NerClient
+from proxy.ner.client import NerClient
 from proxy.rules_loader import RULES_DIR
 
 CATALOG = {"customers": {"key": "customer_id", "columns": {"full_name": "CUSTOMER_NAME"}}}

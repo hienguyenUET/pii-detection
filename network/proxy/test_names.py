@@ -11,7 +11,7 @@ from threading import Thread
 
 from proxy import detector
 from proxy.detector import Detector, detection_config
-from proxy.ner_client import NerClient
+from proxy.ner.client import NerClient
 
 CATALOG = {"customers": {"key": "customer_id", "columns": {
     "full_name": "CUSTOMER_NAME", "name_latin": "CUSTOMER_NAME", "name_kana": "CUSTOMER_NAME"}}}

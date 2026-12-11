@@ -1,0 +1,412 @@
+"""Admin UI: đăng nhập (accounts.users), bảng endpoint có version, endpoint đã gặp, trace. HTTP thật, Postgres tạm,
+traces.db tạm."""
+import json
+import re
+import sqlite3
+import shutil
+import tempfile
+import threading
+import unittest
+from contextlib import ExitStack
+from http.client import HTTPConnection
+from pathlib import Path
+
+from admin import monitoring as version_params
+from admin.accounts import Accounts, check_password, hash_password
+from admin.server import Admin, make_server
+from proxy import database, traces
+from proxy.pg_test import temporary_database
+from proxy.policy_store import PolicyStore
+from proxy.rules_loader import POLICY_FILE, RULES_DIR
+
+PASSWORD = "mat-khau-du-dai-123"
+
+
+def fake_trace(request_id: str, action: str, endpoint: str | None, masked: int) -> dict:
+    """Trace giống inspection.finish ghi; body có mã HTML để kiểm tra giao diện không chạy nó."""
+    body = {"model": "claude-x", "messages": [{"role": "user", "content": "<img src=x onerror=alert(1)> [CUSTOMER_NAME_1]"}]}
+    findings = [{"label": "CUSTOMER_NAME", "method": "dictionary", "rule": "customers.full_name", "action": "masked",
+                 "placeholder": "[CUSTOMER_NAME_1]", "count": masked, "fields": ["messages[0].content"]}] if masked else []
+    return {
+        "entry": {"ts": f"2026-12-10T08:0{request_id[-1]}:00+00:00", "request_id": request_id, "method": "POST",
+                  "path": "api.anthropic.com/v1/messages", "provider": "anthropic", "source": "network",
+                  "department": "default", "model": "claude-x", "action": action,
+                  "status": 200 if action == "forwarded" else 403, "endpoint": endpoint, "policy_version": 1,
+                  "client_app": "claude-code", "client_addr": "10.9.8.7",
+                  **({"reason": "Endpoint chưa cấu hình", "blocked_by": "endpoint"} if action == "rejected" else {})},
+        "duration_ms": 12.5,
+        "spans": [{"name": "proxy", "start_ms": 0, "duration_ms": 12.5, "depth": 0, "status": "ok",
+                   "attributes": {"endpoint": endpoint}}],
+        "findings": findings, "blocked_labels": None, "policy": {"version": 1}, "unscanned_files": 0,
+        "preview": "câu hỏi đã che [CUSTOMER_NAME_1]",
+        "request": {"method": "POST", "url": "https://api.anthropic.com/v1/messages",
+                    "headers": [["authorization", "Bearer ***"]], "body": json.dumps(body, ensure_ascii=False),
+                    "body_truncated": False, "body_note": None},
+        "response": None, "usage": {"input": 10, "output": 5, "cache_read": None, "cache_write": None},
+    }
+
+
+class AdminTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        resources = ExitStack()
+        cls.addClassCleanup(resources.close)
+        root = Path(resources.enter_context(tempfile.TemporaryDirectory()))
+        rules = root / "rules"
+        shutil.copytree(RULES_DIR, rules)
+        urls = resources.enter_context(temporary_database())
+        db = database.Database(urls["proxy"]).open()
+        resources.callback(db.close)
+        cls.policy = PolicyStore(db, bootstrap_rules=rules, bootstrap_policy=POLICY_FILE)
+        cls.policy.bootstrap()
+        cls.accounts = Accounts(urls["admin"], key=b"k" * 32).open()
+        resources.callback(cls.accounts.close)
+        cls.accounts.add("quan-tri", PASSWORD, "admin")
+        cls.accounts.add("xem", PASSWORD, "viewer")
+        cls.trace_db = root / "traces.db"
+        for index, (action, endpoint, masked) in enumerate([("forwarded", "messages", 2), ("rejected", None, 0),
+                                                            ("forwarded", "messages", 0)]):
+            traces.record(fake_trace(f"{index:012x}", action, endpoint, masked), cls.trace_db)
+        cls.admin = Admin(cls.accounts, cls.policy, trace_db=cls.trace_db)
+        server = make_server(cls.admin, "127.0.0.1", 0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        resources.callback(server.server_close)
+        resources.callback(server.shutdown)
+        cls.port = server.server_port
+
+    def setUp(self):
+        self.admin.throttle.failures.clear()
+
+    def request(self, method, path, body=None, cookie=None, headers=None):
+        con = HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(con.close)
+        sent = {"x-dept-admin": "1", "content-type": "application/json"} if body is not None else {}
+        if cookie:
+            sent["cookie"] = cookie
+        sent.update(headers or {})
+        con.request(method, path, json.dumps(body) if body is not None else None, sent)
+        response = con.getresponse()
+        data = response.read()
+        try:
+            data = json.loads(data)
+        except ValueError:
+            pass
+        return response.status, data, response
+
+    def login(self, username="quan-tri", password=PASSWORD):
+        status, data, response = self.request("POST", "/api/login", {"username": username, "password": password})
+        self.assertEqual(status, 200, data)
+        cookie = response.getheader("set-cookie")
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+        return cookie.split(";", 1)[0]
+
+    def endpoints(self, cookie):
+        status, data, _ = self.request("GET", "/api/endpoints", cookie=cookie)
+        self.assertEqual(status, 200, data)
+        return data
+
+    # --- đăng nhập -----------------------------------------------------------------------------------------------
+    def test_password_hash_format(self):
+        stored = hash_password("abc", rounds=1000)
+        self.assertTrue(stored.startswith("pbkdf2_sha256$1000$"))
+        self.assertTrue(check_password("abc", stored))
+        self.assertFalse(check_password("abd", stored))
+        self.assertFalse(check_password("abc", "rác"))
+
+    def test_login_required_and_wrong_password(self):
+        self.assertEqual(self.request("GET", "/api/endpoints")[0], 401)
+        self.assertEqual(self.request("POST", "/api/login", {"username": "quan-tri", "password": "sai"})[0], 401)
+        self.assertEqual(self.request("POST", "/api/login", {"username": "không-có", "password": "sai"})[0], 401)
+        self.assertEqual(self.request("GET", "/api/me", cookie="dept_admin=rác.1.2.3")[0], 401)
+
+    def test_login_is_throttled(self):
+        for _ in range(5):
+            self.request("POST", "/api/login", {"username": "xem", "password": "sai"})
+        status, _, _ = self.request("POST", "/api/login", {"username": "xem", "password": PASSWORD})
+        self.assertEqual(status, 429)
+
+    def test_post_needs_csrf_header(self):
+        status, _, _ = self.request("POST", "/api/login", {"username": "quan-tri", "password": PASSWORD},
+                                    headers={"x-dept-admin": "0"})
+        self.assertEqual(status, 403)
+
+    def test_password_change_and_disable_end_sessions(self):
+        self.accounts.add("tam", PASSWORD, "admin")
+        cookie = self.login("tam")
+        self.assertEqual(self.request("GET", "/api/me", cookie=cookie)[0], 200)
+        self.accounts.set_password("tam", PASSWORD + "x")
+        self.assertEqual(self.request("GET", "/api/me", cookie=cookie)[0], 401)
+        cookie = self.login("tam", PASSWORD + "x")
+        self.accounts.set_disabled("tam", True)
+        self.assertEqual(self.request("GET", "/api/me", cookie=cookie)[0], 401)
+
+    # --- endpoint ------------------------------------------------------------------------------------------------
+    def test_viewer_reads_but_cannot_change(self):
+        cookie = self.login("xem")
+        data = self.endpoints(cookie)
+        self.assertIn("anthropic_messages", [p["name"] for p in data["parsers"]])
+        status, _, _ = self.request("POST", "/api/endpoints", {"endpoints": data["endpoints"],
+                                                               "base_version": data["version"]}, cookie=cookie)
+        self.assertEqual(status, 403)
+        self.assertEqual(self.request("POST", "/api/seen/clear", {}, cookie=cookie)[0], 403)
+
+    def test_admin_saves_new_version_and_proxy_sees_it(self):
+        cookie = self.login()
+        data = self.endpoints(cookie)
+        table = data["endpoints"]
+        table["endpoints"].append({"id": "claude-web", "host": "claude.ai", "method": "POST",
+                                   "path": "/api/organizations/[^/]+/chat_conversations/[^/]+/completion",
+                                   "action": "block"})
+        status, result, _ = self.request("POST", "/api/endpoints", {
+            "endpoints": table, "base_version": data["version"], "note": "thêm claude.ai", "activate": True},
+            cookie=cookie)
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result["created"])
+        current = self.policy.get()
+        self.assertEqual(current["version"], result["version"])
+        self.assertEqual(current["author"], "quan-tri")
+        self.policy.invalidate()
+        rule = self.policy.current().endpoints.match(
+            "claude.ai", "POST", "/api/organizations/abc/chat_conversations/def/completion")
+        self.assertEqual(rule.id, "claude-web")
+        # các phần khác của policy giữ nguyên
+        self.assertEqual(current["content"]["regex"], self.policy.get(data["version"])["content"]["regex"])
+        # sửa từ version cũ -> xung đột
+        status, result, _ = self.request("POST", "/api/endpoints", {
+            "endpoints": data["endpoints"], "base_version": data["version"]}, cookie=cookie)
+        self.assertEqual(status, 409, result)
+
+    def test_invalid_table_is_rejected(self):
+        cookie = self.login()
+        data = self.endpoints(cookie)
+        bad = {"hosts": data["endpoints"]["hosts"], "endpoints": [
+            {"id": "x", "host": "khong-khai-bao.com", "path": "/", "action": "pass"}]}
+        status, result, _ = self.request("POST", "/api/endpoints", {"endpoints": bad,
+                                                                    "base_version": data["version"]}, cookie=cookie)
+        self.assertEqual(status, 400)
+        self.assertIn("không nằm trong danh sách hosts", result["error"])
+
+    def test_check_uses_draft(self):
+        cookie = self.login("xem")
+        table = self.endpoints(cookie)["endpoints"]
+        cases = [("POST", "https://api.anthropic.com/v1/messages?beta=true", True, "mask"),
+                 ("POST", "https://api.anthropic.com/v1/files", True, "unknown-block"),
+                 ("GET", "https://api.anthropic.com/v1/models", False, "nobody"),
+                 ("POST", "https://example.com/", True, "tunnel")]
+        for method, url, has_body, decision in cases:
+            with self.subTest(url=url):
+                status, result, _ = self.request("POST", "/api/check", {
+                    "endpoints": table, "method": method, "url": url, "has_body": has_body}, cookie=cookie)
+                self.assertEqual((status, result["decision"]), (200, decision), result)
+
+    def test_seen_shows_current_decision(self):
+        cookie = self.login()
+        self.policy.forget_seen()
+        self.policy.record_seen([
+            {"host": "api.anthropic.com", "method": "POST", "path": "/v1/messages", "endpoint_id": None,
+             "action": "unknown", "count": 2, "blocked": 2, "last_status": 403, "content_type": "application/json",
+             "body_keys": ["messages", "model"], "at": "2026-12-10T00:00:00+00:00"},
+            {"host": "chatgpt.com", "method": "POST", "path": "/backend-api/conversation", "endpoint_id": None,
+             "action": "unknown", "count": 1, "blocked": 1, "last_status": 403, "content_type": "application/json",
+             "body_keys": ["messages"], "at": "2026-12-10T00:00:01+00:00"},
+        ])
+        status, data, _ = self.request("GET", "/api/seen", cookie=cookie)
+        self.assertEqual(status, 200)
+        rows = {row["path"]: row for row in data["rows"]}
+        self.assertEqual(rows["/v1/messages"]["now"]["decision"], "mask")  # bảng hiện tại đã có endpoint này
+        self.assertEqual(rows["/backend-api/conversation"]["now"]["decision"], "unknown-block")
+        self.assertEqual(rows["/backend-api/conversation"]["suggest_path"], "/backend\\-api/conversation")
+        status, result, _ = self.request("POST", "/api/seen/clear", {}, cookie=cookie)
+        self.assertEqual((status, result["deleted"]), (200, 2))
+
+    def test_versions_and_activate(self):
+        cookie = self.login()
+        before = self.policy.get()["version"]
+        status, data, _ = self.request("GET", "/api/versions", cookie=cookie)
+        self.assertEqual(status, 200)
+        first = data["versions"][-1]["version"]
+        status, _, _ = self.request("POST", f"/api/versions/{first}/activate", {"note": "quay lại"}, cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.policy.get()["version"], first)
+        self.policy.activate(before, "test")
+
+    # --- trang ---------------------------------------------------------------------------------------------------
+    def test_static_and_security_headers(self):
+        status, body, response = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Proxy Admin", body)
+        self.assertIn("default-src 'self'", response.getheader("content-security-policy"))
+        self.assertEqual(self.request("GET", "/app.js")[0], 200)
+        self.assertEqual(self.request("GET", "/index.css")[0], 200)
+        nonce = re.search(rb'name="csp-nonce" content="([a-f0-9]+)"', body).group(1).decode()
+        self.assertIn(f"'nonce-{nonce}'", response.getheader("content-security-policy"))
+        self.assertNotIn("unsafe-inline", response.getheader("content-security-policy"))
+        self.assertNotIn(nonce.encode(), self.request("GET", "/")[1])
+        # Kiểm tra mã ứng dụng; bundle React có sink nội bộ của thư viện.
+        for script in (Path(__file__).parent / "ui" / "src").iterdir():
+            if script.suffix not in (".js", ".jsx"):
+                continue
+            text = script.read_text(encoding="utf-8")
+            for sink in ("dangerouslySetInnerHTML", ".innerHTML", ".outerHTML", ".insertAdjacentHTML(", "document.write(", "eval(", "new Function("):
+                self.assertNotIn(sink, text, f"{script.name} dùng {sink}")
+        for path in ("/../server.py", "/%2e%2e/server.py", "/server.py", "/static/app.js"):
+            with self.subTest(path=path):
+                self.assertEqual(self.request("GET", path)[0], 404)
+
+    def test_dev_reload_only_when_enabled(self):
+        self.assertEqual(self.request("GET", "/dev/reload")[0], 404)  # mặc định (production) không có
+        self.admin.dev_reload = True
+        self.addCleanup(setattr, self.admin, "dev_reload", False)
+        status, data, _ = self.request("GET", "/dev/reload")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(data), {"boot", "files"})
+        self.assertIn("index.css", data["files"])
+
+    # --- trace ---------------------------------------------------------------------------------------------------
+    def test_admin_reads_traces(self):
+        cookie = self.login()
+        status, data, _ = self.request("GET", "/api/traces", cookie=cookie)
+        self.assertEqual(status, 200, data)
+        self.assertEqual([row["id"] for row in data["traces"]], ["000000000002", "000000000001", "000000000000"])
+        self.assertTrue(data["full"])
+        self.assertIn("câu hỏi", data["traces"][0]["preview"])
+        self.assertEqual(data["analytics"]["totals"]["requests"], 3)
+        self.assertEqual(data["facets"]["hosts"], ["api.anthropic.com"])
+        self.assertEqual(data["facets"]["endpoints"], ["messages"])
+        for query, expected in [("endpoint=messages", 2), ("host=api.anthropic.com", 3), ("host=api_anthropic.com", 0),
+                                ("action=rejected", 1), ("outcome=masked", 1), ("q=onerror&deep=1", 3),
+                                ("q=onerror", 0)]:
+            with self.subTest(query=query):
+                status, data, _ = self.request("GET", f"/api/traces?{query}", cookie=cookie)
+                self.assertEqual((status, len(data["traces"])), (200, expected), data)
+        status, data, _ = self.request("GET", "/api/traces?from=hom-qua", cookie=cookie)
+        self.assertEqual(status, 400)
+
+        status, data, _ = self.request("GET", "/api/traces/000000000000", cookie=cookie)
+        self.assertEqual(status, 200, data)
+        self.assertEqual((data["endpoint"], data["masked"], data["next_id"]), ("messages", 2, "000000000001"))
+        self.assertIn("onerror", data["request"]["body"])
+        self.assertEqual(self.request("GET", "/api/traces/ffffffffffff", cookie=cookie)[0], 404)
+        self.assertEqual(self.request("GET", "/api/traces/../../x", cookie=cookie)[0], 404)
+        self.assertEqual(data["flow"]["result"], "filtered")
+        self.assertEqual(data["findings"][0]["service"], "dictionary")
+
+    def test_trace_filters_and_sender(self):
+        cookie = self.login()
+        for query, expected in [("result=blocked", 1), ("result=filtered", 1), ("result=passed", 1),
+                                ("blocked_by=endpoint", 1), ("service=dictionary", 1), ("version=1", 3),
+                                ("app=claude-code", 3), ("client=10.9.8.7", 3), ("client=10.0.0.1", 0)]:
+            with self.subTest(query=query):
+                status, data, _ = self.request("GET", f"/api/traces?{query}", cookie=cookie)
+                self.assertEqual((status, len(data["traces"])), (200, expected), data)
+        status, data, _ = self.request("GET", "/api/traces", cookie=cookie)
+        self.assertEqual((data["traces"][0]["client_addr"], data["facets"]["addrs"]), ("10.9.8.7", ["10.9.8.7"]))
+        self.assertEqual(data["traces"][1]["result"], "blocked")
+
+
+    def test_export_is_jsonl(self):
+        cookie = self.login()
+        con = HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(con.close)
+        con.request("GET", "/api/traces/export?action=forwarded", headers={"cookie": cookie})
+        response = con.getresponse()
+        self.assertIn("attachment", response.getheader("content-disposition"))
+        rows = [json.loads(line) for line in response.read().decode().splitlines()]
+        self.assertEqual([row["id"] for row in rows], ["000000000002", "000000000000"])
+        self.assertEqual(response.getheader("x-traces-truncated"), "0")
+
+    def test_viewer_sees_numbers_and_list_only(self):
+        cookie = self.login("xem")
+        status, data, _ = self.request("GET", "/api/traces?q=onerror&deep=1", cookie=cookie)
+        self.assertEqual((status, len(data["traces"]), data["full"]), (200, 0, False))  # không tìm trong nội dung
+        status, data, _ = self.request("GET", "/api/traces?q=c%C3%A2u", cookie=cookie)
+        self.assertEqual(len(data["traces"]), 0)  # không dò được preview
+        status, data, _ = self.request("GET", "/api/traces", cookie=cookie)
+        self.assertEqual(len(data["traces"]), 3)
+        self.assertTrue(all("preview" not in row for row in data["traces"]))
+        self.assertEqual(data["analytics"]["totals"]["masked_values"], 2)
+        self.assertEqual(self.request("GET", "/api/traces/000000000000", cookie=cookie)[0], 403)
+        self.assertEqual(self.request("GET", "/api/traces/export", cookie=cookie)[0], 403)
+        self.assertEqual(self.request("GET", "/api/traces")[0], 401)
+        # Người gửi: viewer chỉ thấy ứng dụng, không thấy / không lọc / không tìm được theo IP.
+        status, data, _ = self.request("GET", "/api/traces?client=10.0.0.1", cookie=cookie)
+        self.assertEqual(len(data["traces"]), 3)  # bộ lọc IP bị bỏ qua
+        self.assertTrue(all("client_addr" not in row and row["client_app"] == "claude-code" for row in data["traces"]))
+        self.assertEqual(data["facets"]["addrs"], [])
+        self.assertNotIn("10.9.8.7", json.dumps(data))
+        status, data, _ = self.request("GET", "/api/traces?q=10.9.8.7", cookie=cookie)
+        self.assertEqual(len(data["traces"]), 0)
+
+    # --- monitoring ----------------------------------------------------------------------------------------------
+    def test_monitoring_for_admin_and_viewer(self):
+        for user in ("quan-tri", "xem"):
+            with self.subTest(user=user):
+                cookie = self.login(user)
+                status, data, _ = self.request("GET", "/api/monitoring?range=all", cookie=cookie)
+                self.assertEqual(status, 200, data)
+                overview = data["overview"]
+                self.assertEqual(overview["totals"]["requests"], 3)
+                self.assertEqual(overview["results"], {"passed": 1, "filtered": 1, "blocked": 1, "failed": 0})
+                self.assertEqual(overview["blocked_by"], {"endpoint": 1})
+                self.assertEqual([v["version"] for v in data["versions"]], [1])
+                self.assertEqual(data["policy"]["versions"][-1]["version"], 1)
+                text = json.dumps(data, ensure_ascii=False)
+                for secret in ("10.9.8.7", "onerror", "[CUSTOMER_NAME_1]", "câu hỏi"):
+                    self.assertNotIn(secret, text)
+        cookie = self.login()
+        self.assertEqual(self.request("GET", "/api/monitoring?range=1y", cookie=cookie)[0], 400)
+        self.assertEqual(self.request("GET", "/api/monitoring")[0], 401)
+
+    def test_compare_versions_with_params(self):
+        cookie = self.login("xem")
+        status, data, _ = self.request("GET", "/api/monitoring/compare?v=1&range=all", cookie=cookie)
+        self.assertEqual(status, 200, data)
+        item = data["versions"][0]
+        self.assertEqual((item["version"], item["totals"]["requests"]), (1, 3))
+        self.assertEqual(item["params"]["ner_min_score"], 0.5)
+        self.assertGreater(item["params"]["endpoints"], 0)
+        self.assertIsNone(data["diff"])  # một version: không có gì để so
+        for bad in ("v=a", "v=", "v=1,2,3,4,5"):
+            self.assertEqual(self.request("GET", f"/api/monitoring/compare?{bad}", cookie=cookie)[0], 400)
+
+    def test_params_diff_hides_dictionary_values(self):
+        old = {"policy": {"_comment": "x", "detection": {"ner_min_score": 0.5}, "default": {"block_labels": []}},
+               "dictionary": {"terms": [{"rule": "secret", "label": "PROJECT", "values": ["Dự án Mặt Trời"]}]},
+               "endpoints": {"endpoints": [{"id": "messages", "action": "mask"}]}}
+        new = {"policy": {"detection": {"ner_min_score": 0.6}, "default": {"block_labels": ["CREDIT_CARD"]}},
+               "dictionary": {"terms": [{"rule": "secret", "label": "PROJECT",
+                                         "values": ["Dự án Mặt Trời", "Dự án Sao Hoả"]}]},
+               "endpoints": {"endpoints": [{"id": "messages", "action": "block"}]}}
+        rows = {r["path"]: r["values"] for r in version_params.diff({1: old, 2: new})["rows"]}
+        self.assertEqual(rows["policy.detection.ner_min_score"], {1: 0.5, 2: 0.6})
+        self.assertEqual(rows["policy.default.block_labels"], {1: [], 2: ["CREDIT_CARD"]})
+        self.assertEqual(rows["endpoints.endpoints[messages].action"], {1: "mask", 2: "block"})
+        self.assertEqual(rows["dictionary.terms[secret].values"], {1: "1 giá trị", 2: "2 giá trị"})
+        self.assertNotIn("Mặt Trời", json.dumps(rows, ensure_ascii=False))
+        self.assertEqual(version_params.params(new)["dictionary_terms"], 2)
+
+    def test_trace_store_is_read_only_and_may_be_missing(self):
+        with self.assertRaises(sqlite3.OperationalError):
+            con = traces.reader(self.trace_db)
+            try:
+                con.execute("DELETE FROM traces")
+            finally:
+                con.close()
+        self.assertEqual(len(traces.search({}, self.trace_db)["traces"]), 3)
+        cookie = self.login()
+        missing = Path(tempfile.mkdtemp()) / "khong-co.db"
+        self.addCleanup(shutil.rmtree, missing.parent)
+        original = self.admin._trace_db
+        self.admin._trace_db = missing
+        try:
+            status, data, _ = self.request("GET", "/api/traces", cookie=cookie)
+            self.assertEqual((status, data["traces"], data["empty"]), (200, [], True))
+            self.assertEqual(self.request("GET", "/api/traces/000000000000", cookie=cookie)[0], 404)
+        finally:
+            self.admin._trace_db = original
+        self.assertFalse(missing.exists())  # đọc không tạo file
+
+
+if __name__ == "__main__":
+    unittest.main()

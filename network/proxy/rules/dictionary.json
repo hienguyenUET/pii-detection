@@ -1,6 +1,6 @@
 {
   "_comment": [
-    "Từ khoá tự thêm cho lớp dictionary (ngoài dữ liệu khách hàng / hợp đồng lấy từ DB và CSV theo backend/data/catalog.json).",
+    "Từ khoá tự thêm cho lớp dictionary (ngoài dữ liệu khách hàng / hợp đồng lấy từ CSV theo network/data/catalog.json).",
     "Mỗi mục: label (nhãn, CHỮ_HOA, dùng trong policy.json allow_labels / block_labels), rule (tên duy nhất, hiện trong trace là dictionary.json:<rule>), values (các giá trị cần che).",
     "Mỗi giá trị được sinh biến thể như dữ liệu trong DB: không dấu, không phân biệt hoa thường, katakana -> hiragana / half-width. Cùng một giá trị luôn ra cùng một placeholder.",
     "Tuỳ chọn: enabled (false = tắt mà không xoá), note (ghi chú).",

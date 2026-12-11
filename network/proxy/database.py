@@ -1,11 +1,8 @@
-"""Kết nối Postgres của proxy: schema policy (kho policy masking, policy_store.py) và đọc accounts.users.
+"""Pool Postgres cho kho policy của network (schema policy, role dept_proxy).
 
-Role của proxy (dept_proxy, tạo bởi db/setup.py) sở hữu schema policy, chỉ được SELECT accounts (phòng ban, quyền
-admin, tài khoản của laptop) và không có quyền gì trên schema chat (câu hỏi gốc chưa che của web). Chuỗi kết nối:
-PROXY_DATABASE_URL, không có thì đọc file PROXY_DATABASE_URL_FILE (mặc định network/secrets/database.url,
-db/setup.py ghi, quyền 600). Không in chuỗi này.
-
-Mỗi việc lấy một kết nối từ pool (connect()): commit khi khối with xong, rollback khi lỗi.
+Chuỗi kết nối từ PROXY_DATABASE_URL hoặc PROXY_DATABASE_URL_FILE (network/secrets/database.url).
+Khởi tạo bằng uv run network/db/setup.py ở gốc repo; không đọc tài khoản hay lịch sử chat.
+Mỗi connect() commit khi xong, rollback khi lỗi. Không in credential.
 """
 import os
 from contextlib import contextmanager
@@ -30,7 +27,7 @@ def database_url() -> str:
     try:
         return URL_FILE.read_text().strip()
     except FileNotFoundError:
-        raise RuntimeError(f'thiếu {URL_FILE}: chạy uv run db/setup.py (Docker: docker compose run --rm init)') from None
+        raise RuntimeError(f'thiếu {URL_FILE}: chạy uv run network/db/setup.py (Docker: docker compose run --rm init)') from None
 
 
 class Database:
@@ -74,4 +71,4 @@ class Lazy:
         return f"postgres {row['name']} ({row['role']})"
 
 
-DB = Lazy()  # database dùng chung của proxy: policy_store.PolicyStore() và reverse_proxy.user_row
+DB = Lazy()  # dùng chung cho PolicyStore

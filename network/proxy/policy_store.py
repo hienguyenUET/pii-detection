@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Kho policy masking có version: schema policy trong Postgres (database.py, role của proxy; backend không đọc được).
+"""Kho policy masking có version: schema policy trong Postgres (database.py, role của proxy).
 
 Một version là cả bộ (rules_loader.SECTIONS): policy.json (phòng ban + ngưỡng detection), regex.json, names.json,
-dictionary.json. Mọi lớp phát hiện của proxy (dictionary, regex, ứng viên tên, NER, OCR / VLM trên ảnh) dùng cùng
-một version cho một request, nên không bao giờ lệch nhau. Version đã ghi không sửa, không xoá được (trigger); muốn đổi
-thì tạo version mới rồi kích hoạt. Chỉ ghi được bộ đã qua kiểm tra (rules_loader.build_snapshot).
+dictionary.json, endpoints.json (host được giải mã và endpoint phải che; Admin UI ghi version mới cho phần này). Mọi
+lớp phát hiện của proxy (dictionary, regex, ứng viên tên, NER, OCR / VLM trên ảnh) dùng cùng một version cho một
+request, nên không bao giờ lệch nhau. Version đã ghi không sửa, không xoá được (trigger); muốn đổi thì tạo version mới
+rồi kích hoạt. Chỉ ghi được bộ đã qua kiểm tra (rules_loader.build_snapshot).
 
 Bảng (schema policy):
     policy_versions  version, created_at, author, note, sha256, content (JSON cả bộ); trigger chặn UPDATE / DELETE /
@@ -21,10 +22,10 @@ lỗi -> ValueError ở mọi request (fail closed), không dùng tạm bản c�
 Sửa policy (chạy từ network/):
     uv run proxy/policy_store.py list
     uv run proxy/policy_store.py show [VERSION] [--section regex]
-    uv run proxy/policy_store.py export [VERSION] --out DIR      # ghi 4 file JSON để sửa
+    uv run proxy/policy_store.py export [VERSION] --out DIR      # ghi 5 file JSON để sửa
     uv run proxy/policy_store.py import [--from DIR] [--policy FILE] --author TÊN [--note "..."] [--activate]
     uv run proxy/policy_store.py activate VERSION --author TÊN [--note "..."]    # cũng dùng để quay lại bản cũ
-    uv run proxy/policy_store.py import-sqlite policy/policy.db   # một lần: chuyển kho SQLite cũ (kho phải trống)
+    uv run proxy/policy_store.py import-sqlite ../legacy/db/backups/policy-sqlite-truoc-postgres.db   # một lần: chuyển kho SQLite cũ (kho phải trống)
 Mặc định import đọc proxy/rules/ và proxy/policy.json.
 """
 import argparse
@@ -41,7 +42,7 @@ import psycopg
 try:
     from . import database, names
     from .rules_loader import POLICY_FILE, RULES_DIR, SECTIONS, Snapshot, build_snapshot, content_hash, read_files
-except ImportError:  # chạy trực tiếp (uv run proxy/policy_store.py) hoặc import từ reverse_proxy (sys.path = proxy/)
+except ImportError:  # chạy trực tiếp (uv run proxy/policy_store.py) hoặc import từ interceptor (sys.path = proxy/)
     import database
     import names
     from rules_loader import POLICY_FILE, RULES_DIR, SECTIONS, Snapshot, build_snapshot, content_hash, read_files
@@ -71,6 +72,23 @@ CREATE TABLE IF NOT EXISTS policy.policy_events (
     author  TEXT NOT NULL,
     note    TEXT NOT NULL DEFAULT ''
 );
+-- Endpoint proxy đã gặp trên các host được giải mã (Admin UI > Endpoint đã gặp). Chỉ host, method, path đã chuẩn hoá
+-- (id thay bằng {id}, bỏ query) và tên khoá cấp một của body JSON; không có giá trị nào của body / header.
+CREATE TABLE IF NOT EXISTS policy.endpoint_seen (
+    host        TEXT NOT NULL,
+    method      TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    endpoint_id TEXT,
+    action      TEXT NOT NULL,
+    count       BIGINT NOT NULL DEFAULT 0,
+    blocked     BIGINT NOT NULL DEFAULT 0,
+    last_status INTEGER,
+    content_type TEXT NOT NULL DEFAULT '',
+    body_keys   TEXT NOT NULL DEFAULT '[]',
+    first_seen  TEXT NOT NULL,
+    last_seen   TEXT NOT NULL,
+    PRIMARY KEY (host, method, path)
+);
 CREATE OR REPLACE FUNCTION policy.version_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     RAISE EXCEPTION 'version policy không sửa / xoá được, hãy tạo version mới';
@@ -83,6 +101,10 @@ CREATE OR REPLACE TRIGGER policy_versions_no_truncate BEFORE TRUNCATE ON policy.
 # Ghi (tạo / kích hoạt) lần lượt: khoá chặn ghi song song, đọc vẫn được.
 WRITE_LOCK = "LOCK TABLE policy.policy_versions, policy.policy_state IN SHARE ROW EXCLUSIVE MODE"
 ERRORS = (ValueError, RuntimeError, psycopg.Error)
+
+
+class Conflict(ValueError):
+    """Version đang kích hoạt đã đổi so với bản người sửa đã xem."""
 
 
 def now() -> str:
@@ -171,20 +193,74 @@ class PolicyStore:
                     "VALUES (%s, 'activate', %s, %s, %s)", (at, version, author, note))
 
     def bootstrap(self) -> int | None:
-        """Kho chưa có version nào được kích hoạt -> import bộ file hiện có thành version 1 và kích hoạt.
-        Trả version vừa tạo."""
+        """Kho chưa có version nào được kích hoạt -> import bộ file hiện có thành version 1 và kích hoạt. Version đang
+        kích hoạt thiếu phần mới (vd. endpoints, có từ khi chuyển sang mitmproxy) -> tạo version mới = bản đó + phần
+        thiếu lấy từ file, rồi kích hoạt. Trả version vừa tạo (None nếu không tạo gì)."""
         self.ensure_schema()
-        with self.db.connect() as con:
-            has = con.execute("SELECT 1 FROM policy.policy_state").fetchone()
-        if has:
-            return None
+        current = self.get()
         content = read_files(self.bootstrap_rules, self.bootstrap_policy)
-        version, _ = self.create(content, "bootstrap", "nạp từ proxy/policy.json + proxy/rules/", activate=True)
+        if current is None:
+            version, _ = self.create(content, "bootstrap", "nạp từ proxy/policy.json + proxy/rules/", activate=True)
+            return version
+        missing = [section for section in SECTIONS if section not in current["content"]]
+        if not missing:
+            return None
+        upgraded = {**current["content"], **{section: content[section] for section in missing}}
+        version, _ = self.create(upgraded, "bootstrap", f"v{current['version']} + {', '.join(missing)} từ file",
+                                 activate=True)
         return version
 
+    def save_section(self, section: str, value, author: str, note: str = "", base_version: int | None = None,
+                     activate: bool = False) -> tuple[int, bool]:
+        """Version mới = version đang kích hoạt với một phần được thay (Admin UI sửa bảng endpoint). base_version: version
+        người sửa đã xem; đã có người kích hoạt version khác -> ValueError (không ghi đè thay đổi của người khác)."""
+        if section not in SECTIONS:
+            raise ValueError(f"không có phần {section}")
+        current = self.get()
+        if current is None:
+            raise ValueError("chưa có version nào được kích hoạt")
+        if base_version is not None and current["version"] != base_version:
+            raise Conflict(f"version đang kích hoạt là v{current['version']}, không phải v{base_version}")
+        return self.create({**current["content"], section: value}, author, note, activate)
+
+    # --- endpoint đã gặp ------------------------------------------------------------------------------------------
+    def record_seen(self, rows: list[dict]) -> None:
+        """Cộng dồn các dòng {host, method, path, endpoint_id, action, count, blocked, last_status, content_type,
+        body_keys, at} (seen.SeenRecorder gom rồi ghi theo lô)."""
+        if not rows:
+            return
+        self.ensure_schema()
+        with self.db.connect() as con:
+            for row in rows:
+                con.execute(
+                    "INSERT INTO policy.endpoint_seen (host, method, path, endpoint_id, action, count, blocked, "
+                    "last_status, content_type, body_keys, first_seen, last_seen) "
+                    "VALUES (%(host)s, %(method)s, %(path)s, %(endpoint_id)s, %(action)s, %(count)s, %(blocked)s, "
+                    "%(last_status)s, %(content_type)s, %(body_keys)s, %(at)s, %(at)s) "
+                    "ON CONFLICT (host, method, path) DO UPDATE SET endpoint_id = excluded.endpoint_id, "
+                    "action = excluded.action, count = policy.endpoint_seen.count + excluded.count, "
+                    "blocked = policy.endpoint_seen.blocked + excluded.blocked, last_status = excluded.last_status, "
+                    "content_type = CASE WHEN excluded.content_type = '' THEN policy.endpoint_seen.content_type "
+                    "ELSE excluded.content_type END, "
+                    "body_keys = CASE WHEN excluded.body_keys = '[]' THEN policy.endpoint_seen.body_keys "
+                    "ELSE excluded.body_keys END, last_seen = excluded.last_seen",
+                    {**row, "body_keys": json.dumps(row.get("body_keys") or [])})
+
+    def seen(self, limit: int = 500) -> list[dict]:
+        self.ensure_schema()
+        with self.db.connect() as con:
+            rows = con.execute("SELECT * FROM policy.endpoint_seen ORDER BY last_seen DESC, host, path LIMIT %s",
+                               (limit,)).fetchall()
+        return [{**row, "body_keys": json.loads(row["body_keys"])} for row in rows]
+
+    def forget_seen(self) -> int:
+        self.ensure_schema()
+        with self.db.connect() as con:
+            return con.execute("DELETE FROM policy.endpoint_seen").rowcount
+
     def import_sqlite(self, path: Path) -> int:
-        """Chuyển kho SQLite cũ (network/policy/policy.db) sang đây, giữ nguyên số version, lịch sử và version đang
-        kích hoạt. Chỉ chạy khi kho Postgres còn trống. Trả số version đã chuyển."""
+        """Chuyển kho SQLite cũ (đã lưu ở legacy/db/backups/policy-sqlite-truoc-postgres.db) sang đây, giữ nguyên số
+        version, lịch sử và version đang kích hoạt. Chỉ chạy khi kho Postgres còn trống. Trả số version đã chuyển."""
         if not Path(path).is_file():
             raise ValueError(f"không có file {path}")
         old = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
@@ -297,12 +373,13 @@ def main(argv=None) -> int:
     show = sub.add_parser("show", help="in nội dung một version (mặc định: đang kích hoạt)")
     show.add_argument("version", nargs="?", type=int)
     show.add_argument("--section", choices=list(SECTIONS))
-    export = sub.add_parser("export", help="ghi một version ra 4 file JSON")
+    export = sub.add_parser("export", help="ghi một version ra các file JSON")
     export.add_argument("version", nargs="?", type=int)
     export.add_argument("--out", type=Path, required=True)
     imp = sub.add_parser("import", help="kiểm tra rồi ghi bộ file thành version mới")
     imp.add_argument("--from", dest="rules_dir", type=Path, default=RULES_DIR,
-                     help="thư mục có regex.json, names.json, dictionary.json (và policy.json nếu không có --policy)")
+                     help="thư mục có regex.json, names.json, dictionary.json, endpoints.json "
+                          "(và policy.json nếu không có --policy)")
     imp.add_argument("--policy", type=Path, help="file policy.json (mặc định: trong --from nếu có, không thì "
                                                  "proxy/policy.json)")
     imp.add_argument("--author", required=True)
@@ -312,7 +389,7 @@ def main(argv=None) -> int:
     act.add_argument("version", type=int)
     act.add_argument("--author", required=True)
     act.add_argument("--note", default="")
-    old = sub.add_parser("import-sqlite", help="chuyển kho SQLite cũ (network/policy/policy.db) sang Postgres")
+    old = sub.add_parser("import-sqlite", help="chuyển kho SQLite cũ (legacy/db/backups/) sang Postgres")
     old.add_argument("file", type=Path)
     args = parser.parse_args(argv)
     store = PolicyStore()

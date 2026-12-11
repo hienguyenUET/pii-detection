@@ -1,0 +1,14 @@
+contract_id,customer_id,product,value_vnd,bank_account,tax_code,signed_date,status,sales_owner
+HD2025-101,KH007,Phần mềm ERP - gói Enterprise,2400000000,0061001234567,3301234567,2025-09-01,Đang hiệu lực,Hoàng Anh Khoa
+HD2025-102,KH008,Bảo hiểm nhân thọ,96000000,1023456789012,,2025-10-15,Đang hiệu lực,Đỗ Phương Linh
+HD2025-103,KH009,Thuê máy chủ cloud 24 tháng,640000000,0201000765432,2901234567,2025-11-20,Đã kết thúc,Ngô Văn Tài
+HD2025-104,KH010,Gói tư vấn tài chính,30000000,19035550001111,,2025-12-05,Đang hiệu lực,Vũ Hải Yến
+HD2025-105,KH015,Thuê máy chủ cloud 12 tháng,410000000,2049183,6430001055512,2025-12-20,Đang hiệu lực,Ngô Văn Tài
+HD2026-001,KH001,Phần mềm ERP - gói Pro,1250000000,0011004567890,0101234567,2026-02-15,Đang hiệu lực,Hoàng Anh Khoa
+HD2026-002,KH002,Bảo hiểm sức khỏe cá nhân,45000000,19034567812345,,2026-03-02,Đang hiệu lực,Đỗ Phương Linh
+HD2026-003,KH003,Thuê máy chủ cloud 12 tháng,360000000,0451000123456,0401234567,2026-04-10,Chờ ký,Ngô Văn Tài
+HD2026-004,KH005,Phần mềm CRM - gói Basic,180000000,3100212345678,1801234567,2026-05-20,Đang hiệu lực,Vũ Hải Yến
+HD2026-005,KH006,Gói tư vấn tài chính,25000000,0071005432198,,2026-06-01,Đã kết thúc,Hoàng Anh Khoa
+HD2026-006,KH004,Bảo hiểm xe ô tô,12500000,101876543210,,2026-07-12,Đang hiệu lực,Đỗ Phương Linh
+HD2026-007,KH011,Phần mềm ERP - gói Enterprise,3200000000,3812045,4010001098765,2026-08-03,Đang hiệu lực,Hoàng Anh Khoa
+HD2026-008,KH012,Bảo hiểm sức khỏe cá nhân,52000000,6120398,,2026-09-18,Chờ ký,Vũ Hải Yến

@@ -4,8 +4,8 @@ Mỗi request tới provider (kể cả bị chặn) là một trace trong logs/
 header + body của request và response, các span (xác thực, policy, che, upstream, stream),
 các lần phát hiện dữ liệu nhạy cảm (nhãn, phương pháp dictionary / regex / ner, rule, placeholder)
 và số token vào / ra / cache đọc từ usage trong phản hồi của provider (JSON hoặc SSE).
-Phiên (sessions): request của web gom theo hội thoại (conversation_id, id trong lịch sử chat của backend);
-request không có hội thoại (laptop) là các request liên tiếp của cùng người gửi, cách nhau không quá SESSION_GAP.
+Giữ schema và các hàm đọc trace cũ để tương thích dữ liệu đã lưu; các trường danh tính/hội thoại
+không được điền cho request network mới. Không dùng session để xác định thiết bị/người gửi.
 
 Không bao giờ lưu:
   - token, key, cookie: header nhạy cảm thay bằng "***" (redact_headers);
@@ -16,7 +16,12 @@ Base64 của ảnh / tệp được rút gọn, body dài quá MAX_BODY bị c�
 vẫn đọc được nhờ phần đuôi (TAIL byte cuối) của phản hồi.
 
 Giữ PROXY_TRACE_KEEP trace mới nhất (mặc định 2000, 0 = tắt trace). Lỗi khi ghi trace không bao giờ làm hỏng request.
-Đọc qua GET /internal/traces và /internal/traces/<id> của proxy (service token + tài khoản admin).
+
+Cùng lúc ghi trace, proxy cộng số liệu của request vào bảng `metrics` (theo giờ, version policy, endpoint, kết quả,
+bước đã chặn, ứng dụng, model) cho trang Monitoring (docs/design/2026-12-11-admin-monitoring.md). Bảng này chỉ có số và
+tên (nhãn, rule, service, model), không có body, giá trị hay placeholder, và KHÔNG tự xoá: xoá bằng tay khi cần
+(DELETE FROM metrics WHERE hour < '...'). Bảng `traces` có thêm người gửi: ứng dụng (đoán từ User-Agent) và IP của máy.
+Đọc bằng các hàm search/get/export của module này hoặc mở SQLite cục bộ; không mở API HTTP quản trị.
 Chỉ dùng thư viện chuẩn.
 """
 import json
@@ -33,10 +38,11 @@ TRACE_DB = Path(os.environ.get("PROXY_TRACE_DB", ROOT / "logs" / "traces.db"))
 KEEP = int(os.environ.get("PROXY_TRACE_KEEP", "2000"))
 MAX_BODY = 512 * 1024
 TAIL = 64 * 1024  # đuôi phản hồi giữ riêng để đọc usage khi body bị cắt
-SECRET_HEADERS = {"authorization", "x-api-key", "proxy-authorization", "cookie", "set-cookie"}
+SECRET_HEADERS = {"authorization", "x-api-key", "proxy-authorization", "cookie", "set-cookie", "chatgpt-account-id",
+                  "openai-organization", "openai-project", "x-csrf-token", "x-xsrf-token"}
 BLOB_KEYS = {"data", "file_data"}
 METHODS = ("dictionary", "regex", "ner")
-ACTIONS = ("forwarded", "dry_run", "rejected", "cancelled")
+ACTIONS = ("forwarded", "dry_run", "rejected", "cancelled", "upstream_error")  # dry_run: trace cũ
 OUTCOMES = ("clean", "detected", "rejected", "blocked")  # thứ tự chồng cột của biểu đồ request
 RANGES = {"1h": timedelta(hours=1), "24h": timedelta(days=1), "7d": timedelta(days=7), "30d": timedelta(days=30)}
 BUCKETS = (60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 7 * 86400)
@@ -45,7 +51,7 @@ TOP_GROUPS = 8  # biểu đồ token theo nhóm: còn lại gộp vào "khác"
 SESSION_GAP = timedelta(minutes=30)
 MAX_SESSIONS = 200
 EXPORT_MAX = 200
-VERSION = 3  # PRAGMA user_version: tăng khi thêm cột (ADDED_COLUMNS) hoặc cột tính từ detail đổi cách tính
+VERSION = 5  # PRAGMA user_version: tăng khi thêm cột (ADDED_COLUMNS) hoặc cột tính từ detail đổi cách tính
 TOKEN_KEYS = ("input", "output", "cache_read", "cache_write")
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS traces (
@@ -56,6 +62,12 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS traces (
     user        TEXT, department TEXT, model TEXT,
     conversation_id TEXT,                   -- hội thoại web (X-Conversation-Id); NULL với laptop
     action      TEXT, status INTEGER, reason TEXT, duration_ms REAL,
+    endpoint    TEXT,                       -- id dòng của bảng endpoint khớp request (NULL: không khớp / bản cũ)
+    policy_version INTEGER,                 -- version policy đã dùng (NULL: chặn trước khi đọc policy)
+    blocked_by  TEXT NOT NULL DEFAULT '',   -- bước đã chặn (inspection.BLOCKED_BY), '' nếu không chặn
+    services    TEXT NOT NULL DEFAULT '',   -- ,dictionary,ner,ocr, các service đã tìm thấy dữ liệu
+    client_app  TEXT NOT NULL DEFAULT '',   -- ứng dụng gửi (claude-code, codex, browser...), đoán từ User-Agent
+    client_addr TEXT NOT NULL DEFAULT '',   -- IP của máy gửi (chỉ admin xem)
     masked      INTEGER NOT NULL DEFAULT 0, -- số giá trị đã che
     allowed     INTEGER NOT NULL DEFAULT 0, -- số giá trị phát hiện nhưng policy cho gửi nguyên văn
     blocked     TEXT NOT NULL DEFAULT '',   -- ,NHÃN, các nhãn làm request bị chặn
@@ -70,13 +82,302 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS traces (
     detail      TEXT NOT NULL               -- JSON: request, response, spans, findings, policy
 )"""
 SUMMARY = ("id, ts, method, path, provider, source, username, device_id, user, department, model, conversation_id, "
-           "action, status, "
+           "action, status, endpoint, policy_version, blocked_by, services, client_app, client_addr, "
            "reason, duration_ms, masked, allowed, blocked, methods, labels, preview, input_tokens, output_tokens, "
            "cache_read_tokens, cache_write_tokens")
 ADDED_COLUMNS = {"input_tokens": "INTEGER", "output_tokens": "INTEGER", "cache_read_tokens": "INTEGER",
                  "cache_write_tokens": "INTEGER", "detections": "TEXT NOT NULL DEFAULT '{}'",
-                 "conversation_id": "TEXT"}
+                 "conversation_id": "TEXT", "endpoint": "TEXT", "policy_version": "INTEGER",
+                 "blocked_by": "TEXT NOT NULL DEFAULT ''", "services": "TEXT NOT NULL DEFAULT ''",
+                 "client_app": "TEXT NOT NULL DEFAULT ''", "client_addr": "TEXT NOT NULL DEFAULT ''"}
 TOKEN_COLUMNS = dict(zip(TOKEN_KEYS, ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")))
+
+# --- service, kết quả, độ trễ, luồng (cho Traces và Monitoring) ------------------------------------------------------
+# Service tìm thấy dữ liệu: lớp detector trên chữ của body, hoặc OCR / VLM với chữ đọc từ ảnh.
+SERVICES = ("dictionary", "regex", "names", "ner", "ocr", "vlm")
+# passed: gửi đi, không che gì; filtered: đã che rồi gửi; blocked: không gửi; failed: client huỷ / lỗi upstream.
+RESULTS = ("passed", "filtered", "blocked", "failed")
+BLOCKED_BY = ("endpoint", "label", "image", "file", "format", "policy_error", "detection_error", "ner_error",
+              "vision_error", "inspector_error", "proxy_error")  # như inspection.BLOCKED_BY (module này không import nó)
+# Các bước đo độ trễ: tổng, inspector, các span của inspector, lớp detector, ảnh, provider.
+STEPS = ("total", "inspect", "policy", "mask", "dictionary", "regex", "ner", "names", "images", "resize", "ocr",
+         "image_detect", "vlm", "redact", "recheck", "upstream")
+LATENCY_BOUNDS = (1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 600000)  # ms
+# Nút của đồ thị luồng một request, theo thứ tự đi qua.
+FLOW_NODES = ("client", "proxy", "inspector", "endpoint", "dictionary", "regex", "names", "ner", "resize", "ocr",
+              "image_detect", "vlm", "redact", "recheck", "provider", "result")
+METRIC_KEYS = ("hour", "policy_version", "endpoint", "result", "blocked_by", "client_app", "model")
+METRIC_SUMS = ("requests", "masked", "allowed", "input_tokens", "output_tokens", "cache_read_tokens",
+               "cache_write_tokens", "requests_with_usage", "duration_ms")
+METRICS_SCHEMA = """CREATE TABLE IF NOT EXISTS metrics (
+    hour        TEXT NOT NULL,              -- đầu giờ UTC, ISO 8601
+    policy_version INTEGER NOT NULL,        -- 0: không rõ (chặn trước khi đọc policy)
+    endpoint    TEXT NOT NULL,              -- '' = không khớp dòng nào
+    result      TEXT NOT NULL,              -- passed / filtered / blocked / failed
+    blocked_by  TEXT NOT NULL,
+    client_app  TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    requests    INTEGER NOT NULL DEFAULT 0,
+    masked      INTEGER NOT NULL DEFAULT 0,
+    allowed     INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    requests_with_usage INTEGER NOT NULL DEFAULT 0,
+    duration_ms REAL NOT NULL DEFAULT 0,
+    data        TEXT NOT NULL DEFAULT '{}', -- JSON: service, nhãn, rule, độ trễ, luồng, model (không có chữ của body)
+    PRIMARY KEY (hour, policy_version, endpoint, result, blocked_by, client_app, model)
+)"""
+
+
+def layer_of(finding: dict) -> str:
+    """Lớp detector đã tìm thấy: dictionary / regex / names (rule tên, ghi là regex name_*) / ner."""
+    method = finding.get("method") or "other"
+    return "names" if method == "regex" and str(finding.get("rule") or "").startswith("name_") else method
+
+
+def sources_of(finding: dict) -> set:
+    """Nơi giá trị xuất hiện: text (chữ của body), ocr / vlm (chữ đọc từ ảnh, field có hậu tố #ocr / #vlm)."""
+    out = {"ocr" if f.endswith("#ocr") else "vlm" if f.endswith("#vlm") else "text" for f in finding.get("fields") or ()}
+    return out or {"text"}
+
+
+def service_of(finding: dict) -> str:
+    """Service chính của một phát hiện (màu trên UI, số liệu theo service): có trong chữ của body thì theo lớp
+    detector, chỉ có trên ảnh thì OCR (hoặc VLM nếu chỉ VLM đọc thấy)."""
+    found = sources_of(finding)
+    if "text" in found:
+        return layer_of(finding)
+    return "ocr" if "ocr" in found else "vlm"
+
+
+def services_of(findings) -> set:
+    """Mọi service đã tìm thấy dữ liệu trong request: lớp detector và OCR / VLM nếu có trên ảnh."""
+    out = set()
+    for finding in findings:
+        out.add(layer_of(finding))
+        out |= sources_of(finding) - {"text"}
+    return out
+
+
+def result_of(action: str | None, masked: int) -> str:
+    if action == "rejected":
+        return "blocked"
+    if action in ("cancelled", "upstream_error"):
+        return "failed"
+    return "filtered" if masked else "passed"
+
+
+def guess_blocked_by(action: str | None, blocked: str, reason: str | None) -> str:
+    """Trace của bản trước (chưa ghi blocked_by): đoán từ câu chữ reason. Trace mới ghi lúc quyết định."""
+    if action != "rejected":
+        return ""
+    if blocked:
+        return "label"
+    text = (reason or "").lower()
+    for needle, by in (("endpoint", "endpoint"), ("websocket", "endpoint"), ("ảnh đính kèm", "image"),
+                       ("ảnh / tệp", "file"), ("policy lỗi", "policy_error"), ("models.json", "policy_error"),
+                       ("lỗi detection", "detection_error"), ("không kiểm tra được", "inspector_error"),
+                       ("body", "format"), ("host header", "format"), ("không che được request", "format")):
+        if needle in text:
+            return by
+    return "proxy_error"
+
+
+def app_of_headers(headers) -> str:
+    """Ứng dụng từ header User-Agent đã lưu (trace cũ chưa có client_app)."""
+    agent = next((value for name, value in headers or () if str(name).lower() == "user-agent"), "")
+    try:
+        from .inspection import client_app
+    except ImportError:
+        from inspection import client_app
+    return client_app(agent)
+
+
+def steps_of(spans, total: float | None, action: str | None) -> dict[str, float]:
+    """{bước: ms} từ span của trace: tổng, inspector (tới hết span cuối của inspector), từng span / bước con, provider
+    (phần còn lại của tổng khi request được gửi đi, gồm cả thời gian stream)."""
+    out: dict[str, float] = {}
+    if total is not None:
+        out["total"] = total
+    parent, inspect_end = None, None
+    for span in spans or ():
+        name, depth, ms_ = span.get("name"), span.get("depth"), span.get("duration_ms") or 0
+        if depth == 1:
+            parent = name
+            if name in STEPS:
+                out[name] = out.get(name, 0) + ms_
+            inspect_end = max(inspect_end or 0, (span.get("start_ms") or 0) + ms_)
+        elif depth == 2 and parent in ("mask", "images"):
+            key = name
+            if parent == "images" and name in ("dictionary", "regex", "names"):
+                key = "image_detect"
+            if key in STEPS and key not in ("mask", "images"):
+                out[key] = out.get(key, 0) + ms_
+    if inspect_end is not None:
+        out["inspect"] = inspect_end
+        if action in ("forwarded", "dry_run", "upstream_error") and total is not None:
+            out["upstream"] = max(total - inspect_end, 0)
+    return out
+
+
+def bucket_of(ms_: float) -> int:
+    return next((i for i, bound in enumerate(LATENCY_BOUNDS) if ms_ <= bound), len(LATENCY_BOUNDS) - 1)
+
+
+BLOCK_NODE = {"endpoint": "endpoint", "image": "redact", "file": "result", "policy_error": "inspector",
+              "ner_error": "ner", "vision_error": "ocr", "inspector_error": "inspector", "proxy_error": "proxy"}
+
+
+def flow_of(row: dict, detail: dict) -> dict:
+    """Đồ thị luồng của một request: mỗi nút (FLOW_NODES) có state ok / error / skip, thời gian, số giá trị tìm thấy.
+    `row` là các cột của trace, `detail` là JSON chi tiết (spans, findings). Không có chữ của body."""
+    spans = detail.get("spans") or []
+    findings = detail.get("findings") or []
+    root = (spans[0].get("attributes") or {}) if spans else {}
+    steps = steps_of(spans, row.get("duration_ms"), row.get("action"))
+    ran = {span.get("name") for span in spans if span.get("depth") == 1}
+    children = {}
+    parent = None
+    for span in spans:
+        if span.get("depth") == 1:
+            parent = span.get("name")
+        elif span.get("depth") == 2:
+            key = span.get("name")
+            if parent == "images" and key in ("dictionary", "regex", "names"):
+                key = "image_detect"
+            if parent == "mask" and key == "prepare":
+                continue
+            item = children.setdefault(key, {"hits": 0, "attributes": {}})
+            item["hits"] += (span.get("attributes") or {}).get("hits") or 0
+            item["attributes"] = span.get("attributes") or {}
+    hits = {}
+    for finding in findings:
+        hits[service_of(finding)] = hits.get(service_of(finding), 0) + (finding.get("count") or 0)
+    nodes = {name: {"id": name, "state": "skip"} for name in FLOW_NODES}
+    nodes["client"].update(state="ok", app=row.get("client_app") or "")
+    nodes["proxy"]["state"] = "ok"
+    if ran:
+        nodes["inspector"].update(state="ok", ms=steps.get("inspect"), version=row.get("policy_version"))
+        nodes["endpoint"].update(state="ok", rule=root.get("rule"), endpoint=row.get("endpoint"))
+    for name in ("dictionary", "regex", "names", "ner", "resize", "ocr", "image_detect", "vlm", "redact", "recheck"):
+        if name in children:
+            nodes[name].update(state="ok", ms=steps.get(name))
+            found = hits.get(name, 0) if name in SERVICES else 0
+            if found:
+                nodes[name]["hits"] = found
+    if hits.get("vlm") and nodes["vlm"]["state"] == "skip":
+        nodes["vlm"].update(state="ok", hits=hits["vlm"])
+    action = row.get("action")
+    result = result_of(action, row.get("masked") or 0)
+    if action in ("forwarded", "dry_run", "upstream_error", "cancelled"):
+        nodes["provider"].update(state="error" if action != "forwarded" and action != "dry_run" else "ok",
+                                 ms=steps.get("upstream"), status=row.get("status"))
+    nodes["result"].update(state="error" if result in ("blocked", "failed") else "ok", result=result,
+                           status=row.get("status"))
+    by = row.get("blocked_by") or ""
+    at = None
+    if result == "blocked":
+        if by == "label":
+            blocked = [f for f in findings if f.get("blocked")] or findings
+            at = service_of(blocked[0]) if blocked else "result"
+        elif by == "format":
+            at = "endpoint" if ran else "proxy"
+        elif by == "detection_error":
+            at = "image_detect" if "images" in ran else "dictionary"
+        else:
+            at = BLOCK_NODE.get(by, "result")
+        nodes[at]["state"] = "error"
+        nodes[at]["blocked_by"] = by
+    return {"nodes": [nodes[name] for name in FLOW_NODES], "blocked_at": at, "result": result, "blocked_by": by}
+
+
+def metric_of(row: dict, detail: dict) -> tuple[tuple, dict, dict]:
+    """(khoá, các cột cộng dồn, data) của một request cho bảng metrics. Chỉ có số và tên, không có chữ của body."""
+    stamp = datetime.fromisoformat(row["ts"]).astimezone(timezone.utc)
+    result = result_of(row.get("action"), row.get("masked") or 0)
+    key = (stamp.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds"),
+           row.get("policy_version") or 0, row.get("endpoint") or "", result, row.get("blocked_by") or "",
+           row.get("client_app") or "", (row.get("model") or "")[:100])
+    usage = any(row.get(c) is not None for c in ("input_tokens", "output_tokens"))
+    sums = {"requests": 1, "masked": row.get("masked") or 0, "allowed": row.get("allowed") or 0,
+            **{c: row.get(c) or 0 for c in TOKEN_COLUMNS.values()}, "requests_with_usage": int(usage),
+            "duration_ms": row.get("duration_ms") or 0}
+    findings = detail.get("findings") or []
+    spans = detail.get("spans") or []
+    services, labels, rules = Counter(), Counter(), Counter()
+    for finding in findings:
+        service = service_of(finding)
+        services[service] += finding.get("count") or 0
+        labels[f"{service}:{finding.get('label')}:{finding.get('action')}"] += finding.get("count") or 0
+        rules[f"{service}:{finding.get('label')}:{finding.get('rule') or ''}"] += finding.get("count") or 0
+    latency = {}
+    for step, value in steps_of(spans, row.get("duration_ms"), row.get("action")).items():
+        hist = [0] * len(LATENCY_BOUNDS)
+        hist[bucket_of(value)] = 1
+        latency[step] = {"n": 1, "sum": value, "min": value, "max": value, "hist": hist}
+    flow = flow_of(row, detail)
+    root = (spans[0].get("attributes") or {}) if spans else {}
+    rule = (root.get("rule") or "unknown") if any(s.get("depth") == 1 for s in spans) else "proxy"
+    app = row.get("client_app") or "other"
+    end = f"by:{flow['blocked_by']}" if result == "blocked" else f"result:{result}"
+    edges = Counter({f"app:{app}|rule:{rule}": 1, f"rule:{rule}|{end}": 1})
+    ran = Counter(f"node:{n['id']}" for n in flow["nodes"] if n["state"] != "skip")
+    if flow["blocked_at"]:
+        ran[f"blocked:{flow['blocked_at']}"] += 1
+    models, ner, vision, images = defaultdict(Counter), Counter(), Counter(), Counter()
+    for span in spans:
+        attributes = span.get("attributes") or {}
+        if span.get("name") == "mask" and isinstance(attributes.get("ner"), dict):
+            info = attributes["ner"]
+            ner.update(calls=info.get("texts") or 0, cached=info.get("cached") or 0)
+            if info.get("model"):
+                models["ner"][str(info["model"])[:100]] += 1
+        if span.get("name") == "images":
+            for kind, model in (attributes.get("models") or {}).items():
+                models[kind][str(model)[:100]] += 1
+            for kind, n in (attributes.get("calls") or {}).items():
+                if isinstance(n, int):
+                    vision[kind] += n
+            for kind in ("clean", "masked", "blocked", "inconclusive"):
+                images[kind] += attributes.get(kind) or 0
+    data = {"services": dict(services), "service_requests": {s: 1 for s in services_of(findings)},
+            "labels": dict(labels), "rules": dict(rules), "latency": latency, "edges": dict(edges),
+            "nodes": dict(ran), "models": {k: dict(v) for k, v in models.items()}, "ner": dict(ner),
+            "vision": dict(vision), "images": {k: v for k, v in images.items() if v}}
+    return key, sums, data
+
+
+def merge_counts(into: dict, other: dict) -> dict:
+    """Cộng `other` vào `into` (dict lồng nhau, list số cộng theo vị trí, số cộng; khoá min / max lấy nhỏ / lớn nhất)."""
+    for key, value in other.items():
+        if key in ("min", "max") and not isinstance(value, (dict, list)):
+            into[key] = value if key not in into else (min if key == "min" else max)(into[key], value)
+        elif isinstance(value, dict):
+            merge_counts(into.setdefault(key, {}), value)
+        elif isinstance(value, list):
+            current = into.setdefault(key, [])
+            current.extend([0] * (len(value) - len(current)))
+            for i, n in enumerate(value):
+                current[i] += n
+        else:
+            into[key] = into.get(key, 0) + value
+    return into
+
+
+def add_metric(con: sqlite3.Connection, key: tuple, sums: dict, data: dict) -> None:
+    """Cộng một request vào dòng metrics của khoá (trong transaction của người gọi)."""
+    where = " AND ".join(f"{k} = ?" for k in METRIC_KEYS)
+    found = con.execute(f"SELECT data FROM metrics WHERE {where}", key).fetchone()
+    if found is None:
+        con.execute(f"INSERT INTO metrics ({', '.join(METRIC_KEYS + METRIC_SUMS)}, data) "
+                    f"VALUES ({', '.join('?' * (len(METRIC_KEYS) + len(METRIC_SUMS) + 1))})",
+                    (*key, *(sums[k] for k in METRIC_SUMS), json.dumps(data)))
+        return
+    merged = merge_counts(json.loads(found["data"]), data)
+    con.execute(f"UPDATE metrics SET {', '.join(f'{k} = {k} + ?' for k in METRIC_SUMS)}, data = ? WHERE {where}",
+                (*(sums[k] for k in METRIC_SUMS), json.dumps(merged), *key))
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -85,6 +386,7 @@ def connect(path: Path) -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")  # proxy ghi từ nhiều luồng trong lúc admin đọc
     con.execute(SCHEMA)
+    con.execute(METRICS_SCHEMA)
     migrate(con)
     return con
 
@@ -101,19 +403,57 @@ def migrate(con: sqlite3.Connection) -> None:
             for name, kind in ADDED_COLUMNS.items():
                 if name not in have:
                     con.execute(f"ALTER TABLE traces ADD COLUMN {name} {kind}")
-            for row in con.execute("SELECT seq, detail FROM traces").fetchall():
+            fill_metrics = con.execute("SELECT 1 FROM metrics LIMIT 1").fetchone() is None
+            for row in con.execute("SELECT * FROM traces ORDER BY seq").fetchall():
                 detail = json.loads(row["detail"])
                 response = detail.get("response") or {}
                 usage = usage_of(response.get("content_type") or "", response.get("body") or "")
-                con.execute("UPDATE traces SET input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, "
-                            "cache_write_tokens = ?, detections = ? WHERE seq = ?",
-                            (*(usage[k] for k in TOKEN_KEYS),
-                             json.dumps(detection_counts(detail.get("findings") or [])), row["seq"]))
+                spans = detail.get("spans") or [{}]
+                endpoint = (spans[0].get("attributes") or {}).get("endpoint")
+                findings = detail.get("findings") or []
+                version = (detail.get("policy") or {}).get("version")
+                version = version if isinstance(version, int) and not isinstance(version, bool) else None
+                blocked_by = row["blocked_by"] or guess_blocked_by(row["action"], row["blocked"], row["reason"])
+                app = row["client_app"] or app_of_headers((detail.get("request") or {}).get("headers"))
+                values = {**{TOKEN_COLUMNS[k]: usage[k] for k in TOKEN_KEYS},
+                          "detections": json.dumps(detection_counts(findings)),
+                          "endpoint": endpoint if isinstance(endpoint, str) else None,
+                          "policy_version": row["policy_version"] if row["policy_version"] is not None else version,
+                          "blocked_by": blocked_by, "services": tagged(services_of(findings)), "client_app": app}
+                con.execute(f"UPDATE traces SET {', '.join(f'{k} = ?' for k in values)} WHERE seq = ?",
+                            (*values.values(), row["seq"]))
+                if fill_metrics:  # lần đầu có bảng metrics: cộng các trace đang giữ để Monitoring không trống
+                    add_metric(con, *metric_of({**dict(row), **values}, detail))
             con.execute(f"PRAGMA user_version = {VERSION}")
         con.commit()
     except BaseException:
         con.rollback()
         raise
+
+
+class NoTraces(Exception):
+    """Chưa có traces.db (proxy chưa ghi trace nào)."""
+
+
+class OldTraces(Exception):
+    """traces.db của bản cũ, chưa nâng cấp: proxy nâng cấp ở lần ghi trace kế tiếp."""
+
+
+def reader(path: Path) -> sqlite3.Connection:
+    """Kết nối CHỈ ĐỌC cho trang Traces (Admin UI): không tạo file, không sửa / xoá được trace. Thư mục chứa DB vẫn
+    phải ghi được (SQLite WAL cần file -shm)."""
+    if not path.is_file():
+        raise NoTraces(str(path))
+    con = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=5)
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute("PRAGMA query_only = ON")
+        if con.execute("PRAGMA user_version").fetchone()[0] < VERSION:
+            raise OldTraces(str(path))
+    except BaseException:
+        con.close()
+        raise
+    return con
 
 
 def redact_headers(items) -> list[list[str]]:
@@ -244,15 +584,23 @@ def tagged(values) -> str:
 
 
 def record(trace: dict, path: Path | None = None) -> None:
-    """Ghi một trace (dict từ reverse_proxy.Handler.finish_trace) rồi bỏ trace cũ quá KEEP."""
+    """Ghi một trace (dict từ inspection.finish) rồi bỏ trace cũ quá KEEP."""
     if KEEP <= 0:
         return
     findings = trace.get("findings") or []
     entry = trace["entry"]
     usage = trace.get("usage") or no_usage()
+    version = entry.get("policy_version")
+    detail = {k: trace.get(k) for k in ("request", "response", "spans", "findings", "policy", "unscanned_files")}
     row = {
         **{k: entry.get(k) for k in ("ts", "method", "path", "provider", "source", "username", "device_id", "user",
-                                     "department", "model", "conversation_id", "action", "status", "reason")},
+                                     "department", "model", "conversation_id", "action", "status", "reason",
+                                     "endpoint")},
+        "policy_version": version if isinstance(version, int) and not isinstance(version, bool) else None,
+        "blocked_by": entry.get("blocked_by") or "",
+        "services": tagged(services_of(findings)),
+        "client_app": str(entry.get("client_app") or "")[:40],
+        "client_addr": str(entry.get("client_addr") or "")[:64],
         "id": entry["request_id"],
         "duration_ms": trace["duration_ms"],
         "masked": sum(f["count"] for f in findings if f["action"] == "masked"),
@@ -263,19 +611,27 @@ def record(trace: dict, path: Path | None = None) -> None:
         "preview": trace.get("preview") or "",
         **{TOKEN_COLUMNS[key]: usage.get(key) for key in TOKEN_KEYS},
         "detections": json.dumps(detection_counts(findings)),
-        "detail": json.dumps({k: trace.get(k) for k in ("request", "response", "spans", "findings", "policy",
-                                                         "unscanned_files")}, ensure_ascii=False),
+        "detail": json.dumps(detail, ensure_ascii=False),
     }
-    with closing(connect(path or TRACE_DB)) as con, con:
-        con.execute(f"INSERT OR REPLACE INTO traces ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
-                    tuple(row.values()))
-        con.execute("DELETE FROM traces WHERE seq <= (SELECT MAX(seq) FROM traces) - ?", (KEEP,))
+    metric = metric_of(row, detail)
+    with closing(connect(path or TRACE_DB)) as con:
+        con.execute("BEGIN IMMEDIATE")  # metrics: đọc rồi cộng, không để hai luồng cùng chen
+        try:
+            con.execute(f"INSERT OR REPLACE INTO traces ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                        tuple(row.values()))
+            con.execute("DELETE FROM traces WHERE seq <= (SELECT MAX(seq) FROM traces) - ?", (KEEP,))
+            add_metric(con, *metric)  # không bao giờ xoá theo KEEP: số liệu Monitoring giữ tới khi xoá bằng tay
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
 
 
 def summary(row: sqlite3.Row) -> dict:
     out = {k: row[k] for k in row.keys() if k not in ("detail", "seq")}
-    for key in ("blocked", "methods", "labels"):
+    for key in ("blocked", "methods", "labels", "services"):
         out[key] = [v for v in (row[key] or "").split(",") if v]
+    out["result"] = result_of(row["action"], row["masked"])
     return out
 
 
@@ -290,21 +646,29 @@ def instant(value: str) -> datetime:
     return stamp.astimezone(timezone.utc)
 
 
-def filters(params: dict, now: datetime) -> tuple[list[str], list, tuple[datetime | None, datetime | None]]:
+def filters(params: dict, now: datetime, full: bool = True) -> tuple[list[str], list, tuple[datetime | None,
+                                                                                             datetime | None]]:
     """Điều kiện WHERE dùng chung cho bảng và biểu đồ (bộ lọc áp cho mọi thứ bên dưới nó), kèm khung thời gian
-    (start, end) cho trục biểu đồ: None = lấy theo trace đầu / cuối của tập đã lọc."""
+    (start, end) cho trục biểu đồ: None = lấy theo trace đầu / cuối của tập đã lọc.
+    full=False (người chỉ được xem số liệu): q chỉ tìm id, path, model, endpoint; không tìm trong nội dung."""
     where, args = [], []
     if q := params.get("q", "").strip():
         like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         # deep=1: tìm cả trong toàn bộ nội dung đã lưu (body request / response đã che, tool, header đã ẩn key).
-        columns = ("id", "username", "user", "device_id", "conversation_id", "path", "model", "preview", "reason")
+        columns = ("id", "username", "user", "device_id", "conversation_id", "path", "model", "preview", "reason",
+                   "endpoint", "client_addr", "client_app")
         columns += ("detail",) if params.get("deep") == "1" else ()
+        if not full:
+            columns = ("id", "path", "model", "endpoint", "client_app")
         where.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in columns) + ")")
         args += [like] * len(columns)
-    for key in ("action", "department", "source", "provider", "path", "model"):
+    for key in ("action", "department", "source", "provider", "path", "model", "endpoint"):
         if value := params.get(key):
             where.append(f"{key} = ?")
             args.append(value)
+    if value := params.get("host"):
+        where.append("path LIKE ? ESCAPE '\\'")
+        args.append(value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%")
     if value := params.get("conversation"):
         where.append("conversation_id = ?")
         args.append(value)
@@ -314,6 +678,26 @@ def filters(params: dict, now: datetime) -> tuple[list[str], list, tuple[datetim
     if value := params.get("label"):
         where.append("labels LIKE ?")
         args.append(f"%,{value},%")
+    for key, column in (("blocked_by", "blocked_by"), ("app", "client_app"), ("client", "client_addr")):
+        if value := params.get(key):
+            where.append(f"{column} = ?")
+            args.append(value)
+    if value := params.get("service"):
+        where.append("services LIKE ?")
+        args.append(f"%,{value},%")
+    if value := params.get("version"):
+        where.append("policy_version = ?")
+        args.append(int(value))
+    result = params.get("result")
+    if result == "blocked":
+        where.append("action = 'rejected'")
+    elif result == "failed":
+        where.append("action IN ('cancelled', 'upstream_error')")
+    elif result in ("filtered", "passed"):
+        where.append("action NOT IN ('rejected', 'cancelled', 'upstream_error') AND masked " +
+                     ("> 0" if result == "filtered" else "= 0"))
+    elif result:
+        raise ValueError("result lạ")
     outcome = params.get("outcome")
     if outcome == "masked":
         where.append("masked > 0")
@@ -448,27 +832,34 @@ def clause(conditions) -> str:
 
 
 def facets(con) -> dict:
-    rows = con.execute("SELECT DISTINCT department, labels, model FROM traces").fetchall()
+    rows = con.execute("SELECT DISTINCT department, labels, model, path, endpoint, policy_version, client_app, "
+                       "client_addr FROM traces").fetchall()
     return {
+        "versions": sorted({r["policy_version"] for r in rows if r["policy_version"] is not None}, reverse=True),
+        "apps": sorted({r["client_app"] for r in rows if r["client_app"]}),
+        "addrs": sorted({r["client_addr"] for r in rows if r["client_addr"]}),
+        "services": list(SERVICES), "results": list(RESULTS), "blocked_by": list(BLOCKED_BY),
         "departments": sorted({r["department"] for r in rows if r["department"]}),
         "labels": sorted({v for r in rows for v in (r["labels"] or "").split(",") if v}),
         "models": sorted({r["model"] for r in rows if r["model"]}),
+        "hosts": sorted({r["path"].split("/", 1)[0] for r in rows if r["path"] and not r["path"].startswith("/")}),
+        "endpoints": sorted({r["endpoint"] for r in rows if r["endpoint"]}),
         "methods": list(METHODS), "actions": list(ACTIONS), "ranges": list(RANGES),
     }
 
 
-def search(params: dict, path: Path | None = None, now: datetime | None = None) -> dict:
+def search(params: dict, path: Path | None = None, now: datetime | None = None, full: bool = True) -> dict:
     """Danh sách trace mới nhất trước, lọc theo params (q [+ deep=1], action, method, label, department,
     source, provider, path, model, outcome = masked / blocked / clean, range = 1h / 24h / 7d / 30d hoặc from / to),
-    phân trang bằng cursor; kèm số liệu biểu đồ (analytics) trên cùng tập đã lọc."""
+    phân trang bằng cursor; kèm số liệu biểu đồ (analytics) trên cùng tập đã lọc. Chỉ đọc (reader)."""
     now = now or datetime.now(timezone.utc)
-    where, args, window = filters(params, now)
+    where, args, window = filters(params, now, full)
     page_where, page_args = list(where), list(args)
     if cursor := params.get("cursor"):
         page_where.append("seq < ?")
         page_args.append(int(cursor))
     limit = min(max(int(params.get("limit") or 50), 1), 200)
-    with closing(connect(path or TRACE_DB)) as con:
+    with closing(reader(path or TRACE_DB)) as con:
         rows = con.execute(f"SELECT seq, {SUMMARY} FROM traces{clause(page_where)} ORDER BY seq DESC LIMIT ?",
                            (*page_args, limit + 1)).fetchall()
         stats = None
@@ -498,7 +889,7 @@ def sessions(params: dict, path: Path | None = None, now: datetime | None = None
     mỗi phiên kèm danh sách request theo thứ tự thời gian. Bộ lọc giống search (áp trước khi gom)."""
     now = now or datetime.now(timezone.utc)
     where, args, _ = filters(params, now)
-    with closing(connect(path or TRACE_DB)) as con:
+    with closing(reader(path or TRACE_DB)) as con:
         rows = con.execute(f"SELECT {SUMMARY} FROM traces{clause(where)} ORDER BY seq", args).fetchall()
         found = facets(con)
     open_sessions, done = {}, []
@@ -540,7 +931,7 @@ def sessions(params: dict, path: Path | None = None, now: datetime | None = None
 def get(trace_id: str, path: Path | None = None) -> dict | None:
     """Một trace đầy đủ, kèm previous_id / next_id: request trước / sau của cùng hội thoại (web) hoặc
     cùng người gửi (laptop) tới cùng path (để so sánh hai request liên tiếp như diff của claude-tap)."""
-    with closing(connect(path or TRACE_DB)) as con:
+    with closing(reader(path or TRACE_DB)) as con:
         row = con.execute(f"SELECT seq, {SUMMARY}, detail FROM traces WHERE id = ?", (trace_id,)).fetchone()
         if row is None:
             return None
@@ -551,7 +942,14 @@ def get(trace_id: str, path: Path | None = None) -> dict | None:
             f"SELECT id FROM traces WHERE seq {op} ? AND {same[0]} ORDER BY seq {order} LIMIT 1",
             (row["seq"], *same[1])).fetchone()
         previous, following = neighbour("<", "DESC"), neighbour(">", "ASC")
-    return {**summary(row), **json.loads(row["detail"]),
+    detail = json.loads(row["detail"])
+    out = summary(row)
+    flow = flow_of({**dict(row), "blocked": row["blocked"]}, detail)
+    for finding in detail.get("findings") or []:
+        finding["service"] = service_of(finding)
+        finding["sources"] = sorted(sources_of(finding))
+        finding["layer"] = layer_of(finding)
+    return {**out, **detail, "result": result_of(row["action"], row["masked"]), "flow": flow,
             "previous_id": previous["id"] if previous else None, "next_id": following["id"] if following else None}
 
 
@@ -559,8 +957,203 @@ def export(params: dict, path: Path | None = None, now: datetime | None = None) 
     """Trace đầy đủ (mới nhất trước, tối đa EXPORT_MAX) theo cùng bộ lọc, để tải về dạng JSONL."""
     now = now or datetime.now(timezone.utc)
     where, args, _ = filters(params, now)
-    with closing(connect(path or TRACE_DB)) as con:
+    with closing(reader(path or TRACE_DB)) as con:
         rows = con.execute(f"SELECT seq, {SUMMARY}, detail FROM traces{clause(where)} ORDER BY seq DESC LIMIT ?",
                            (*args, EXPORT_MAX + 1)).fetchall()
     return {"traces": [{**summary(r), **json.loads(r["detail"])} for r in rows[:EXPORT_MAX]],
             "truncated": len(rows) > EXPORT_MAX, "limit": EXPORT_MAX}
+
+
+# --- Monitoring: đọc bảng metrics (chỉ đọc) ---------------------------------------------------------------------------
+MONITOR_RANGES = {"24h": timedelta(days=1), "7d": timedelta(days=7), "30d": timedelta(days=30),
+                  "90d": timedelta(days=90)}
+MONITOR_FILTERS = (("version", "policy_version"), ("endpoint", "endpoint"), ("app", "client_app"), ("model", "model"),
+                   ("result", "result"), ("blocked_by", "blocked_by"))
+MAX_COMPARE = 4
+
+
+def hour_floor(stamp: datetime) -> str:
+    return stamp.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+
+
+def metric_filters(params: dict, now: datetime, skip=()) -> tuple[list[str], list, tuple]:
+    """WHERE cho bảng metrics: version, endpoint, app, model, result, blocked_by; khoảng thời gian range (24h / 7d /
+    30d / 90d / all, mặc định 7d) hoặc from / to (ISO 8601 có múi giờ). Đơn vị là giờ."""
+    where, args = [], []
+    for key, column in MONITOR_FILTERS:
+        if key in skip or not (value := params.get(key)):
+            continue
+        where.append(f"{column} = ?")
+        args.append(int(value) if key == "version" else value)
+    since = instant(params["from"]) if params.get("from") else None
+    until = instant(params["to"]) if params.get("to") else None
+    if since and until and since > until:
+        raise ValueError("from sau to")
+    if since is None and until is None:
+        span = params.get("range") or "7d"
+        if span != "all":
+            if span not in MONITOR_RANGES:
+                raise ValueError("range lạ")
+            since, until = now - MONITOR_RANGES[span], now
+    if since:
+        where.append("hour >= ?")
+        args.append(hour_floor(since))
+    if until:
+        where.append("hour <= ?")
+        args.append(until.isoformat(timespec="seconds"))
+    return where, args, (since, until)
+
+
+def percentile(hist: list[int], p: float, low_at: float | None = None, high_at: float | None = None) -> float | None:
+    """Ước lượng phân vị từ histogram LATENCY_BOUNDS (nội suy tuyến tính trong ô), kẹp trong [min, max] đã gặp."""
+    total = sum(hist)
+    if not total:
+        return None
+    target, seen, value = p * total, 0, float(LATENCY_BOUNDS[-1])
+    for i, count in enumerate(hist):
+        if count and seen + count >= target:
+            low = LATENCY_BOUNDS[i - 1] if i else 0
+            value = low + (LATENCY_BOUNDS[i] - low) * (target - seen) / count
+            break
+        seen += count
+    if low_at is not None:
+        value = max(value, low_at)
+    if high_at is not None:
+        value = min(value, high_at)
+    return round(value, 1)
+
+
+def latency_of(entry: dict) -> dict:
+    hist = entry.get("hist") or []
+    n = entry.get("n") or 0
+    bounds = (entry.get("min"), entry.get("max"))
+    return {"n": n, "avg": round(entry.get("sum", 0) / n, 1) if n else None,
+            "min": bounds[0], "max": bounds[1], "p50": percentile(hist, .5, *bounds),
+            "p95": percentile(hist, .95, *bounds), "p99": percentile(hist, .99, *bounds)}
+
+
+def aggregate(rows) -> dict:
+    """Số liệu của một tập dòng metrics: tổng, theo kết quả, chặn bởi, service, nhãn, rule, độ trễ từng bước, luồng,
+    model, NER / vision. Không có chữ của body."""
+    totals = dict.fromkeys(METRIC_SUMS, 0)
+    results, blocked_by, apps, endpoints, models_used = Counter(), Counter(), Counter(), Counter(), Counter()
+    data: dict = {}
+    first = last = None
+    for row in rows:
+        for key in METRIC_SUMS:
+            totals[key] += row[key] or 0
+        results[row["result"]] += row["requests"]
+        if row["blocked_by"]:
+            blocked_by[row["blocked_by"]] += row["requests"]
+        apps[row["client_app"] or "other"] += row["requests"]
+        endpoints[row["endpoint"] or ""] += row["requests"]
+        if row["model"]:
+            models_used[row["model"]] += row["requests"]
+        merge_counts(data, json.loads(row["data"] or "{}"))
+        first = min(first or row["hour"], row["hour"])
+        last = max(last or row["hour"], row["hour"])
+    labels = []
+    for key, count in (data.get("labels") or {}).items():
+        service, label, action = (key.split(":", 2) + ["", ""])[:3]
+        labels.append({"service": service, "label": label, "action": action, "count": count})
+    rules = []
+    for key, count in (data.get("rules") or {}).items():
+        service, label, rule = (key.split(":", 2) + ["", ""])[:3]
+        rules.append({"service": service, "label": label, "rule": rule or None, "count": count})
+    latency = {step: latency_of(entry) for step, entry in (data.get("latency") or {}).items() if step in STEPS}
+    return {
+        "totals": totals, "first_hour": first, "last_hour": last,
+        "results": {r: results.get(r, 0) for r in RESULTS}, "blocked_by": dict(blocked_by.most_common()),
+        "services": {s: (data.get("services") or {}).get(s, 0) for s in SERVICES},
+        "service_requests": {s: (data.get("service_requests") or {}).get(s, 0) for s in SERVICES},
+        "labels": sorted(labels, key=lambda x: -x["count"]), "rules": sorted(rules, key=lambda x: -x["count"]),
+        "latency": {step: latency[step] for step in STEPS if step in latency},
+        "edges": data.get("edges") or {}, "nodes": data.get("nodes") or {}, "models": data.get("models") or {},
+        "ner": data.get("ner") or {}, "vision": data.get("vision") or {}, "images": data.get("images") or {},
+        "apps": dict(apps.most_common()), "endpoints": dict(endpoints.most_common()),
+        "request_models": dict(models_used.most_common(TOP_GROUPS)),
+    }
+
+
+def metric_timeline(rows, window: tuple) -> dict | None:
+    """Theo thời gian (ô >= 1 giờ): số request theo kết quả, giá trị đã che, token, độ trễ p95 của tổng và inspector."""
+    if not rows:
+        return None
+    hours = [datetime.fromisoformat(row["hour"]) for row in rows]
+    start = (window[0] or min(hours)).timestamp()
+    end = (window[1] or max(hours)).timestamp()
+    step = next((s for s in BUCKETS if s >= 3600 and (end - start) / s <= MAX_BUCKETS), BUCKETS[-1])
+    first = int(start // step) * step
+    size = int(end // step) - int(start // step) + 1
+    buckets = [{"t": (first + i * step) * 1000, **dict.fromkeys(RESULTS, 0), "masked": 0, "input_tokens": 0,
+                "output_tokens": 0, "_lat": {}} for i in range(size)]
+    for row, stamp in zip(rows, hours):
+        bucket = buckets[min(max(int(stamp.timestamp() // step) - first // step, 0), size - 1)]
+        bucket[row["result"]] += row["requests"]
+        for key in ("masked", "input_tokens", "output_tokens"):
+            bucket[key] += row[key] or 0
+        latency = (json.loads(row["data"] or "{}").get("latency") or {})
+        merge_counts(bucket["_lat"], {k: v for k, v in latency.items() if k in ("total", "inspect")})
+    for bucket in buckets:
+        lat = bucket.pop("_lat")
+        for name in ("total", "inspect"):
+            entry = lat.get(name) or {}
+            bucket[f"p95_{name}"] = percentile(entry.get("hist") or [], .95, entry.get("min"), entry.get("max"))
+    return {"bucket_seconds": step, "buckets": buckets}
+
+
+def compact(version: int, rows) -> dict:
+    """Một dòng của bảng Version (Monitoring): số liệu chính của version trong khoảng đã chọn."""
+    agg = aggregate(rows)
+    total = agg["totals"]["requests"] or 1
+    return {"version": version, "requests": agg["totals"]["requests"], "first_hour": agg["first_hour"],
+            "last_hour": agg["last_hour"], "results": agg["results"],
+            "rates": {r: round(agg["results"][r] / total, 4) for r in RESULTS},
+            "masked": agg["totals"]["masked"], "services": agg["services"],
+            "latency": {step: agg["latency"].get(step) for step in ("total", "inspect", "ner", "ocr", "vlm")},
+            "tokens": {"input": agg["totals"]["input_tokens"], "output": agg["totals"]["output_tokens"]},
+            "models": agg["models"]}
+
+
+def metric_facets(con) -> dict:
+    rows = con.execute("SELECT DISTINCT policy_version, endpoint, client_app, model FROM metrics").fetchall()
+    return {"versions": sorted({r["policy_version"] for r in rows}, reverse=True),
+            "endpoints": sorted({r["endpoint"] for r in rows if r["endpoint"]}),
+            "apps": sorted({r["client_app"] for r in rows if r["client_app"]}),
+            "models": sorted({r["model"] for r in rows if r["model"]}),
+            "results": list(RESULTS), "blocked_by": list(BLOCKED_BY), "services": list(SERVICES),
+            "steps": list(STEPS), "ranges": [*MONITOR_RANGES, "all"], "latency_bounds": list(LATENCY_BOUNDS)}
+
+
+def monitoring(params: dict, path: Path | None = None, now: datetime | None = None) -> dict:
+    """Trang Monitoring: tổng quan (aggregate) + theo thời gian trên tập đã lọc, và bảng theo version (cùng bộ lọc trừ
+    version). Chỉ đọc."""
+    now = now or datetime.now(timezone.utc)
+    where, args, window = metric_filters(params, now)
+    all_where, all_args, _ = metric_filters(params, now, skip=("version",))
+    with closing(reader(path or TRACE_DB)) as con:
+        rows = con.execute(f"SELECT * FROM metrics{clause(where)} ORDER BY hour", args).fetchall()
+        every = con.execute(f"SELECT * FROM metrics{clause(all_where)} ORDER BY hour", all_args).fetchall()
+        found = metric_facets(con)
+    by_version = defaultdict(list)
+    for row in every:
+        by_version[row["policy_version"]].append(row)
+    return {"overview": aggregate(rows), "timeline": metric_timeline(rows, window),
+            "versions": [compact(v, by_version[v]) for v in sorted(by_version, reverse=True)],
+            "facets": found, "window": [w.isoformat(timespec="seconds") if w else None for w in window]}
+
+
+def compare(versions: list[int], params: dict, path: Path | None = None, now: datetime | None = None) -> dict:
+    """So sánh 2–MAX_COMPARE version (kiểu so sánh run của MLflow): số liệu đầy đủ và theo thời gian của từng version,
+    cùng bộ lọc (trừ version) và khoảng thời gian."""
+    if not 1 <= len(versions) <= MAX_COMPARE:
+        raise ValueError("chọn 1–4 version")
+    now = now or datetime.now(timezone.utc)
+    where, args, window = metric_filters(params, now, skip=("version",))
+    out = []
+    with closing(reader(path or TRACE_DB)) as con:
+        for version in versions:
+            rows = con.execute(f"SELECT * FROM metrics{clause(where + ['policy_version = ?'])} ORDER BY hour",
+                               (*args, version)).fetchall()
+            out.append({"version": version, **aggregate(rows), "timeline": metric_timeline(rows, window)})
+    return {"versions": out, "window": [w.isoformat(timespec="seconds") if w else None for w in window]}

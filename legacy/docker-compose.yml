@@ -1,0 +1,354 @@
+# Môi trường cách ly để thử hệ thống. Ba phần khởi tạo riêng: proxy + firewall (network/), backend (backend/),
+# frontend (frontend/), cộng init chạy 1 lần và 11 laptop giả lập.
+#
+#   docker compose run --rm init          # 1 lần: dựng database Postgres + role, ghi dữ liệu khách hàng (schema company,
+#                                         # kèm CSV export cho laptop) và tài khoản nếu chưa có,
+#                                         # cấp device token, service token web
+#   docker compose up -d                  # postgres + proxy + backend + frontend; mở http://127.0.0.1:3000
+#   docker compose up -d proxy            # chỉ proxy (key tổ chức trong network/.env, thiếu key -> DRY-RUN)
+#   docker compose run --rm hr2           # laptop của hr2 (LT-HR-02); có đủ hr1..hr2, it1..it5, sales1..sales4
+#   docker compose run --rm it3 --provider anthropic    # mặc định là OpenAI
+#   docker compose run --rm --entrypoint python hr1 client/check_isolation.py
+#   docker compose logs -f firewall       # trang nào được mở / bị chặn; log ở network/logs/firewall.jsonl
+#
+# Mạng:
+#   office (internal, không có internet): firewall, backend, các laptop. Laptop không thấy proxy: mọi request
+#     (gọi AI lẫn ra web) đi qua firewall trước. Firewall xét đích theo network/firewall/rules.json: proxy:8080
+#     là đích nội bộ được phép (internal), AI ngoài và gọi thẳng api.anthropic.com / api.openai.com bị chặn;
+#     qua được firewall thì proxy mới xét prompt.
+#   ai (internal): firewall, backend -> proxy. Backend gọi proxy trực tiếp (không có HTTP_PROXY).
+#   egress: proxy (ra Anthropic / OpenAI, chỉ proxy giữ key tổ chức) và firewall (ra web cho laptop).
+#   web (internal): frontend <-> backend. Backend không có đường ra internet nào.
+#   public: chỉ frontend, để mở cổng cho trình duyệt trên host. Frontend chỉ phục vụ file tĩnh,
+#   không giữ token / key nào và không thấy proxy.
+#   db (internal): postgres <-> init, proxy, backend. Laptop không thấy database. Mỗi service một role
+#     (db/setup.py): backend sở hữu accounts + chat + company, proxy sở hữu policy và chỉ đọc accounts + company.
+#     Laptop chỉ có bản export CSV của company (backend/data/*.csv) cho /sql, /csv.
+# Laptop xác thực với proxy bằng device token (mỗi máy chỉ mount token của chính nó); backend bằng
+# service token kèm tài khoản đã đăng nhập. Proxy lấy phòng ban từ device / accounts.users, ghi audit log.
+name: pii-detection
+
+x-backend: &backend
+  build: ./backend
+  image: pii-detection-backend:local
+
+x-data-ro: &data_ro ./backend/data:/app/data:ro  # CSV export của schema company, cho /sql, /csv
+
+x-client: &client
+  <<: *backend
+  profiles: ["clients"]
+  environment:
+    DEVICE_TOKEN_FILE: /run/secrets/device_token
+    # Mọi request ra ngoài máy đi qua firewall, kể cả gọi AI tới proxy (proxy không có trong NO_PROXY,
+    # laptop cũng không cùng mạng với proxy). Firewall cho tới proxy:8080 theo luật internal.
+    HTTP_PROXY: &firewall_url http://firewall:3128
+    HTTPS_PROXY: *firewall_url
+    http_proxy: *firewall_url
+    https_proxy: *firewall_url
+    NO_PROXY: &no_proxy backend,localhost,127.0.0.1
+    no_proxy: *no_proxy
+  networks: [office]
+  stdin_open: true
+  tty: true
+  depends_on:
+    proxy:
+      condition: service_healthy
+    firewall:
+      condition: service_healthy
+
+services:
+  # Mật khẩu superuser của postgres (db/secrets/admin_password), tạo nếu chưa có rồi thoát. Không mạng.
+  db-secrets:
+    <<: *backend
+    command: ["python", "db/setup.py", "admin-password"]
+    network_mode: none
+    volumes:
+      - ./db/setup.py:/app/db/setup.py:ro
+      - ./db/secrets:/app/db/secrets
+
+  # Tài khoản web (accounts), lịch sử chat (chat, câu hỏi gốc chưa che) và kho policy (policy).
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_admin
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - type: bind
+        source: ./db/secrets/admin_password
+        target: /run/secrets/pg_admin
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [db]
+    depends_on:
+      db-secrets:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]  # TCP: server tạm lúc khởi tạo chỉ nghe socket
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  init:
+    <<: *backend
+    profiles: ["setup"]
+    # Dựng database + role (giữ mật khẩu đã có), ghi chuỗi kết nối của từng service; seed schema company (+ CSV export
+    # vào backend/data) và tài khoản nếu còn trống (--if-empty), cấp token.
+    command:
+      - sh
+      - -c
+      - >-
+        python db/setup.py --admin-url postgresql://postgres@postgres/postgres
+        --admin-password-file db/secrets/admin_password --host postgres
+        --backend-url-file secrets/database.url --proxy-url-file /run/proxy-secrets/database.url
+        && python data/seed.py --if-empty && python mdm/enroll.py
+    networks: [db]  # chỉ thấy postgres, không có internet
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./backend/data:/app/data
+      - ./backend/mdm:/app/mdm
+      - ./backend/secrets:/app/secrets
+      - ./network/secrets:/run/proxy-secrets
+      - ./db/setup.py:/app/db/setup.py:ro
+      - ./db/secrets:/app/db/secrets:ro
+
+  proxy:
+    build: ./network
+    image: pii-detection-proxy:local
+    env_file:
+      - path: ./network/.env
+        required: false
+    environment:
+      PROXY_HOST: 0.0.0.0
+      PROXY_PORT: "8080"
+      PROXY_DATA_DIR: /srv/data
+      PROXY_DEVICES_FILE: /srv/mdm/devices.json
+      PROXY_NER_URL: http://ner:8090  # NER lỗi / không trả lời -> proxy chặn request (fail closed)
+      # OCR / VLM lỗi -> ảnh chưa kết luận, allow_unscanned_files của phòng ban quyết định (không coi là ảnh sạch)
+      PROXY_VISION_URL: http://vision:8091
+    volumes:
+      - ./backend/data:/srv/data:ro  # catalog.json (cột nào nhạy cảm); bản ghi đọc từ Postgres (schema company)
+      - ./network/logs:/app/logs
+      # Kho policy masking có version nằm trong Postgres (schema policy): đổi version kích hoạt là có hiệu lực.
+      # Kho trống -> proxy import policy.json + rules/ (2 mount dưới) thành v1. Tạo / kích hoạt version mới:
+      #   docker compose exec proxy python proxy/policy_store.py import --author <tên> --activate
+      - type: bind  # chuỗi kết nối của role dept_proxy (init ghi)
+        source: ./network/secrets/database.url
+        target: /app/secrets/database.url
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./network/proxy/policy.json:/app/proxy/policy.json:ro  # nguồn để import, proxy không đọc trực tiếp
+      - ./network/proxy/rules:/app/proxy/rules:ro  # nguồn để import (regex / tên / dictionary)
+      - ./network/proxy/models.json:/app/proxy/models.json:ro  # danh sách model của web, sửa là có hiệu lực
+      - type: bind  # chỉ inventory (hash), không có token gốc
+        source: ./backend/mdm/devices.json
+        target: /srv/mdm/devices.json
+        read_only: true
+        bind:
+          create_host_path: false  # chưa chạy init -> báo lỗi thay vì tạo thư mục rỗng
+    ports:
+      - "127.0.0.1:8080:8080"  # để gọi thử từ máy host
+    networks: [egress, ai, ner, vision, db]  # không ở office: laptop chỉ tới được qua firewall
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ner:
+        condition: service_healthy
+      vision:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8080/', method='HEAD'), timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  ner:  # nhận chữ CHƯA che: chỉ proxy thấy được service này, và nó không ra được internet
+    build: ./network/ner
+    image: pii-detection-ner:local
+    environment:
+      NER_HOST: 0.0.0.0
+      NER_PORT: "8090"
+    networks: [ner]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u, json; assert json.load(u.urlopen('http://127.0.0.1:8090/healthz', timeout=2))['ready']"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 120s  # nạp model mất vài chục giây
+
+  vision:  # nhận ảnh CHƯA quét: chỉ proxy thấy được service này, và nó không ra được internet
+    build: ./network/vision
+    image: pii-detection-vision:local
+    environment:
+      VISION_HOST: 0.0.0.0
+      VISION_PORT: "8091"
+    networks: [vision]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u, json; assert json.load(u.urlopen('http://127.0.0.1:8091/healthz', timeout=2))['ready']"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 300s  # nạp PaddleOCR + Qwen3.5-2B (khoảng 4,5 GB) trên CPU
+
+  # Cửa duy nhất của laptop: egress proxy chặn theo tên miền (network/firewall/forward_proxy.py), cả web lẫn gọi AI
+  # (tới proxy qua luật internal). Không giữ key hay token nào. Sửa network/firewall/rules.json là có hiệu lực
+  # ở kết nối kế tiếp.
+  firewall:
+    build: ./network
+    image: pii-detection-proxy:local  # cùng image với proxy, chỉ khác command
+    command: ["python", "firewall/forward_proxy.py"]
+    environment:
+      FIREWALL_HOST: 0.0.0.0
+      FIREWALL_PORT: "3128"
+    volumes:
+      - ./network/firewall/rules.json:/app/firewall/rules.json:ro
+      - ./network/logs:/app/logs
+    networks: [egress, office, ai]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:3128/healthz', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  backend:
+    <<: *backend
+    command: ["python", "-m", "web.app"]
+    environment:
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: "8000"
+      PROXY_URL: http://proxy:8080
+      WEB_SERVICE_TOKEN_FILE: /run/secrets/web_token
+      WEB_TRUST_FORWARDED: "1"
+      WEB_CHAT_RETENTION_DAYS: ${WEB_CHAT_RETENTION_DAYS:-0}  # 0 = giữ lịch sử chat mãi
+    volumes:
+      # Khoá ký phiên đăng nhập (backend tự tạo lần đầu, quyền 600) + chuỗi kết nối Postgres của role dept_backend
+      # (init ghi): chỉ backend thấy. Tài khoản và lịch sử chat nằm trong Postgres, không mount data/ hay history/.
+      - ./backend/secrets:/app/secrets
+      - type: bind
+        source: ./backend/mdm/tokens/web.token
+        target: /run/secrets/web_token
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [office, ai, web, db]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      proxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  frontend:
+    build: ./frontend
+    image: pii-detection-frontend:local
+    ports:
+      - "127.0.0.1:3000:80"
+    networks: [public, web]
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  # Mỗi người một laptop, tên service = tài khoản trong accounts.users. Token cài sẵn đúng máy đó.
+  hr1:  # Nguyễn Thu Hà, phòng HR
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-HR-01", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-HR-01.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  hr2:  # Trần Minh Thư, phòng HR
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-HR-02", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-HR-02.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  it1:  # Lê Quốc Huy, phòng IT
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-IT-01", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-IT-01.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  it2:  # Phạm Đức Long, phòng IT
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-IT-02", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-IT-02.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  it3:  # Võ Thanh Tùng, phòng IT
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-IT-03", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-IT-03.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  it4:  # Đặng Ngọc Mai, phòng IT
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-IT-04", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-IT-04.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  it5:  # Bùi Gia Bảo, phòng IT
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-IT-05", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-IT-05.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  sales1:  # Hoàng Anh Khoa, phòng Sale
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-SALE-01", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-SALE-01.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  sales2:  # Đỗ Phương Linh, phòng Sale
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-SALE-02", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-SALE-02.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  sales3:  # Ngô Văn Tài, phòng Sale
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-SALE-03", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-SALE-03.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+  sales4:  # Vũ Hải Yến, phòng Sale
+    <<: *client
+    entrypoint: ["python", "client/chat.py", "--device", "LT-SALE-04", "--proxy", "http://proxy:8080"]
+    volumes:
+      - *data_ro
+      - {type: bind, source: ./backend/mdm/tokens/LT-SALE-04.token, target: /run/secrets/device_token, read_only: true, bind: {create_host_path: false}}
+
+networks:
+  egress: {}  # chỉ proxy và firewall
+  office:
+    internal: true  # không có internet; laptop, firewall, backend
+  ai:
+    internal: true  # firewall, backend -> proxy
+  web:
+    internal: true  # frontend <-> backend
+  public: {}  # chỉ frontend, để publish cổng 3000
+  ner:
+    internal: true  # proxy <-> service NER
+  vision:
+    internal: true  # proxy <-> service OCR / VLM
+  db:
+    internal: true  # postgres <-> init, proxy, backend
+
+volumes:
+  pgdata: {}  # dữ liệu Postgres; docker compose down -v là mất tài khoản, lịch sử chat và kho policy

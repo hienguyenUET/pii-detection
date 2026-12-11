@@ -1,0 +1,58 @@
+%% Luồng một request qua proxy tầng mạng (network/proxy/interceptor.py :8080 → inspector.py :8092 → pipeline.py).
+%% Mọi nhánh lỗi đều chặn (fail closed): không gửi gì đi. Phần trong khung "Inspector" chạy ở process inspector. Lỗi trả JSON theo kiểu API của endpoint (anthropic / openai).
+%% NER: ner.mmd · ảnh: vision.mmd · kho policy / trace: database.mmd
+flowchart TB
+    IN["Client: CONNECT host:443"] --> CONN{"Hỏi được inspector danh sách host<br/>(GET /v1/hosts, cache 2 giây)?"}
+    PG[("policy_versions<br/>version đang active")] --> HOSTS["Inspector: hosts của bảng endpoint"] --> CONN
+    CONN -->|"không"| E503C["503: từ chối CONNECT, không giải mã, không tunnel"]
+    CONN -->|"có"| TLS{"SNI / host CONNECT<br/>trong hosts của bảng?"}
+    TLS -->|"không"| TUNNEL["Tunnel TCP nguyên vẹn<br/>proxy không đọc, không ghi gì"]
+    TLS -->|"có (hoặc lỗi khi xét)"| DECRYPT["Giải mã bằng CA của proxy"]
+
+    DECRYPT --> SIZE{"Body ≤ PROXY_MAX_BODY_BYTES<br/>và giải nén được?"}
+    SIZE -->|"không"| E413["413 / 400"]
+    SIZE -->|"có"| HOSTH{"Host header khớp host kết nối?"}
+    HOSTH -->|"không"| E421["421"]
+    HOSTH -->|"có"| CALL{"POST /v1/inspect (1 lần):<br/>inspector trả lời đúng định dạng?"}
+    CALL -->|"tắt / timeout / HTTP lỗi / sai định dạng<br/>/ URL không nội bộ / mask mà thiếu body đã che"| E503I["503: không kiểm tra được dữ liệu"]
+    CALL -->|"có"| SNAP
+    subgraph Inspector["Inspector :8092 (không ra internet)"]
+    SNAP{"Một snapshot policy cho cả request"}
+    SNAP -->|"kho lỗi / không có bảng endpoint"| E503["503 api_error"]
+    SNAP -->|"ok"| WS{"WebSocket?"}
+    WS -->|"có, không có dòng pass"| E403W["403"]
+    WS -->|"có dòng pass"| PASS
+    WS -->|"không"| MATCH{"Dòng endpoint đầu tiên khớp<br/>(host, method, path regex)"}
+    MATCH -->|"không khớp, không body"| PASS["Gửi nguyên văn"]
+    MATCH -->|"không khớp, có body"| UNKNOWN{"unknown của host"}
+    UNKNOWN -->|"block (mặc định)"| E403U["403: endpoint chưa cấu hình<br/>(hiện ở Admin UI > Đã gặp)"]
+    UNKNOWN -->|"pass"| PASS
+    MATCH -->|"block"| E403B["403"]
+    MATCH -->|"pass"| PASS
+    MATCH -->|"mask"| JSON{"Body là JSON object<br/>và parser nhận path?"}
+    JSON -->|"không"| E400["400 / 403"]
+    JSON -->|"có"| MASK["Che các trường của parser: dictionary (CSV + dictionary.json)<br/>→ regex → NER → ứng viên tên<br/>cùng giá trị → cùng placeholder"]
+    CSV[("data/catalog.json + CSV")] --> MASK
+    MASK -->|"lỗi detection / NER"| E500B["500 api_error"]
+    MASK --> BLOCKL{"Có nhãn trong block_labels?"}
+    BLOCKL -->|"có"| E403C["403"]
+    BLOCKL -->|"không"| IMG{"Có ảnh base64 và đã bật vision?"}
+    IMG -->|"có"| SCAN["Quét ảnh (vision.mmd):<br/>resize theo models.json → OCR / VLM →<br/>dictionary / regex / tên (không NER) → che → kiểm tra lại"]
+    SCAN -->|"models.json lỗi / lỗi detector"| E500C["500 api_error"]
+    SCAN -->|"nhãn cấm / không xác định vị trí để che"| E403D["403"]
+    SCAN --> FILES
+    IMG -->|"không"| FILES{"Còn tệp chưa quét (PDF, URL, file id,<br/>ảnh chưa kết luận)?"}
+    FILES -->|"có và allow_unscanned_files ≠ true"| E403E["403"]
+    end
+    FILES -->|"không / được phép"| FORWARD["Proxy gửi body đã che (mã hoá lại theo content-encoding)<br/>header + credential người dùng giữ nguyên"]
+
+    PASS --> UP
+    FORWARD --> UP["Provider"]
+    UP --> RESPONSE["Phản hồi stream thẳng về client (không đệm);<br/>endpoint mask: giữ phần đầu / đuôi cho trace + token"]
+    UP -->|"không kết nối được / client ngắt"| ERR["upstream_error 502 / cancelled 499"]
+
+    E503I & E503 & E413 & E421 & E403W & E403U & E403B & E400 & E500B & E403C & E500C & E403D & E403E --> REJECT["rejected: không gửi đi"]
+    RESPONSE --> AUDIT
+    ERR --> AUDIT
+    REJECT --> AUDIT["Request có body hoặc bị chặn → audit.jsonl + traces.db:<br/>body đã che (bị chặn: che mọi nhãn; pass: không lưu body),<br/>header token / cookie = ***, findings không có giá trị gốc;<br/>blocked_by, người gửi (ứng dụng + IP), version;<br/>cộng bảng metrics (chỉ số, không IP)"]
+    SNAP -.-> SEEN[("endpoint_seen (inspector ghi): host, method,<br/>path {id}, tên khoá body; ghi theo lô")]

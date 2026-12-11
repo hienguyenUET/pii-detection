@@ -1,0 +1,213 @@
+"""Inspector (inspector.py) và client của addon (inspector_client.py): API, kiểm tra định dạng, fail closed.
+Không cần Postgres: lõi (pipeline) được thay bằng giả ở các test HTTP."""
+import base64
+import json
+import subprocess
+import sys
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from proxy import inspection, inspector, pipeline
+from proxy.endpoints import parse_endpoints
+from proxy.inspector_client import InspectorClient, InspectorUnavailable
+
+ENDPOINTS = parse_endpoints({"hosts": [{"host": "api.anthropic.com"}, {"host": "*.example.com"}], "endpoints": [
+    {"id": "messages", "host": "api.anthropic.com", "method": "POST", "path": "/v1/messages", "action": "mask",
+     "parser": "anthropic_messages"}]})
+
+
+def serve(handler) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def post(port: int, path: str, body: bytes, headers=None) -> tuple[int, dict]:
+    import http.client
+    con = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        con.request("POST", path, body, {"content-type": "application/json", **(headers or {})})
+        response = con.getresponse()
+        return response.status, json.loads(response.read() or b"null")
+    finally:
+        con.close()
+
+
+class InspectorApiTest(unittest.TestCase):
+    def setUp(self):
+        snapshot = SimpleNamespace(version=7, sha256="ab" * 32, endpoints=ENDPOINTS)
+        patcher = patch.object(pipeline, "DETECTOR", SimpleNamespace(snapshot=lambda: snapshot))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.server = serve(type("H", (inspector.Handler,), {"inspector": inspector.Inspector()}))
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.client = InspectorClient(f"http://127.0.0.1:{self.server.server_port}", timeout=10)
+
+    def test_health_and_hosts(self):
+        self.assertTrue(self.client.declared("api.anthropic.com"))
+        self.assertTrue(self.client.declared("a.example.com"))
+        self.assertFalse(self.client.declared("example.com"))
+        status, data = 0, None
+        import urllib.request
+        with urllib.request.urlopen(f"{self.client.url}/healthz") as response:
+            status, data = response.status, json.loads(response.read())
+        self.assertEqual((status, data["ready"], data["policy"]["version"]), (200, True, 7))
+
+    def test_bad_requests(self):
+        port = self.server.server_port
+        good = {"request_id": "abc", "host": "api.anthropic.com", "method": "POST", "path": "/v1/messages",
+                "body": None}
+        cases = [b"not json", b"[]", json.dumps({**good, "request_id": "có dấu"}).encode(),
+                 json.dumps({**good, "path": "khong-co-slash"}).encode(),
+                 json.dumps({**good, "body": "###"}).encode(), json.dumps({**good, "websocket": "yes"}).encode()]
+        for body in cases:
+            with self.subTest(body=body[:40]):
+                self.assertEqual(post(port, "/v1/inspect", body)[0], 400)
+        self.assertEqual(post(port, "/v1/khac", b"{}")[0], 404)
+        with patch.object(inspector, "MAX_BYTES", 10):
+            raw = base64.b64encode(b"x" * 100).decode()
+            self.assertEqual(post(port, "/v1/inspect", json.dumps({**good, "body": raw}).encode())[0], 413)
+
+    def test_policy_error_gives_503_for_hosts_and_health(self):
+        def broken():
+            raise ValueError("hỏng")
+        with patch.object(pipeline, "DETECTOR", SimpleNamespace(snapshot=broken)):
+            self.assertIsNone(self.client.declared("api.anthropic.com"))
+            with self.assertRaises(InspectorUnavailable):
+                self.client.hosts()
+
+    def test_unexpected_error_does_not_leak_content(self):
+        with patch.object(pipeline, "inspect", side_effect=RuntimeError("Nguyễn Văn An")):
+            status, data = post(self.server.server_port, "/v1/inspect", json.dumps({
+                "request_id": "abc", "host": "api.anthropic.com", "method": "POST", "path": "/v1/messages",
+                "body": base64.b64encode("Nguyễn Văn An".encode()).decode()}).encode())
+        self.assertEqual(status, 500)
+        self.assertNotIn("Nguyễn", json.dumps(data, ensure_ascii=False))
+
+
+class FakeInspector(BaseHTTPRequestHandler):
+    """Trả FakeInspector.answer (dict, hoặc (status, bytes)) cho mọi request."""
+    answer = None
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length") or 0))
+        answer = FakeInspector.answer() if callable(FakeInspector.answer) else FakeInspector.answer
+        status, data = answer if isinstance(answer, tuple) else (200, json.dumps(answer).encode())
+        self.send_response(status)
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST
+
+
+def forward(**changes) -> dict:
+    data = {"request_id": "r1", "decision": "forward", "status": 200, "kind": "", "reason": "", "style": "anthropic",
+            "endpoint": "messages", "rule_action": "mask", "record": True, "store_response": True, "keys": [],
+            "ctx": {"host": "api.anthropic.com", "path": "/v1/messages"},
+            "trace": {"spans": [{"name": "mask", "start_ms": 1.0, "end_ms": 3.5, "status": "ok", "attributes": {},
+                                 "children": []}], "findings": []},
+            "body": base64.b64encode(b'{"messages":"[CUSTOMER_NAME_1]"}').decode()}
+    data.update(changes)
+    return data
+
+
+class InspectorClientTest(unittest.TestCase):
+    def setUp(self):
+        self.server = serve(FakeInspector)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.client = InspectorClient(f"http://127.0.0.1:{self.server.server_port}", timeout=5)
+
+    def inspect(self, raw=b'{"messages":"x"}'):
+        return self.client.inspect("r1", "api.anthropic.com", "POST", "/v1/messages", "application/json", raw, False)
+
+    def test_valid_answer(self):
+        FakeInspector.answer = forward()
+        decision = self.inspect()
+        self.assertEqual((decision.action, decision.body), ("forward", b'{"messages":"[CUSTOMER_NAME_1]"}'))
+        span = decision.trace["spans"][0]
+        self.assertAlmostEqual(span["end"] - span["start"], 0.0025, places=4)
+
+    def test_bad_answers_are_rejected(self):
+        bad = [
+            (500, b'{"error":"inspectorError"}'), (200, b"not json"), (200, b"[]"),
+            forward(request_id="khac"), forward(decision="maybe"), forward(body="###"),
+            forward(body=None),                                  # mask có body mà không trả body đã che
+            forward(decision="block", status=200),               # block mà status không phải lỗi
+            forward(style="xml"), forward(ctx=[]), forward(status="200"),
+            forward(trace={"spans": [{"name": "x", "start_ms": "1"}]}),
+        ]
+        for answer in bad:
+            with self.subTest(answer=str(answer)[:60]):
+                FakeInspector.answer = answer
+                with self.assertRaises(InspectorUnavailable):
+                    self.inspect()
+
+    def test_pass_without_body_is_valid(self):
+        FakeInspector.answer = forward(rule_action="pass", body=None)
+        self.assertIsNone(self.inspect().body)
+        FakeInspector.answer = forward(body=None)
+        self.assertIsNone(self.inspect(raw=b"").body)  # mask nhưng request không có body
+
+    def test_down_and_public_address(self):
+        self.client.url = "http://127.0.0.1:1"
+        with self.assertRaises(InspectorUnavailable):
+            self.inspect()
+        self.assertIsNone(self.client.declared("api.anthropic.com"))
+        self.client.url = "http://8.8.8.8:8092"
+        with self.assertRaises(InspectorUnavailable):
+            self.client.check_internal()
+
+    def test_hosts_are_cached(self):
+        calls = []
+
+        def answer():
+            calls.append(1)
+            return {"version": 1, "hosts": [{"host": "api.anthropic.com", "unknown": "block"}]}
+        FakeInspector.answer = answer
+        self.assertTrue(self.client.declared("api.anthropic.com"))
+        self.assertFalse(self.client.declared("google.com"))
+        self.assertEqual(len(calls), 1)
+        FakeInspector.answer = {"hosts": "sai"}
+        self.client._hosts = None
+        self.assertIsNone(self.client.declared("api.anthropic.com"))
+
+
+class WireTest(unittest.TestCase):
+    def test_round_trip_keeps_span_durations(self):
+        decision = inspection.Decision("block", status=403, kind="permission_error", reason="x", style="openai",
+                                       record=True, started=100.0)
+        decision.ctx = {"request_id": "r9"}
+        decision.trace = {"spans": [{"name": "policy", "start": 100.001, "end": 100.004, "status": "error",
+                                     "attributes": {"version": 1}}], "findings": []}
+        back = inspection.from_wire(json.loads(json.dumps(inspection.to_wire(decision))), "r9", 50.0, True)
+        self.assertEqual((back.action, back.status, back.style), ("block", 403, "openai"))
+        self.assertAlmostEqual(back.trace["spans"][0]["start"], 50.001, places=4)
+
+
+class IsolationTest(unittest.TestCase):
+    def test_addon_does_not_load_the_core(self):
+        """Process ra internet không được nạp lõi che, Postgres, detector, NER / vision client."""
+        network = Path(__file__).resolve().parent.parent
+        code = ("import sys; import proxy.interceptor; "
+                "bad = [m for m in sys.modules if m.split('.')[-1] in ('pipeline', 'detector', 'database', "
+                "'policy_store') or m.split('.')[0] in ('ner', 'images') "
+                "or m.startswith(('proxy.ner', 'proxy.images', 'psycopg'))]; "
+                "print(bad); sys.exit(1 if bad else 0)")
+        result = subprocess.run([sys.executable, "-c", code], cwd=network, capture_output=True, text=True,
+                                timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

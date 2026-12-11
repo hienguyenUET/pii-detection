@@ -1,0 +1,97 @@
+%% Luồng của reverse proxy (network/proxy/reverse_proxy.py, :8080), Handler.handle_request.
+%% Quét ảnh: vision.mmd · NER: ner.mmd · tổng quan: overview.mmd
+%% Các span trong trace: authenticate -> policy -> mask (-> images) -> upstream + response | dry_run
+flowchart TB
+    IN(["Request từ laptop qua firewall (device token, firewall.mmd)<br/>hoặc backend gọi thẳng (service token)"])
+    R401["401"]
+    R403["403"]
+    R500["500 (fail closed)"]
+    R503["503"]
+    PSTORE[("Postgres policy<br/>cache RAM, hỏi lại mỗi 2 giây")]
+    COMPANY[("Postgres company (chỉ đọc)<br/>khách hàng, hợp đồng;<br/>revision đổi -> dựng lại từ điển (hỏi mỗi 2 giây)")]
+    NERSVC["Service NER (ner.mmd)"]
+    PROVIDERS["Anthropic API / OpenAI API"]
+
+    IN --> TRACE0["Mở trace (mọi request provider,<br/>trừ /internal và HEAD); Tee ghi response"]
+    TRACE0 --> ROUTE["route(): /openai/... -> OpenAI (bỏ prefix),<br/>còn lại -> Anthropic"]
+
+    subgraph Auth["authenticate: identify()"]
+        TOKEN{"Token (x-api-key / Bearer)"}
+        DEV{"mdm-*: máy active + managed?"}
+        WEBID{"svc-web-*: X-Auth-User<br/>có trong accounts.users?"}
+        ID["Danh tính: source, phòng ban,<br/>device_id, username, conversation_id"]
+        TOKEN -->|"devices"| DEV
+        TOKEN -->|"services"| WEBID
+        DEV -->|"có: phòng ban của máy"| ID
+        WEBID -->|"có: phòng ban của tài khoản"| ID
+    end
+
+    subgraph Policy["policy: active_policy()"]
+        SNAP["Một Snapshot cho cả request<br/>(version + sha256 + policy +<br/>regex / names / dictionary)"]
+        PATH{"path trong allowed_paths<br/>của phòng ban (hoặc default)?"}
+        SNAP --> PATH
+    end
+
+    subgraph Mask["mask: MaskSession.mask_fields (detector.py)"]
+        FIELDS{"path có trong MASK_FIELDS?"}
+        L1["1. dictionary<br/>schema company (Postgres) + dictionary.json,<br/>mọi biến thể (không dấu, kana, +84...)"]
+        L2["2. regex (regex.json theo thứ tự)<br/>ID, MST, thẻ (Luhn), CCCD, phone, địa chỉ..."]
+        L3["3. NER (khi bật)<br/>tên người, địa chỉ + điểm"]
+        L4["4. names: ứng viên tên<br/>sure -> che; fallback -> che khi NER cũng thấy<br/>(NER tắt -> che)"]
+        PH["Placeholder [LABEL_n] theo (label, record);<br/>allow_labels -> giữ nguyên văn"]
+        BLOCK{"Có label trong block_labels?"}
+        FIELDS -->|"có"| L1 --> L2 --> L3 --> L4 --> PH --> BLOCK
+    end
+
+    FILES{"Có block chưa quét được<br/>(ảnh, PDF, file, audio)?"}
+    IMAGES["images: ImageScan (vision.mmd)"]
+    UNSCAN{"allow_unscanned_files?"}
+
+    subgraph Forward["upstream + response"]
+        SWAP["Bỏ credential + hop header của client,<br/>gắn key tổ chức (x-api-key / Bearer)"]
+        DRY{"Có ORG_*_API_KEY<br/>và không PROXY_DRY_RUN?"}
+        FAKE["dry_run: câu trả lời giả đúng dạng API,<br/>chứa prompt đã che"]
+        UP["Gửi upstream"]
+        STREAM["Stream response về nguyên vẹn<br/>(web + SSE 200: event dept.masked trước)"]
+        SWAP --> DRY
+        DRY -->|"không"| FAKE --> STREAM
+        DRY -->|"có"| UP --> STREAM
+    end
+
+    AUDIT["self.audit(): audit.jsonl<br/>(không token, prompt_preview đã che,<br/>policy_version, images)"]
+    FINISH["finish_trace (finally): traces.db<br/>span, phát hiện, token usage,<br/>body đã che, header ***"]
+
+    ROUTE --> TOKEN
+    TOKEN -->|"sk-ant-oat*, sk-ant-*, sk-*<br/>(gói cá nhân / key riêng)"| R403
+    TOKEN -->|"không khớp sha256 trong devices.json"| R401
+    DEV -->|"không"| R403
+    WEBID -->|"thiếu header"| R401
+    WEBID -->|"không"| R403
+    WEBID -->|"Postgres lỗi"| R503
+
+    ID --> SNAP
+    PSTORE --> SNAP
+    SNAP -->|"store lỗi"| R500
+    PATH -->|"không"| R403
+    PATH -->|"có"| FIELDS
+
+    FIELDS -->|"không, có body"| R403
+    NERSVC <-->|"chữ chưa che / span + điểm"| L3
+    COMPANY -->|"bản ghi theo catalog.json"| L1
+    Mask -->|"exception (NER lỗi...)"| R500
+    BLOCK -->|"có"| R403
+    BLOCK -->|"không"| FILES
+
+    FILES -->|"không"| SWAP
+    FILES -->|"có ảnh base64, vision bật"| IMAGES
+    FILES -->|"tệp khác / vision tắt"| UNSCAN
+    IMAGES -->|"sạch / đã che"| SWAP
+    IMAGES -->|"block_labels / không che được"| R403
+    IMAGES -->|"chưa kết luận"| UNSCAN
+    UNSCAN -->|"không (mặc định)"| R403
+    UNSCAN -->|"có"| SWAP
+    UP <--> PROVIDERS
+
+    R401 & R403 & R500 & R503 --> AUDIT
+    STREAM --> AUDIT
+    AUDIT --> FINISH

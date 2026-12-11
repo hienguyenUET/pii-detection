@@ -1,0 +1,23 @@
+{
+  "_comment": "Data catalog: cột nào nhạy cảm và gắn nhãn gì. 'key' là cột định danh bản ghi: mọi cách viết của cùng một người (Nguyễn Văn An / Nguyen Van An, 山田 太郎 / Yamada Taro / ヤマダ タロウ) đều về cùng một placeholder. Cột không liệt kê (id, nationality, city, segment, product, ngày, status, sales_owner) là không nhạy cảm. Bảng là bảng trong schema company (Postgres) mà proxy đọc; test và detector.py chạy tay đọc file <tên bảng>.csv.",
+  "customers": {
+    "key": "customer_id",
+    "columns": {
+      "full_name": "CUSTOMER_NAME",
+      "name_latin": "CUSTOMER_NAME",
+      "name_kana": "CUSTOMER_NAME",
+      "email": "EMAIL",
+      "phone": "PHONE",
+      "national_id": "NATIONAL_ID",
+      "address": "ADDRESS"
+    }
+  },
+  "contracts": {
+    "key": "contract_id",
+    "columns": {
+      "value_vnd": "CONTRACT_VALUE",
+      "bank_account": "BANK_ACCOUNT",
+      "tax_code": "TAX_CODE"
+    }
+  }
+}

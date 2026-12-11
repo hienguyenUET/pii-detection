@@ -16,7 +16,7 @@ import psycopg
 
 from proxy import database, detector, policy_store
 from proxy.detector import Detector
-from proxy.ner_client import NerClient
+from proxy.ner.client import NerClient
 from proxy.pg_test import temporary_database
 from proxy.policy_store import PolicyStore, main
 
@@ -61,6 +61,43 @@ class PolicyStoreTest(unittest.TestCase):
         self.assertIn("HR", snapshot.policy["departments"])
         self.assertTrue(snapshot.patterns and snapshot.terms is not None)
         self.assertEqual([(e["action"], e["version"]) for e in self.store.events()], [("activate", 1), ("create", 1)])
+
+    def test_bootstrap_adds_missing_sections_to_an_old_active_version(self):
+        # Version tạo trước khi có bảng endpoint (proxy API key): không qua create() vì nay thiếu phần là sai.
+        self.store.ensure_schema()
+        old = policy_store.read_files()
+        old.pop("endpoints")
+        old["regex"]["patterns"][0]["enabled"] = False  # khác file: phải được giữ khi nâng cấp
+        with self.db.connect() as con:
+            version = con.execute(
+                "INSERT INTO policy.policy_versions (created_at, author, note, sha256, content) "
+                "VALUES ('x', 'cũ', '', %s, %s) RETURNING version",
+                (policy_store.content_hash(old), json.dumps(old, ensure_ascii=False))).fetchone()["version"]
+            con.execute("INSERT INTO policy.policy_state VALUES (1, %s, 'x', 'cũ')", (version,))
+        with self.assertRaises(ValueError):
+            self.store.current()  # thiếu endpoints: chặn
+        created = self.store.bootstrap()
+        self.assertEqual(created, version + 1)
+        current = self.store.get()
+        self.assertEqual(current["author"], "bootstrap")
+        self.assertFalse(current["content"]["regex"]["patterns"][0]["enabled"])
+        self.assertIn("endpoints", current["content"])
+        self.store.invalidate()
+        self.assertIsNotNone(self.store.current().endpoints.host("api.anthropic.com"))
+        self.assertIsNone(self.store.bootstrap())
+
+    def test_save_section_replaces_one_part_and_checks_base_version(self):
+        self.store.bootstrap()
+        table = {"hosts": [{"host": "claude.ai"}], "endpoints": []}
+        version, created = self.store.save_section("endpoints", table, "admin", "chỉ claude.ai", base_version=1,
+                                                   activate=True)
+        self.assertEqual((version, created), (2, True))
+        self.assertEqual(self.store.get()["content"]["endpoints"], table)
+        self.assertEqual(self.store.get(2)["content"]["regex"], self.store.get(1)["content"]["regex"])
+        with self.assertRaises(policy_store.Conflict):
+            self.store.save_section("endpoints", table, "admin", base_version=1)
+        with self.assertRaises(ValueError):
+            self.store.save_section("endpoints", {"hosts": "sai"}, "admin", base_version=2)
 
     def test_new_version_takes_effect_only_when_activated(self):
         self.store.bootstrap()
@@ -120,11 +157,6 @@ class PolicyStoreTest(unittest.TestCase):
                 with self.db.connect() as con:
                     con.execute(statement)
         self.assertEqual(len(self.store.versions()), 1)
-
-    def test_backend_role_cannot_read_the_policy(self):
-        self.store.bootstrap()
-        with psycopg.connect(self.urls["backend"]) as con, self.assertRaises(psycopg.errors.InsufficientPrivilege):
-            con.execute("SELECT * FROM policy.policy_versions")
 
     def test_cache_is_reused_and_a_corrupt_active_version_fails_closed(self):
         self.store.bootstrap()

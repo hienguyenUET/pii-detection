@@ -1,0 +1,48 @@
+%% Luồng của lớp NER: client trong proxy (network/proxy/ner_client.py + detector.py)
+%% và service (network/ner/server.py, :8090, gliner2.5-multi-v1). Service nhận chữ chưa che,
+%% nằm trong mạng nội bộ (Docker network ner), không ra internet, không log chữ.
+%% Tổng quan: overview.mmd · proxy: proxy.mmd
+flowchart TB
+    subgraph Proxy["Proxy: lớp ner trong MaskSession"]
+        TEXT["Đoạn chữ sau dictionary + regex<br/>(sentinel giữ chỗ placeholder)"]
+        EXPAND["Mở sentinel thành chữ thật sẽ gửi đi<br/>(đúng chuỗi gửi upstream)"]
+        CACHE{"Có trong cache RAM?<br/>(sha256, không lưu chữ)"}
+        CALL["POST /entities {texts}<br/>bỏ qua HTTP_PROXY"]
+        MAP["Bỏ span chạm sentinel,<br/>map ngược về chuỗi có sentinel"]
+        SNAP["Snap về biên từ (names.snap)"]
+        TRIM["PERSON_NAME: bỏ kính ngữ, trợ từ,<br/>danh từ chung (trim_person);<br/>bỏ span Latin toàn chữ thường"]
+        SCORE{"span tự tìm: điểm >= ner_min_score?<br/>(span trùng ứng viên tên: mọi điểm)"}
+        MERGE["Gộp span chồng nhau<br/>(label / method của span dài nhất)"]
+        OUT["Che: [PERSON_NAME_n] / [ADDRESS_n]<br/>finding method ner, rule = tên model, score"]
+        DROP["Bỏ qua span"]
+        TEXT --> EXPAND --> CACHE
+        CACHE -->|"chưa"| CALL
+        CACHE -->|"có"| MAP
+        MAP --> SNAP --> TRIM --> SCORE
+        SCORE -->|"có"| MERGE --> OUT
+        SCORE -->|"không"| DROP
+    end
+
+    subgraph Service["Service NER (network/ner/server.py)"]
+        VALID{"body hợp lệ?<br/>tổng ký tự <= MAX_CHARS?"}
+        SPLIT{"Có chữ CJK?"}
+        MIXED["mixed_splitter: CJK tách từng ký tự,<br/>từ Unicode giữ nguyên (Mở không bị tách)"]
+        WORD["splitter mặc định"]
+        MODEL["gliner2.5-multi-v1<br/>labels: person -> PERSON_NAME,<br/>address -> ADDRESS"]
+        MIN["Bỏ span < NER_MIN_SCORE (0.3)"]
+        REPLY["200 {model, entities: [[start, end, label, score]]}<br/>log: số đoạn, ký tự, span, ms (không chữ)"]
+        VALID -->|"có"| SPLIT
+        SPLIT -->|"có"| MIXED --> MODEL
+        SPLIT -->|"không"| WORD --> MODEL
+        MODEL --> MIN --> REPLY
+    end
+
+    CALL --> VALID
+    VALID -->|"400 / 413"| ERR["Lỗi client NER"]
+    MODEL -->|"500 modelError"| ERR
+    CALL -->|"timeout / mạng"| ERR
+    ERR --> FAIL["Proxy: 500, request không được gửi<br/>(fail closed)"]
+    REPLY --> MAP
+
+    NAMES["Lớp names (ứng viên fallback)<br/>che khi có span PERSON_NAME NER chồng lên"]
+    MERGE -.->|"span PERSON_NAME"| NAMES

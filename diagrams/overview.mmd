@@ -1,0 +1,32 @@
+%% Tổng quan network hiện tại: proxy tầng mạng bằng mitmproxy + inspector (lõi che) (chưa ép cả mạng, không có firewall).
+%% Chi tiết: proxy.mmd · ner.mmd · vision.mmd · database.mmd. Kiến trúc đích: docs/design/README.md
+flowchart LR
+    CLIENT["Client trên máy này: Claude Code, Codex,<br/>trình duyệt / app desktop<br/>đặt HTTP(S) proxy :8080 + tin CA của proxy<br/>giữ tài khoản / subscription của người dùng"]
+
+    subgraph Egress["Docker network egress (ra được internet)"]
+        PROXY["mitmproxy :8080 (network/proxy/interceptor.py)<br/>adapter mỏng: không credential DB, không nạp lõi"]
+    end
+
+    CLIENT -->|"HTTP CONNECT"| PROXY
+    PROXY -->|"host trong bảng endpoint: giải mã HTTPS,<br/>che / cho qua / chặn theo endpoint,<br/>credential người dùng giữ nguyên"| AI["api.anthropic.com · api.openai.com<br/>chatgpt.com · claude.ai"]
+    PROXY -->|"host khác: tunnel, không giải mã"| WEB["Internet"]
+    CLIENT -.->|"client không đặt proxy: gọi thẳng<br/>không bị chặn, không được che"| AI
+
+    subgraph Internal["Mạng internal, không ra internet"]
+        INSPECTOR["Inspector :8092 (network inspect)<br/>proxy/inspector.py: policy default, bảng endpoint,<br/>dictionary / regex, quét ảnh"]
+        NER["NER :8090 (network ner)<br/>gliner2.5-multi-v1"]
+        VISION["Vision :8091 (network vision)<br/>PP-OCRv6 + Qwen3.5-2B"]
+        DB[("Postgres (network db)<br/>policy: version gồm bảng endpoint,<br/>endpoint_seen (dept_proxy)<br/>accounts.users (dept_admin)")]
+    end
+
+    PROXY <-->|"1 lần / request: body chưa che (base64)<br/>→ forward (body đã che) / block<br/>GET /v1/hosts: host được giải mã"| INSPECTOR
+    INSPECTOR <-->|"chữ chưa che"| NER
+    INSPECTOR <-->|"ảnh chưa quét"| VISION
+    INSPECTOR <-->|"snapshot policy, ghi endpoint đã gặp"| DB
+    CSV[("network/data/<br/>catalog.json + CSV<br/>nạp lại khi đổi file")] --> INSPECTOR
+    PROXY --> LOG[("network/logs/<br/>audit.jsonl + traces.db<br/>chỉ bản đã che")]
+
+    ADMINUSER["Người quản trị (trình duyệt)"] -->|"http://127.0.0.1:8070"| ADMIN["Admin UI :8070 (network/admin)<br/>service riêng: uv run admin, không thuộc nhóm uv run proxy<br/>bảng endpoint, đã gặp, version, traces, monitoring"]
+    ADMIN <-->|"đăng nhập (dept_admin)<br/>version mới của bảng endpoint (dept_proxy)"| DB
+    LOG -.->|"traces.db chỉ đọc (mode=ro)<br/>Traces: viewer chỉ danh sách, không IP; admin: chi tiết<br/>Monitoring (bảng metrics): mọi tài khoản"| ADMIN
+    CLI["Dòng lệnh<br/>db/setup.py, admin/users.py,<br/>policy_store.py import / activate"] --> DB

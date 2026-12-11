@@ -2,12 +2,14 @@
 """Phát hiện và che dữ liệu nhạy cảm (Việt + Nhật) trong request gửi lên Claude / OpenAI.
 
 Rule che (regex.json lớp 2, names.json lớp 3, dictionary.json từ khoá tự thêm cho lớp 1, cùng policy.json) là một bộ
-policy có version (rules_loader.Snapshot), lấy một lần cho cả request: proxy lấy từ policy_store (SQLite), test và
+policy có version (rules_loader.Snapshot), lấy một lần cho cả request: proxy lấy từ policy_store (Postgres), test và
 chạy tay lấy thẳng từ proxy/rules/ (rules_loader.FileSource). Bộ sai -> chặn request.
 
+Bản ghi khách hàng cho lớp 1: file <bảng>.csv trong network/data/ (CsvRecords), hoặc PROXY_DATA_DIR.
+
 Các lớp phát hiện:
-  1. Dictionary: mọi giá trị ở cột nhạy cảm (theo data/catalog.json) trong company.db
-     và các file CSV, cùng từ khoá trong rules/dictionary.json, kèm các biến thể:
+  1. Dictionary: mọi giá trị ở cột nhạy cảm (theo data/catalog.json) của bản ghi khách hàng / hợp đồng,
+     cùng từ khoá trong rules/dictionary.json, kèm các biến thể:
        - tiếng Việt không dấu, không phân biệt hoa thường
        - tên Nhật viết liền / cách bằng dấu cách full-width, romaji đảo họ tên
        - katakana viết bằng hiragana / katakana half-width, tên viết trộn kanji + kana (山田たろう);
@@ -20,8 +22,9 @@ Các lớp phát hiện:
   3. Tên người không cần có trong data (names.py + rules/names.json): rule chung, không chấm điểm. Rule chắc chắn
      (xưng hô / kính ngữ, họ Việt có dấu) -> che; rule dự phòng -> che khi chưa bật NER (fail closed), bật NER
      thì che khi NER cũng trả span tên trùng chỗ đó, kể cả span dưới ner_min_score.
-  4. NER (service riêng network/ner, client ner_client.py): chạy trên toàn bộ phần chữ còn lại khi đặt
-     PROXY_NER_URL; span có confidence của model đạt ner_min_score thì che (tên người, địa chỉ).
+  4. NER (service riêng network/ner, client proxy/ner/client.py): chạy trên toàn bộ phần chữ còn lại khi đặt
+     PROXY_NER_URL; span có confidence của model đạt ner_min_score thì che (tên người, địa chỉ). Chỉ cho chữ của
+     body: session quét chữ đọc từ ảnh (fork(ner=False)) không gọi NER, rule dự phòng ở đó luôn che.
 Ngưỡng NER nằm ở "detection" trong policy.json. Mỗi lớp chỉ thấy phần chữ chưa được lớp trước xử lý.
 
 Mỗi lần phát hiện được ghi vào MaskSession.findings: nhãn, phương pháp (dictionary / regex / ner),
@@ -37,7 +40,6 @@ import csv
 import json
 import os
 import re
-import sqlite3
 import sys
 import threading
 import time
@@ -48,15 +50,15 @@ from typing import NamedTuple
 
 try:
     from . import names
-    from .ner_client import NerClient, NerStats, timed
+    from .ner.client import NerClient, NerStats, NerUnavailable, timed  # noqa: F401 (pipeline dùng NerUnavailable)
     from .rules_loader import DETECTION_DEFAULTS, RULES_DIR, FileSource, Snapshot, detection_config
-except ImportError:  # chạy trực tiếp (uv run proxy/detector.py) hoặc import từ reverse_proxy (sys.path = proxy/)
+except ImportError:  # chạy trực tiếp (uv run proxy/detector.py) hoặc import từ interceptor (sys.path = proxy/)
     import names
-    from ner_client import NerClient, NerStats, timed
+    from ner.client import NerClient, NerStats, NerUnavailable, timed  # noqa: F401
     from rules_loader import DETECTION_DEFAULTS, RULES_DIR, FileSource, Snapshot, detection_config
 
-# Dữ liệu là của backend; proxy chỉ đọc. Docker đặt PROXY_DATA_DIR, chạy local mặc định ../backend/data.
-DATA_DIR = Path(os.environ.get("PROXY_DATA_DIR", Path(__file__).resolve().parents[2] / "backend" / "data"))
+# Dictionary đọc dữ liệu trong network/data, hoặc PROXY_DATA_DIR; không cần backend.
+DATA_DIR = Path(os.environ.get("PROXY_DATA_DIR", Path(__file__).resolve().parents[1] / "data"))
 
 CJK = re.compile(r"[぀-ヿ㐀-鿿ｦ-ﾟ]")  # hiragana, katakana, kanji
 # Ranh giới "từ" chỉ xét chữ Latin (kể cả tiếng Việt) và số. Tiếng Nhật viết liền nên
@@ -156,15 +158,38 @@ class Dictionary(NamedTuple):
     regex: "re.Pattern | None"
 
 
+class CsvRecords:
+    """Bản ghi CSV cho dictionary; stamp() đổi khi file đổi để dựng lại từ điển."""
+
+    def __init__(self, data_dir: Path = DATA_DIR):
+        self.data_dir = data_dir
+
+    def stamp(self):
+        return tuple((p.name, p.stat().st_mtime_ns) for p in sorted(self.data_dir.glob("*.csv")))
+
+    def rows(self, table: str, cols: list[str]):
+        if not re.fullmatch(r"[a-z_][a-z0-9_]*", table):
+            raise ValueError(f"catalog.json: tên bảng không hợp lệ: {table!r}")
+        path = self.data_dir / f"{table}.csv"
+        with path.open(encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            missing = set(cols) - set(reader.fieldnames or ())
+            if missing:
+                raise ValueError(f"{path.name}: thiếu cột {', '.join(sorted(missing))}")
+            yield from reader
+
+
 class Detector:
-    """Nạp từ điển giá trị nhạy cảm, dựng lại khi DB / CSV / catalog đổi hoặc bộ policy (dictionary.json) đổi version.
+    """Nạp từ điển giá trị nhạy cảm, dựng lại khi bản ghi / catalog đổi hoặc bộ policy (dictionary.json) đổi version.
 
     `source` cho bộ policy hiện hành (current() -> Snapshot): policy_store.PolicyStore trong proxy; mặc định đọc thẳng
-    các file rule trong rules_dir (không có policy.json)."""
+    các file rule trong rules_dir (không có policy.json). `records` cho bản ghi (stamp(), rows()): proxy dùng
+    nguồn riêng nếu được truyền vào, mặc định CsvRecords(data_dir). catalog.json luôn đọc từ data_dir."""
 
-    def __init__(self, data_dir: Path = DATA_DIR, rules_dir: Path = RULES_DIR, source=None):
+    def __init__(self, data_dir: Path = DATA_DIR, rules_dir: Path = RULES_DIR, source=None, records=None):
         self.data_dir = data_dir
         self.source = source or FileSource(names.NameRules.from_config, rules_dir)
+        self.records = records or CsvRecords(data_dir)
         self._stamp = None
         self._dictionary = Dictionary({}, None)
         self._lock = threading.Lock()
@@ -173,31 +198,12 @@ class Detector:
         """Bộ policy hiện hành (đã kiểm tra). Lỗi -> ValueError: proxy chặn request."""
         return self.source.current()
 
-    def _files(self):
-        return [self.data_dir / "catalog.json", self.data_dir / "company.db", *sorted(self.data_dir.glob("*.csv"))]
-
-    def _rows(self, table: str, cols: list[str]):
-        db = self.data_dir / "company.db"
-        if db.exists():
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-            try:
-                have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
-                use = [c for c in cols if c in have]
-                if use:
-                    for row in con.execute(f"SELECT {', '.join(use)} FROM {table}"):
-                        yield dict(zip(use, row))
-            finally:
-                con.close()
-        path = self.data_dir / f"{table}.csv"
-        if path.exists():
-            with path.open(encoding="utf-8", newline="") as f:
-                yield from csv.DictReader(f)
-
     def dictionary(self, snapshot: Snapshot | None = None) -> Dictionary:
         """Từ điển cho bộ policy `snapshot` (mặc định: hiện hành). Dựng lại khi data hoặc version đổi; request đang chạy
         giữ object cũ nên không bị đổi giữa chừng."""
         snapshot = snapshot or self.snapshot()
-        stamp = (tuple((str(p), p.stat().st_mtime_ns) for p in self._files() if p.exists()), snapshot.sha256)
+        catalog = self.data_dir / "catalog.json"
+        stamp = (catalog.stat().st_mtime_ns if catalog.exists() else None, self.records.stamp(), snapshot.sha256)
         with self._lock:
             if stamp != self._stamp:
                 self._dictionary, self._stamp = self._build(snapshot.terms), stamp
@@ -217,7 +223,7 @@ class Detector:
             if table.startswith("_"):
                 continue
             key_col, cols = spec["key"], spec["columns"]
-            for row in self._rows(table, [key_col, *cols]):
+            for row in self.records.rows(table, [key_col, *cols]):
                 rec = f"{table}:{row.get(key_col)}"
                 jp_names, seen = {}, set()  # cột tên Nhật của bản ghi, để ghép kanji + kana
                 for col, label in cols.items():
@@ -274,6 +280,9 @@ class MaskSession:
         # masked_with_ner (rule dự phòng, NER cũng thấy tên ở đó, điểm bao nhiêu cũng được),
         # rejected_by_ner (rule dự phòng, NER không thấy tên: không che).
         self.name_stats = Counter()
+        # False: không gọi NER (chữ đọc từ ảnh), như khi chưa bật NER. NER (biến của module) đọc lúc quét để test
+        # thay được client.
+        self.use_ner = True
         self._full_names: set[str] = set()  # tên người nhiều từ đã gặp trong request (chữ thường)
         self.ner_stats = NerStats()
         # (nhãn, bản ghi, phương pháp, rule) -> một dòng cho trace. Không chứa giá trị gốc.
@@ -337,18 +346,26 @@ class MaskSession:
     # giữ nguyên.
     ESCAPED_AT = re.compile(r"(?<=\w)\\@(?=\w)")
 
-    def fork(self) -> "MaskSession":
-        """Session phụ cho chữ đọc từ ảnh (images.py): dùng chung rule, policy, placeholder và tên đầy đủ đã gặp (cùng
-        giá trị -> cùng placeholder với phần chữ), nhưng bộ đếm, findings, thời gian từng lớp và số liệu NER riêng.
-        images.py đếm lại theo số lần xuất hiện trên ảnh (OCR và VLM cùng đọc thấy một chỗ chỉ tính một) rồi cộng vào
-        session chính bằng merge(); thời gian và NER trên ảnh vào span "images" của trace, không vào span "mask"."""
+    def fork(self, ner: bool = True) -> "MaskSession":
+        """Session phụ cho chữ đọc từ ảnh (images/scan.py, gọi với ner=False): dùng chung rule, policy, placeholder và
+        tên đầy đủ đã gặp (cùng giá trị -> cùng placeholder với phần chữ), nhưng bộ đếm, findings và thời gian từng lớp
+        riêng. images/scan.py đếm lại theo số lần xuất hiện trên ảnh (OCR và VLM cùng đọc thấy một chỗ chỉ tính một)
+        rồi cộng vào session chính bằng merge(); thời gian trên ảnh vào span "images" của trace, không vào span "mask"."""
         other = self.sibling()
         other.placeholders, other._full_names = self.placeholders, self._full_names
+        other.use_ner = self.use_ner and ner
         return other
 
     def sibling(self) -> "MaskSession":
-        """Session mới cùng policy, ngưỡng và từ điển nhưng không chung placeholder (images.py kiểm tra lại ảnh đã che)."""
-        return MaskSession(self.det, self.allow, self.detection, self.snapshot, self.dictionary)
+        """Session mới cùng policy, ngưỡng, từ điển và cờ NER nhưng không chung placeholder (images/scan.py kiểm tra lại
+        ảnh đã che)."""
+        other = MaskSession(self.det, self.allow, self.detection, self.snapshot, self.dictionary)
+        other.use_ner = self.use_ner
+        return other
+
+    @property
+    def ner_on(self) -> bool:
+        return self.use_ner and NER.enabled
 
     def finding_counts(self) -> dict[tuple, int]:
         """{khoá finding: số lần} để biết một lần quét thêm được những gì."""
@@ -374,7 +391,7 @@ class MaskSession:
                 (self.allowed if source["action"] == "allowed" else self.masked)[source["label"]] += n
 
     def scan_text(self, text: str, field: str) -> str:
-        """Quét chữ không nằm trong body (chữ đọc từ ảnh, images.py); `field` là chỗ ghi trong findings."""
+        """Quét chữ không nằm trong body (chữ đọc từ ảnh, images/scan.py); `field` là chỗ ghi trong findings."""
         self._field = field
         return self.mask_text(text)
 
@@ -427,7 +444,7 @@ class MaskSession:
 
         NER nhận chữ đã thay ký tự đánh dấu bằng placeholder / giá trị được cho phép (đúng như sẽ gửi đi),
         nên vị trí phải đổi ngược về `text`."""
-        if not NER.enabled or not any(c.isalpha() for c in SENTINEL.sub("", text)):
+        if not self.ner_on or not any(c.isalpha() for c in SENTINEL.sub("", text)):
             return []
         parts, origin = [], []  # origin[i]: vị trí trong text của ký tự i trong chữ gửi NER, -1 = đã xử lý
         for i, ch in enumerate(text):
@@ -463,7 +480,7 @@ class MaskSession:
     def _names_and_ner(self, text: str, tokens: list[str], protect) -> str:
         """Ứng viên tên (rule, names.py) và span NER, gộp lại rồi che."""
         ner = self._ner_spans(text, tokens)
-        self._lap("ner" if NER.enabled else None)
+        self._lap("ner" if self.ner_on else None)
         people = [(s, e) for s, e, label, _, _ in ner if label == "PERSON_NAME"]
         # (start, end, nhãn, phương pháp, rule, confidence của NER hoặc None). Span NER đứng trước để khi trùng
         # khít với ứng viên, phát hiện được ghi theo NER (gộp span bên dưới giữ hit đầu tiên khi dài bằng nhau).
@@ -473,7 +490,7 @@ class MaskSession:
             if c.sure:
                 hits.append((c.start, c.end, "PERSON_NAME", "regex", c.rule, None))
                 self.name_stats["masked"] += 1
-            elif not NER.enabled:  # rule dự phòng, không có NER để quyết: che (fail closed)
+            elif not self.ner_on:  # rule dự phòng, không có NER để quyết (tắt, hoặc chữ của ảnh): che (fail closed)
                 hits.append((c.start, c.end, "PERSON_NAME", "regex", c.rule, None))
                 self.name_stats["masked_without_ner"] += 1
             elif any(s < c.end and c.start < e for s, e in people):

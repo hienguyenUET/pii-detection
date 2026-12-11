@@ -2,7 +2,6 @@
 .env.*
 !.env.example
 logs/
-policy/
 secrets/
 .venv/
 **/__pycache__/
@@ -10,3 +9,10 @@ secrets/
 ner/
 # Service OCR / VLM cũng có image riêng (vision/Dockerfile).
 vision/
+
+# Credential khởi tạo Postgres không đi vào image.
+db/secrets/
+admin/ui/node_modules/
+admin/ui/test-results/
+admin/ui/playwright-report/
+admin/static/

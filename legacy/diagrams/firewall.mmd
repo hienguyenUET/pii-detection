@@ -1,0 +1,49 @@
+%% Luồng của firewall (network/firewall/forward_proxy.py, :3128): cửa duy nhất của laptop, cả web lẫn gọi AI
+%% (laptop không cùng mạng với reverse proxy, chỉ tới được proxy:8080 qua luật internal).
+%% Không giải mã TLS, không biết phòng ban (luật chung cho mọi máy).
+%% Tổng quan: overview.mmd
+flowchart TB
+    LAPTOP(["Laptop: HTTP_PROXY / HTTPS_PROXY = firewall:3128<br/>(gọi AI tới proxy cũng qua đây; NO_PROXY: backend)"]) --> KIND{"Loại request"}
+    KIND -->|"CONNECT host:port (HTTPS)"| AUTHORITY["Lấy host + port<br/>(chỉ tên miền, không xem path)"]
+    KIND -->|"HTTP URL tuyệt đối"| AUTHORITY
+    KIND -->|"khác"| BAD["400"]
+
+    RULES[("rules.json<br/>nạp lại khi mtime đổi")] --> LOAD{"Luật hợp lệ?"}
+    LOAD -->|"thiếu / lỗi"| DENYALL["Chặn tất cả (fail closed)"]
+    LOAD -->|"có"| DECIDE
+
+    AUTHORITY --> DECIDE
+
+    subgraph Decide["decide()"]
+        INTERNAL{"host:port trong internal?<br/>(khớp đúng, vd. proxy:8080)"}
+        PORT{"port trong allowed_ports<br/>(80, 443)?"}
+        IPLIT{"host là IP<br/>(cả dạng 2130706433, 0x7f.1)<br/>và block_ip_literals?"}
+        MATCH["Khớp hậu tố theo nhãn tên miền<br/>(chatgpt.com chặn cả www.chatgpt.com);<br/>luật dài nhất thắng, bằng nhau thì block thắng"]
+        DEFAULT{"Không khớp luật nào:<br/>default allow / deny"}
+        INTERNAL -->|"không"| PORT
+        PORT -->|"có"| IPLIT
+        IPLIT -->|"không"| MATCH
+        MATCH -->|"không khớp"| DEFAULT
+    end
+    DECIDE["Kiểm tra"] --> INTERNAL
+
+    PORT -->|"không"| BLOCK
+    IPLIT -->|"có"| BLOCK
+    MATCH -->|"block: ai_phai_qua_proxy<br/>(anthropic, claude, openai, chatgpt),<br/>ai_ngoai_cong_ty (gemini, copilot...)"| BLOCK
+    MATCH -->|"allow"| RESOLVE
+    DEFAULT -->|"deny"| BLOCK
+    DEFAULT -->|"allow"| RESOLVE
+
+    RESOLVE{"resolve(): phân giải DNS;<br/>IP nội bộ / loopback và<br/>block_private_networks?"}
+    INTERNAL -->|"có: bỏ qua allowed_ports,<br/>được là IP nội bộ"| RESOLVEI["resolve(), không chặn IP nội bộ"]
+    RESOLVEI --> CONNECTI["Chuyển tiếp nguyên request<br/>(body, SSE stream)"]
+    CONNECTI --> RPROXY["Reverse proxy :8080<br/>xét token + prompt (proxy.mmd)"]
+    CONNECTI --> LOG
+    RESOLVE -->|"có"| BLOCK
+    RESOLVE -->|"IP public"| CONNECT["Kết nối đúng các IP vừa kiểm tra<br/>CONNECT: 200 rồi chuyển byte hai chiều<br/>HTTP: viết lại Host theo URL, chuyển tiếp"]
+    CONNECT --> NET["Web được phép (internet)"]
+    BLOCK["403 + trang báo chặn<br/>(tên nhóm luật)"]
+    DENYALL --> BLOCK
+
+    BLOCK --> LOG[("logs/firewall.jsonl<br/>IP + tên máy (reverse DNS), method,<br/>host, port, action, rule;<br/>không ghi path / query")]
+    CONNECT --> LOG

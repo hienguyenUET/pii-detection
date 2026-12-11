@@ -1,0 +1,26 @@
+{
+  "_comment": [
+    "Bảng endpoint của proxy tầng mạng (mitmproxy). Thường sửa qua Admin UI; file này là bản khởi đầu, import cùng các rule khác thành version policy.",
+    "hosts: chỉ các host này bị giải mã HTTPS. unknown: request CÓ body trên host này mà không khớp endpoint nào thì block (mặc định) hay pass. Request không body (GET...) luôn cho qua.",
+    "endpoints: xét theo thứ tự, dòng đầu khớp (host, method, path) thắng. path là regex khớp toàn bộ path, không có query. action: mask (che bằng parser) / pass / block.",
+    "Path của Codex là giả định, cần xác nhận bằng traffic thật (Admin UI > Endpoint đã gặp). claude.ai và chatgpt.com chưa có parser: request có body bị chặn cho tới khi cấu hình."
+  ],
+  "hosts": [
+    {"host": "api.anthropic.com", "unknown": "block", "note": "Claude Code (Pro/Max, OAuth), SDK có key riêng"},
+    {"host": "api.openai.com", "unknown": "block", "note": "SDK OpenAI, Codex dùng API key"},
+    {"host": "chatgpt.com", "unknown": "block", "note": "ChatGPT web / desktop, Codex đăng nhập ChatGPT"},
+    {"host": "claude.ai", "unknown": "block", "note": "claude.ai web, Claude desktop"}
+  ],
+  "endpoints": [
+    {"id": "anthropic-messages", "app": "claude-code", "host": "api.anthropic.com", "method": "POST",
+     "path": "/v1/messages(/count_tokens)?", "action": "mask", "parser": "anthropic_messages",
+     "note": "Hỏi đáp của Claude Code / SDK"},
+    {"id": "openai-chat", "app": "openai-api", "host": "api.openai.com", "method": "POST",
+     "path": "/v1/chat/completions", "action": "mask", "parser": "openai_api"},
+    {"id": "openai-responses", "app": "openai-api", "host": "api.openai.com", "method": "POST",
+     "path": "/v1/responses(/input_tokens)?", "action": "mask", "parser": "openai_api"},
+    {"id": "codex-responses", "app": "codex", "host": "chatgpt.com", "method": "POST",
+     "path": "/backend-api/codex/responses", "action": "mask", "parser": "openai_api",
+     "note": "Giả định, cần xác nhận"}
+  ]
+}
