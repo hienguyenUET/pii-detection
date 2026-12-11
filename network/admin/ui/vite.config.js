@@ -6,6 +6,7 @@ export default defineConfig({
   build: {
     outDir: '../static',
     emptyOutDir: true,
+    assetsInlineLimit: 0,
     rollupOptions: {
       output: { entryFileNames: 'app.js', chunkFileNames: '[name].js', assetFileNames: '[name][extname]' },
     },

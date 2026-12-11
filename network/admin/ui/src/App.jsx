@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Avatar, Paper, Snackbar, Tab, Tabs, TextField } from '@mui/material';
+import { Alert, Paper, Snackbar, TextField, Typography } from '@mui/material';
 import { AdminContext, FixedButton } from './ui.jsx';
 import Endpoints from './Endpoints.jsx';
+import Shell, { NAV_ITEMS } from './Shell.jsx';
 import { Seen, Versions } from './PolicyPages.jsx';
 import Traces from './Traces.jsx';
 import Monitoring from './Monitoring.jsx';
 
-const TABS = [['endpoints', 'Endpoint'], ['seen', 'Đã gặp'], ['versions', 'Version'], ['traces', 'Traces'], ['monitoring', 'Monitoring']];
+const TABS = NAV_ITEMS.map(([key, label]) => [key, label]);
 const initialTab = () => TABS.some(([key]) => key === location.hash.slice(1).split('/')[0]) ? location.hash.slice(1).split('/')[0] : 'endpoints';
 
 export default function App() {
@@ -96,33 +97,33 @@ export default function App() {
     try { await api('/api/logout', {}).catch(() => {}); } finally { setLoggingIn(false); }
   }
   if (!checked) return <p role="status" className="empty">Đang tải…</p>;
-  if (!me) return <section className="login"><Paper component="form" onSubmit={login} className="card login-card">
-    <div className="logo" aria-hidden="true" /><h1>Proxy Admin</h1>
-    <p className="muted">Đăng nhập bằng tài khoản quản trị proxy.</p>
-    <TextField label="Tên đăng nhập" name="username" autoComplete="username" required slotProps={{ htmlInput: { maxLength: 64 } }} />
-    <TextField label="Mật khẩu" name="password" type="password" autoComplete="current-password" required />
-    <p className="error" role="alert">{loginError}</p>
-    <FixedButton className="primary w-wide" type="submit" disabled={loggingIn}>{loggingIn ? 'Đang đăng nhập…' : 'Đăng nhập'}</FixedButton>
-  </Paper></section>;
+  if (!me) return <section className="login">
+    <div className="login-story"><div className="login-brand"><span className="logo" aria-hidden="true" /><Typography variant="h6">Proxy Admin</Typography></div>
+      <div><Typography component="h1" variant="h3">Kiểm soát dữ liệu.<br />An tâm sử dụng AI.</Typography>
+        <Typography className="login-intro">Quản lý quy tắc truy cập, kiểm tra request và theo dõi hoạt động proxy trong một không gian làm việc.</Typography>
+        <div className="login-features"><div>01 <span>Quy tắc endpoint</span></div><div>02 <span>Theo dõi request</span></div><div>03 <span>Giám sát policy</span></div></div></div>
+      <Typography variant="caption">Console quản trị dữ liệu AI</Typography>
+    </div>
+    <div className="login-form-wrap"><Paper variant="outlined" component="form" onSubmit={login} className="login-card">
+      <Typography variant="overline" color="primary">Chào mừng trở lại</Typography><Typography component="h2" variant="h5">Đăng nhập tài khoản</Typography>
+      <p className="muted">Sử dụng tài khoản quản trị proxy của bạn.</p>
+      <TextField label="Tên đăng nhập" name="username" autoComplete="username" required slotProps={{ htmlInput: { maxLength: 64 } }} fullWidth />
+      <TextField label="Mật khẩu" name="password" type="password" autoComplete="current-password" required fullWidth />
+      <p className="error" role="alert">{loginError}</p>
+      <FixedButton className="primary w-wide" type="submit" disabled={loggingIn}>{loggingIn ? 'Đang đăng nhập…' : 'Đăng nhập'}</FixedButton>
+    </Paper></div>
+  </section>;
   const context = { me, isAdmin: me.role === 'admin', api, flash, clearSession, navigate, draft, setDraft, dirty, pendingEndpoint, setPendingEndpoint };
   return <AdminContext.Provider value={context}>
-    <header className="topbar">
-      <div className="brand"><span className="logo sm" aria-hidden="true" />Proxy Admin</div>
-      <Tabs value={tab} onChange={(_, value) => navigate(value)} variant="scrollable" scrollButtons="auto" aria-label="Trang quản trị">
-        {TABS.map(([key, label]) => <Tab key={key} value={key} label={label} id={`nav-${key}`} aria-controls={`tab-${key}`} />)}
-      </Tabs>
-      <div className="who"><Avatar className="avatar">{me.username.slice(0, 1)}</Avatar><span className="who-name"><b>{me.username}</b><span>{context.isAdmin ? 'Quản trị' : 'Chỉ xem'}</span></span>
-        <FixedButton className="ghost" onClick={logout}>Đăng xuất</FixedButton></div>
-    </header>
-    <main key={me.username}>
-      {TABS.map(([key]) => <section key={key} id={`tab-${key}`} className="tab-panel" role="tabpanel" aria-labelledby={`nav-${key}`} hidden={tab !== key}>
+    <Shell me={me} tab={tab} navigate={navigate} onLogout={logout}>
+      {TABS.map(([key, label]) => <section key={key} id={`tab-${key}`} className="tab-panel" role="region" aria-label={label} hidden={tab !== key}>
         {key === 'endpoints' && <Endpoints active={tab === key} />}
         {key === 'seen' && <Seen active={tab === key} />}
         {key === 'versions' && <Versions active={tab === key} />}
         {key === 'traces' && <Traces active={tab === key} preset={preset} />}
         {key === 'monitoring' && <Monitoring active={tab === key} />}
       </section>)}
-    </main>
+    </Shell>
     <Snackbar open={!!notice} key={notice?.id} autoHideDuration={notice?.error ? 10000 : 5000} onClose={() => setNotice(null)} anchorOrigin={{ vertical: 'top', horizontal: 'right' }}>
       <Alert severity={notice?.error ? 'error' : 'success'} onClose={() => setNotice(null)}>{notice?.message}</Alert>
     </Snackbar>

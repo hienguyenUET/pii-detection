@@ -123,6 +123,8 @@ Một version policy gồm `policy.json`, `regex.json`, `names.json`, `dictionar
 
 Admin UI ghi mỗi lần lưu thành version mới (tác giả là tài khoản đăng nhập), có thể kích hoạt lại version cũ. Role `viewer` chỉ xem. Tab **Đã gặp** chỉ lưu host, method, path đã chuẩn hoá (id thay bằng `{id}`) và tên khoá của body, không có nội dung.
 
+Admin UI dùng bố cục dashboard Material: sidebar trên desktop, Drawer điều hướng trên mobile; theme màu/typography tập trung tại `network/admin/ui/src/main.jsx`. Các control dùng MUI Select, TextField, Checkbox và Button; nút có kích thước cố định. Font Roboto được build và phục vụ cùng ứng dụng, không tải font từ bên ngoài lúc mở trang.
+
 Tab **Traces** ([thiết kế](docs/design/2026-12-10-admin-traces.md), [tách Monitoring](docs/design/2026-12-11-admin-monitoring.md)) đọc `traces.db` ở chế độ chỉ đọc (`PROXY_TRACE_DB`), tự tải lại mỗi 5 giây. Mỗi request có người gửi (ứng dụng theo User-Agent, IP máy), kết quả (qua / đã lọc = che rồi gửi / bị chặn / lỗi), bước đã chặn ("Chặn bởi"), version policy và service đã tìm thấy dữ liệu. Màu cố định theo service: Từ điển, Regex, Rule tên, NER, OCR, VLM (luôn kèm tên).
 
 - Bộ lọc chính: tìm kiếm, khoảng thời gian (có tự chọn từ–đến), kết quả. Điều kiện khi bấm số liệu Monitoring (service, version, nhãn...) hiện thành nhãn có thể bỏ; tải thêm và xuất JSONL theo đúng bộ lọc (admin, tối đa 200 trace).

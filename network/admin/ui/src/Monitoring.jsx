@@ -1,5 +1,5 @@
 import { Children, useEffect, useRef, useState } from 'react';
-import { ButtonBase, Tab, Tabs, Tooltip } from '@mui/material';
+import { ButtonBase, Tab, Tabs, Tooltip, Paper, Checkbox } from '@mui/material';
 import { FixedButton, FilterSelect, opts, query, useAdmin } from './ui.jsx';
 import { SERVICES, RESULTS, RESULT, BLOCKED_BY, appName, num, pct, duration, localTime } from './traceData.js';
 import { flowDiagram, FLOW_LAYOUT, serviceChip } from './TraceViews.jsx';
@@ -132,7 +132,7 @@ export default function Monitoring({
       ...preset
     });
   }
-  const card = (title, hint, ...body) => <section className={"card chart"}><h3>{title}</h3>{hint ? <p className={"muted small"}>{hint}</p> : null}{body}</section>;
+  const card = (title, hint, ...body) => <Paper className={"card chart"} variant="outlined" component="section"><h3>{title}</h3>{hint ? <p className={"muted small"}>{hint}</p> : null}{body}</Paper>;
   const noData = (text = "Không có số liệu trong khoảng đã chọn.") => <p className={"muted"}>{text}</p>;
   function kpi(label, value, hint, onClick) {
     const content = <><div className="kpi-label">{label}</div><div className="kpi-value">{value}</div><div className="kpi-hint">{hint || ''}</div></>;
@@ -385,7 +385,11 @@ export default function Monitoring({
       const m = meta.get(version) || {},
         s = stats.get(version);
       const lat = s && s.latency ? s.latency : {};
-      return <tr key={_index3} className={picked.includes(version) ? "selected" : ""}><td><input type={"checkbox"} checked={picked.includes(version)} aria-label={`Chọn version ${version} để so sánh`} onChange={event => toggle(version, event.target.checked)} /></td><td><strong>{version ? `v${version}` : "không rõ"}</strong>{m.active ? <span className={"badge active"}>{" đang dùng"}</span> : null}</td><td>{m.created_at ? localTime(m.created_at) : "—"}<div className={"keys"}>{m.author || ""}</div></td><td><div className={"preview"}>{m.note || ""}</div></td><td className={"num"}>{s ? num(s.requests) : "—"}</td><td className={"num"}>{s ? pct(s.results.filtered, s.requests) : "—"}</td><td className={"num"}>{s ? pct(s.results.blocked, s.requests) : "—"}</td><td className={"num"}>{s ? num(s.masked) : "—"}</td><td className={"num"}>{s ? duration((lat.total || {}).p95) : "—"}</td><td className={"num"}>{s ? duration((lat.inspect || {}).p95) : "—"}</td><td>{s ? <div className={"chips"}>{SERVICES.filter(([k]) => s.services[k]).map(([k]) => serviceChip(k, ` ${num(s.services[k])}`))}</div> : null}</td><td>{s ? <FixedButton className={"btn w-btn"} type={"button"} onClick={() => toTraces({
+      return <tr key={_index3} className={picked.includes(version) ? "selected" : ""}><td><Checkbox checked={picked.includes(version)} onChange={event => toggle(version, event.target.checked)} slotProps={{
+            input: {
+              "aria-label": `Chọn version ${version} để so sánh`
+            }
+          }} /></td><td><strong>{version ? `v${version}` : "không rõ"}</strong>{m.active ? <span className={"badge active"}>{" đang dùng"}</span> : null}</td><td>{m.created_at ? localTime(m.created_at) : "—"}<div className={"keys"}>{m.author || ""}</div></td><td><div className={"preview"}>{m.note || ""}</div></td><td className={"num"}>{s ? num(s.requests) : "—"}</td><td className={"num"}>{s ? pct(s.results.filtered, s.requests) : "—"}</td><td className={"num"}>{s ? pct(s.results.blocked, s.requests) : "—"}</td><td className={"num"}>{s ? num(s.masked) : "—"}</td><td className={"num"}>{s ? duration((lat.total || {}).p95) : "—"}</td><td className={"num"}>{s ? duration((lat.inspect || {}).p95) : "—"}</td><td>{s ? <div className={"chips"}>{SERVICES.filter(([k]) => s.services[k]).map(([k]) => serviceChip(k, ` ${num(s.services[k])}`))}</div> : null}</td><td>{s ? <FixedButton className={"btn w-btn"} type={"button"} onClick={() => toTraces({
             version: String(version)
           })}>{"Xem trace"}</FixedButton> : null}</td></tr>;
     });
@@ -603,16 +607,16 @@ export default function Monitoring({
     }} variant="scrollable" scrollButtons="auto" aria-label="Monitoring">
       {MO_SUBS.map(([key, label]) => <Tab key={key} value={key} label={label} id={`monitor-${key}`} aria-controls="monitor-panel" />)}
     </Tabs>
-    <form className="card filters" onSubmit={e => {
+    <Paper className="card filters" onSubmit={e => {
       e.preventDefault();
       load();
-    }}>
+    }} variant="outlined" component="form">
       {select('range', 'Khoảng thời gian', MO_RANGES)}
       {select('version', 'Version policy', opts(facets.versions, 'Mọi version', v => v ? `Version ${v}` : 'Không rõ version'))}
       <FixedButton className="ghost" onClick={() => updateFilters({
         range: '7d'
       })}>Bỏ lọc</FixedButton><span className="spacer" /><FixedButton disabled={loading} onClick={load}>Tải lại</FixedButton>
-    </form>
+    </Paper>
     {data?.empty && <p className="muted empty">Chưa có số liệu: proxy chưa ghi request nào.</p>}
     <div key={sub} id="monitor-panel" role="tabpanel" aria-labelledby={`monitor-${sub}`} className="mo-page">
       {!data ? <p role="status">Đang tải…</p> : !data.empty && data.overview ? Children.toArray(pages[sub](data)) : null}

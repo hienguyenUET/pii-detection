@@ -1,20 +1,23 @@
 import { createContext, useContext } from 'react';
-import { Button, NativeSelect } from '@mui/material';
+import { Button, MenuItem, Select } from '@mui/material';
 
 export const AdminContext = createContext(null);
 export const useAdmin = () => useContext(AdminContext);
 
-export function FixedButton({ className = '', children, ...props }) {
-  return <Button variant="outlined" type="button" {...props} className={`btn ${className}`}>
+export function FixedButton({ className = '', children, variant, ...props }) {
+  const classes = className.split(/\s+/);
+  return <Button type="button" variant={variant || (classes.includes('primary') ? 'contained' : classes.includes('ghost') || classes.includes('icon') ? 'text' : 'outlined')}
+    color={classes.includes('danger') ? 'error' : 'primary'} {...props} className={`btn ${className}`}>
     <span className="button-label">{children}</span>
   </Button>;
 }
 
-export function FilterSelect({ options, value = '', onChange, label, ...props }) {
-  return <NativeSelect disableUnderline value={value} onChange={onChange} className="filter-select"
-    inputProps={{ 'aria-label': label, ...props }}>
-    {options.map(([key, text]) => <option key={key} value={key}>{text}</option>)}
-  </NativeSelect>;
+export function FilterSelect({ options, value = '', onChange, label, disabled, className = '', name, ...inputProps }) {
+  return <Select size="small" displayEmpty value={value} onChange={onChange} disabled={disabled} name={name}
+    error={!!inputProps['aria-invalid']} className={`filter-select ${className}`} inputProps={{ 'aria-label': label, ...inputProps }}>
+    {value !== '' && !options.some(([key]) => String(key) === String(value)) && <MenuItem value={value}>{value}</MenuItem>}
+    {options.map(([key, text]) => <MenuItem key={key} value={key}>{text}</MenuItem>)}
+  </Select>;
 }
 
 export const clone = (value) => structuredClone(value);

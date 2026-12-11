@@ -468,7 +468,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def static(self, path: str) -> None:
         name = "index.html" if path in ("/", "/index.html") else path.lstrip("/")
-        if not re.fullmatch(r"[a-z0-9_-]+\.(html|js|css|svg)", name):
+        if not re.fullmatch(r"[a-z0-9_-]+\.(html|js|css|svg|woff2)", name):
             raise HttpError(404, "không có file này")
         file = STATIC / name
         if not file.is_file():
