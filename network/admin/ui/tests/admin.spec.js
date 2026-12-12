@@ -408,7 +408,6 @@ test('Traces, panel chi tiết 2 cột, Monitoring, logout và quyền viewer', 
   await expect(page.locator('#monitor-panel svg').first()).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('monitoring.png'), fullPage: true, animations: 'disabled' });
   const monitoring = page.locator('#tab-monitoring');
-  await expect(monitoring.getByRole('tab')).toHaveText(['Tổng quan', 'Dịch vụ']);
   await monitoring.getByRole('tab', { name: 'Dịch vụ', exact: true }).click();
   await expect(page.getByRole('region', { name: 'Service Proxy' })).toBeVisible();
   await monitoring.getByRole('tab', { name: 'Tổng quan', exact: true }).click();
@@ -436,26 +435,41 @@ test('Traces, panel chi tiết 2 cột, Monitoring, logout và quyền viewer', 
   expect(errors).toEqual([]);
 });
 
-test('Monitoring: hai tab, hash cũ về Tổng quan, 6 KPI (Lỗi và Huỷ tách riêng), không hiển thị phiên bản', async ({ page }, testInfo) => {
+test('Monitoring: biểu đồ theo nhóm, hash cũ về Tổng quan, 6 KPI (Lỗi và Huỷ tách riêng), không hiển thị phiên bản', async ({ page }, testInfo) => {
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await login(page);
   await nav(page, 'Monitoring');
   const monitoring = page.locator('#tab-monitoring');
-  await expect(monitoring.getByRole('tab')).toHaveText(['Tổng quan', 'Dịch vụ']);
+  await expect(monitoring.getByRole('tab')).toHaveText(['Tổng quan', 'Nguồn', 'Bảo vệ dữ liệu', 'Hiệu năng', 'Tài nguyên', 'Dịch vụ']);
   await expect(page.getByRole('combobox', { name: 'Khoảng thời gian', exact: true })).toContainText('7 ngày');
   await expect(page.locator('#monitor-panel .kpi')).toHaveCount(6);
   await expect(page.locator('#monitor-panel .kpi-label')).toHaveText(['Tổng request', 'Cho qua', 'Đã che rồi gửi', 'Bị chặn', 'Lỗi', 'Huỷ']);
   await expect(monitoring.locator('.kpi-value')).toHaveText(['54', '51', '2', '1', '0', '0']);
   await expect(monitoring.locator('.kpi-hint').first()).toContainText('Đã gửi 53');
   await expect(monitoring.getByText('Có mã phản hồi cho 53 / 53 request đã gửi.')).toBeVisible();
-  await expect(monitoring.getByText('CUSTOMER_NAME · 4')).toBeVisible();
-  await expect(monitoring.getByRole('table', { name: 'Độ trễ theo bước' })).toContainText('Inspector');
-  await expect(monitoring.locator('svg.plot')).toHaveCount(2);
+  await expect(monitoring.locator('.mo-ring')).toContainText('100%');
+  await expect(monitoring.locator('svg.plot')).toHaveCount(1);
   await expect(monitoring).not.toContainText(/bản sửa|phiên bản|policy|\br\d+\b/i);
-  await expect(monitoring.locator('.hbar-label')).toHaveText(['Endpoint', 'Từ điển']);
-  await expect(monitoring.locator('.hbar-num')).toHaveText(['1 (100%)', '2 (3.7%)']);
   await page.screenshot({ path: testInfo.outputPath('monitoring-overview.png'), fullPage: true, animations: 'disabled' });
+  await choose(page, 'Khoảng thời gian', '30 ngày');
+  await monitoring.getByRole('tab', { name: 'Bảo vệ dữ liệu' }).click();
+  await expect(monitoring.getByRole('tabpanel', { name: 'Bảo vệ dữ liệu' })).toBeVisible();
+  await expect(monitoring.locator('svg .r-masked').first()).toBeVisible();
+  await expect(monitoring.locator('button.hbar .hbar-label')).toHaveText(['Endpoint', 'Từ điển', 'CUSTOMER_NAME']);
+  await expect(monitoring.locator('button.hbar .hbar-num')).toHaveText(['1 (100%)', '2 (3.7%)', '4']);
+  await page.screenshot({ path: testInfo.outputPath('monitoring-protection.png'), fullPage: true, animations: 'disabled' });
+  await monitoring.getByRole('tab', { name: 'Hiệu năng' }).click();
+  await expect(monitoring.getByRole('img', { name: 'Độ trễ p95 theo thời gian' })).toBeVisible();
+  await expect(monitoring.getByRole('table', { name: 'Độ trễ theo bước' })).toContainText('Inspector');
+  await expect(monitoring.locator('.mo-percentile .p95').first()).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath('monitoring-performance.png'), fullPage: true, animations: 'disabled' });
+  await monitoring.getByRole('tab', { name: 'Tài nguyên' }).click();
+  await expect(monitoring.getByRole('combobox')).toContainText('30 ngày');
+  await expect(monitoring.locator('svg .r-input_tokens').first()).toBeVisible();
+  await expect(monitoring.locator('svg .r-output_tokens').first()).toBeVisible();
+  await expect(page).toHaveURL(/#monitoring\/usage$/);
+  await page.screenshot({ path: testInfo.outputPath('monitoring-usage.png'), fullPage: true, animations: 'disabled' });
   // Hash cũ của hai tab đã bỏ về Tổng quan; #monitoring/services giữ nguyên.
   for (const old of ['#monitoring/versions', '#monitoring/latency']) {
     await page.goto(`/${old}`);
@@ -474,13 +488,21 @@ test('Monitoring trên điện thoại, viewer mở đúng nguồn và kết qu�
   await nav(page, 'Monitoring');
   const panel = page.locator('#monitor-panel');
   await expect(panel.locator('.kpi-value')).toHaveText(['54', '51', '2', '1', '0', '0']);
-  await expect(panel.locator('.mo-stats').first().locator('dd')).toHaveText(['50', '1']);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
+  await expect(page.getByRole('tab', { name: 'Dịch vụ', exact: true })).toBeInViewport({ ratio: 1 });
   await page.screenshot({ path: testInfo.outputPath('monitoring-mobile.png'), fullPage: true, animations: 'disabled' });
+  for (const name of ['Bảo vệ dữ liệu', 'Hiệu năng', 'Tài nguyên', 'Nguồn']) {
+    await page.getByRole('tab', { name, exact: true }).click();
+    await expect(page.getByRole('tabpanel', { name, exact: true })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
+    if (name === 'Bảo vệ dữ liệu') await expect(panel.locator('div.hbar .hbar-num')).toHaveText(['50 (98%)', '1 (2.0%)']);
+  }
   const group = panel.getByRole('group', { name: 'Nhóm theo' });
   await group.getByText('Endpoint').click();
   await expect(panel.getByRole('table', { name: 'Request theo Endpoint' })).toContainText('messages');
   await group.getByText('Model').click();
+  await expect(panel.locator('.mo-sources .hbar-label')).toContainText(['claude-x']);
+  await page.screenshot({ path: testInfo.outputPath('monitoring-sources-mobile.png'), fullPage: true, animations: 'disabled' });
   await panel.getByRole('button', { name: 'claude-x · Cho qua · 51' }).click();
   const traces = page.locator('#tab-traces');
   await expect(traces.locator('.trace-fields')).toContainText('Model: claude-x');
@@ -489,7 +511,29 @@ test('Monitoring trên điện thoại, viewer mở đúng nguồn và kết qu�
   await expect(traces).not.toContainText('10.9.8.7');
 });
 
-test('Monitoring tự làm mới khi xem Tổng quan và dừng khi tắt hoặc chuyển sang Dịch vụ', async ({ page }) => {
+test('Monitoring phân biệt lỗi kết nối với mã HTTP và số liệu ảnh với token', async ({ page }) => {
+  await login(page);
+  await page.route('**/api/monitoring?*', async route => {
+    const data = await (await route.fetch()).json();
+    Object.assign(data.overview, {
+      http: { '2xx': 30, '4xx': 8, '5xx': 2 }, failures: { upstream_error: 2, cancelled: 1 },
+      results: { passed: 48, filtered: 2, blocked: 1, error: 2, cancelled: 1 },
+      images: { clean: 7, masked: 2, blocked: 1 },
+    });
+    data.overview.totals.requests_with_usage = 0;
+    await route.fulfill({ json: data });
+  });
+  await nav(page, 'Monitoring');
+  const panel = page.locator('#monitor-panel');
+  await expect(panel.locator('.mo-ring')).toContainText('75%');
+  await expect(panel.locator('.hbar-num')).toHaveText(['2', '1']);
+  await page.getByRole('tab', { name: 'Tài nguyên' }).click();
+  await expect(panel.getByText('Chưa có số liệu token.')).toBeVisible();
+  await expect(panel.locator('svg.plot')).toHaveCount(0);
+  await expect(panel.locator('section').filter({ hasText: 'Kết quả xử lý ảnh' }).locator('.hbar-num')).toHaveText(['7', '2', '1', '0']);
+});
+
+test('Monitoring dùng chung số liệu giữa các tab, dừng tự tải khi tắt hoặc chuyển sang Dịch vụ', async ({ page }) => {
   await page.clock.install();
   await login(page);
   let loads = 0;
@@ -499,6 +543,7 @@ test('Monitoring tự làm mới khi xem Tổng quan và dừng khi tắt hoặc
   await expect(panel.locator('.kpi')).toHaveCount(6);
   const auto = panel.getByRole('checkbox', { name: 'Tự tải mỗi 30 giây' });
   await auto.uncheck();
+  await page.getByRole('tab', { name: 'Hiệu năng' }).click();
   await page.clock.fastForward(31000);
   expect(loads).toBe(1);
   await auto.check();

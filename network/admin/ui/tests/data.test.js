@@ -110,12 +110,14 @@ test('khoá dòng gộp và trace khác nhau kể cả cùng khoá số', () => 
   assert.notEqual(rowKey({ kind: 'trace', key: '42' }), rowKey({ kind: 'tunnel', key: '42' }));
 });
 
-test('hash Monitoring: Version và Hiệu năng đã bỏ về Tổng quan, Dịch vụ giữ nguyên', () => {
+test('hash Monitoring: giữ tab hợp lệ, link cũ về Tổng quan', () => {
   assert.equal(routeOf('#monitoring/versions').hash, '#monitoring/overview');
   assert.equal(routeOf('#monitoring/latency').hash, '#monitoring/overview');
   assert.equal(routeOf('#monitoring').hash, '#monitoring/overview');
   assert.equal(routeOf('#monitoring/services').hash, '#monitoring/services');
-  assert.equal(routeOf('#monitoring/services').sub, 'services');
+  for (const tab of ['overview', 'sources', 'protection', 'performance', 'usage', 'services']) {
+    assert.equal(routeOf(`#monitoring/${tab}`).sub, tab);
+  }
 });
 
 test('cửa sổ Traces từ metrics: làm tròn đầu giờ, biên trên loại trừ, Tất cả giữ cửa sổ mở', () => {

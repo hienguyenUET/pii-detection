@@ -2,11 +2,13 @@ import { Children, useEffect, useRef, useState } from 'react';
 import { ButtonBase, Checkbox, FormControlLabel, Tab, Tabs, Tooltip, Paper, useMediaQuery } from '@mui/material';
 import { FixedButton, FilterSelect, useAdmin } from './ui.jsx';
 import { Icon } from './icons.jsx';
-import { BLOCKED_BY, SERVICES, appName, metricWindow, num, pct, duration, localTime } from './traceData.js';
+import { BLOCKED_BY, MONITOR_TABS, SERVICES, routeOf, appName, metricWindow, num, pct, duration, localTime } from './traceData.js';
 import ServiceHealth from './ServiceHealth.jsx';
 
-const MO_SUBS = [['overview', 'Tổng quan'], ['services', 'Dịch vụ']];
 const MO_RANGES = [['24h', '24 giờ'], ['7d', '7 ngày'], ['30d', '30 ngày'], ['90d', '90 ngày'], ['all', 'Tất cả']];
+const compact = new Intl.NumberFormat('vi-VN', { notation: 'compact', maximumFractionDigits: 2 });
+const TOKENS = [['input_tokens', 'Token vào'], ['output_tokens', 'Token ra']];
+const HTTP = [['1xx', 'cancelled'], ['2xx', 'passed'], ['3xx', 'filtered'], ['4xx', 'error'], ['5xx', 'blocked']];
 const GROUPS = [['app', 'Ứng dụng'], ['endpoint', 'Endpoint'], ['model', 'Model']];
 const OUTCOMES = [['passed', 'Cho qua'], ['filtered', 'Đã che rồi gửi'], ['blocked', 'Bị chặn'], ['error', 'Lỗi'], ['cancelled', 'Huỷ']];
 const STEPS = { total: 'Tổng qua proxy', inspect: 'Inspector', upstream: 'Upstream', policy: 'Đọc cấu hình',
@@ -23,34 +25,68 @@ function card(title, hint, body) {
   </Paper>;
 }
 
-function stats(rows) {
-  return <dl className="mo-stats">{rows.map(([label, value]) =>
-    <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>;
+function hbars(rows, total) {
+  const max = total || Math.max(1, ...rows.map(row => row.value));
+  return <div className="hbars">{rows.map(({ label, value, cls, onclick, key = label }) => {
+    const body = <>
+      <span className="hbar-label">{label}</span>
+      <span className="hbar-track"><i className={cls} style={{ width: `${100 * value / max}%` }} /></span>
+      <span className="hbar-num">{num(value)}{total > 0 && <span className="muted"> ({pct(value, total)})</span>}</span>
+    </>;
+    return onclick ? <ButtonBase key={key} className="hbar" onClick={onclick} title={`Xem Traces · ${label}`}>{body}</ButtonBase>
+      : <div key={key} className="hbar">{body}</div>;
+  })}</div>;
 }
 
-function hbars(rows, total) {
-  return <div className="hbars">{rows.map(({ key, label, value, cls, onclick }) =>
-    <ButtonBase key={key} className="hbar" onClick={onclick} title={`Xem Traces · ${label}`}>
-      <span className="hbar-label">{label}</span>
-      <span className="hbar-track"><i className={cls} style={{ width: `${100 * value / total}%` }} /></span>
-      <span className="hbar-num">{num(value)} <span className="muted">({pct(value, total)})</span></span>
-    </ButtonBase>)}</div>;
+function httpChart(http, count) {
+  let offset = 0;
+  const stops = HTTP.map(([key, color]) => {
+    const start = offset;
+    offset += 100 * (http[key] || 0) / count;
+    return `var(--r-${color}) ${start}% ${offset}%`;
+  });
+  return <div className="mo-http">
+    <div className="mo-ring" style={{ background: `conic-gradient(${stops.join(',')})` }}>
+      <div><strong>{pct(http['2xx'] || 0, count)}</strong>HTTP 2xx</div>
+    </div>
+    <div>{HTTP.map(([key, color]) => <div key={key} className="mo-status">
+      <i className={`swatch r-${color}`} />{key}<b>{num(http[key] || 0)}</b>
+      <span className="muted">{pct(http[key] || 0, count)}</span>
+    </div>)}</div>
+  </div>;
+}
+
+function legend(series) {
+  return <div className="legend">{series.map(([key, label]) =>
+    <span key={key}><i className={`swatch r-${key}`} />{label}</span>)}</div>;
 }
 
 function Sources({ groups, toTraces }) {
   const [group, setGroup] = useState('app');
+  const rows = groups[group];
+  const max = Math.max(1, ...rows.map(row => row.requests));
+  const sourceName = name => group === 'app' ? appName(name) : name || 'Không rõ';
   const title = GROUPS.find(([key]) => key === group)[1];
   return <Paper className="card chart" variant="outlined" component="section">
     <div className="mo-source-head"><h3>Request theo nguồn</h3>
       <div role="group" aria-label="Nhóm theo">{GROUPS.map(([key, label]) =>
         <ButtonBase key={key} aria-pressed={key === group} onClick={() => setGroup(key)}>{label}</ButtonBase>)}</div>
     </div>
+    <div className="mo-sources" aria-hidden="true">
+      {rows.map(({ name, results, requests }) => <div key={name} className="hbar">
+        <span className="hbar-label">{sourceName(name)}</span>
+        <span className="hbar-track">{OUTCOMES.map(([key, label]) => results[key] > 0 &&
+          <i key={key} className={`r-${key}`} title={`${label} · ${num(results[key])}`} style={{ width: `${100 * results[key] / max}%` }} />)}</span>
+        <b className="hbar-num">{num(requests)}</b>
+      </div>)}
+      {legend(OUTCOMES)}
+    </div>
     <div className="table-scroll"><table className="grid" aria-label={`Request theo ${title}`}>
       <thead><tr><th>{title}</th><th className="num">Tổng</th>
         {OUTCOMES.map(([key, label]) => <th className="num" key={key}><i className={`swatch r-${key}`} /> {label}</th>)}
         <th className="num">Tỷ lệ chặn</th></tr></thead>
-      <tbody>{groups[group].map(({ name, requests, results }) => {
-        const label = group === 'app' ? appName(name) : name || 'Không rõ';
+      <tbody>{rows.map(({ name, requests, results }) => {
+        const label = sourceName(name);
         // Traces tách theo dấu phẩy, metrics chỉ giữ 100 ký tự đầu của model.
         const exact = name && name.trim() === name && !name.includes(',') && name.length <= 300 && !(group === 'model' && name.length >= 100);
         function cell(n, result, outcome) {
@@ -69,7 +105,10 @@ function Sources({ groups, toTraces }) {
 
 export default function Monitoring({ active }) {
   const { api, navigate } = useAdmin();
-  const [sub, setSub] = useState(() => location.hash === '#monitoring/services' ? 'services' : 'overview');
+  const [sub, setSub] = useState(() => {
+    const route = routeOf(location.hash);
+    return route.tab === 'monitoring' ? route.sub : 'overview';
+  });
   const [data, setData] = useState(null);
   const [range, setRange] = useState('7d');
   const [loading, setLoading] = useState(false);
@@ -79,7 +118,7 @@ export default function Monitoring({ active }) {
   const onServices = sub === 'services';
   useEffect(() => {
     const sync = () => {
-      if (location.hash.startsWith('#monitoring')) setSub(location.hash === '#monitoring/services' ? 'services' : 'overview');
+      if (location.hash.startsWith('#monitoring')) setSub(routeOf(location.hash).sub || 'overview');
     };
     window.addEventListener('popstate', sync);
     return () => window.removeEventListener('popstate', sync);
@@ -100,11 +139,13 @@ export default function Monitoring({ active }) {
     }
   }
   useEffect(() => {
-    if (!active) return;
-    history.replaceState(null, '', `#monitoring/${sub}`);
-    if (!onServices) load();
+    if (!active || onServices) return;
+    load();
     return () => { sequence.current++; };
-  }, [active, range, sub]);
+  }, [active, range, onServices]);
+  useEffect(() => {
+    if (active) history.replaceState(null, '', `#monitoring/${sub}`);
+  }, [active, sub]);
   useEffect(() => {
     if (!active || onServices || !auto || loading) return;
     const timer = setInterval(() => { if (!document.hidden) load(); }, 30000);
@@ -122,7 +163,7 @@ export default function Monitoring({ active }) {
   }
 
   const narrow = useMediaQuery('(max-width: 600px)');
-  const W = narrow ? 340 : 620, H = 212, L = 55, R = 16, T = 20, B = 28;
+  const W = narrow ? 340 : 620, H = 212, L = 65, R = 16, T = 20, B = 28;
   const noData = text => <p className="muted mo-empty">{text}</p>;
   // Trục 4 khoảng: bước tròn (1 / 2 / 2,5 / 5 × 10^n) để vạch chia là số chẵn.
   function niceMax(value) {
@@ -157,33 +198,31 @@ export default function Monitoring({ active }) {
       root.push(<text x={Math.min(W - 42, L + bw * (i + 0.5))} y={H - 8} className={"tick"} textAnchor="middle">{timeLabel(b.t, step)}</text>);
     });
   }
-  // Cột chồng theo kết quả (qua / đã lọc / bị chặn / lỗi) cho từng ô thời gian.
-  function resultTimeline(timeline) {
+  function columns(timeline, series, title) {
     if (!timeline || !timeline.buckets.length) return noData("Chưa có request.");
     const buckets = timeline.buckets,
       step = timeline.bucket_seconds;
-    const totals = buckets.map(b => OUTCOMES.reduce((sum, [k]) => sum + b[k], 0));
+    const totals = buckets.map(b => series.reduce((sum, [k]) => sum + b[k], 0));
     const max = Math.max(4, Math.ceil(niceMax(Math.max(...totals)) / 4) * 4);
     const root = [];
-    const chart = children => <svg className="plot" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={"Số request theo thời gian và kết quả"}>{Children.toArray(children)}</svg>;
-    axes(root, max, buckets, step, v => num(Math.round(v)));
+    const chart = children => <svg className="plot" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={title}>{Children.toArray(children)}</svg>;
+    axes(root, max, buckets, step, v => v >= 1e6 ? compact.format(v) : num(Math.round(v)));
     const bw = (W - L - R) / buckets.length;
     const gap = bw > 6 ? 2 : 0;
     buckets.forEach((b, i) => {
       const x = L + bw * i + gap / 2;
       let y = H - B;
       const g = [];
-      const order = OUTCOMES.map(([key]) => key).filter(k => b[k]);
+      const order = series.map(([key]) => key).filter(k => b[k]);
       order.forEach((key, j) => {
         const h = (H - T - B) * b[key] / max;
         y -= h;
         g.push(<rect x={x} y={y + (j ? 1 : 0)} width={Math.max(bw - gap, 1)} height={Math.max(h - (j ? 1 : 0), 0.5)} rx={j === order.length - 1 && bw > 8 ? 2 : 0} className={`r-${key}`} />);
       });
       g.unshift(<rect x={L + bw * i} y={T} width={bw} height={H - T - B} className={"hit"} />);
-      root.push(tipOn(<g tabIndex={totals[i] ? 0 : -1}>{Children.toArray(g)}</g>, `${timeLabel(b.t, step)}\n${OUTCOMES.map(([k, label]) => `${label}: ${num(b[k])}`).join("\n")}\nGiá trị đã che: ${num(b.masked)}`));
+      root.push(tipOn(<g tabIndex={totals[i] ? 0 : -1}>{Children.toArray(g)}</g>, `${timeLabel(b.t, step)}\n${series.map(([k, label]) => `${label}: ${num(b[k])}`).join("\n")}${series === OUTCOMES ? `\nGiá trị đã che: ${num(b.masked)}` : ''}`));
     });
-    return <div>{chart(root)}<div className="legend">{OUTCOMES.map(([key, label]) =>
-      <span key={key}><i className={`swatch r-${key}`} />{label}</span>)}</div></div>;
+    return <div>{chart(root)}{series.length > 1 && legend(series)}</div>;
   }
 
   // Đường p95 (một trục, cùng đơn vị ms): tổng thời gian qua proxy và thời gian inspector.
@@ -222,25 +261,96 @@ export default function Monitoring({ active }) {
     return <div>{chart(root)}<div className={"legend"}>{series.map(([, label, cls], _index2) => <span key={_index2}><i className={`swatch ${cls}-sw`} />{label}</span>)}</div></div>;
   }
 
-  function renderOverview() {
+  function renderMetrics() {
     const { overview: o, timeline, groups } = data;
     const { totals: t, results: r, latency, images, failures = {}, http = {} } = o;
     const total = t.requests;
-    if (!total) return <p className="empty muted" role="status">Không có request trong khoảng này.</p>
+    if (!total) return <p className="empty muted" role="status">Không có request trong khoảng này.</p>;
+    const step = timeline.bucket_seconds;
+    const interval = `Mỗi cột ${step >= 86400 ? step / 86400 + ' ngày' : step / 3600 + ' giờ'}`;
+    if (sub === 'sources') return groups?.app ? <Sources groups={groups} toTraces={toTraces} /> : noData('Chưa có số liệu theo nguồn.');
+
+    if (sub === 'protection') {
+      const scanned = o.passed_scanned;
+      const blockedRows = Object.entries(o.blocked_by).map(([by, value]) => ({
+        key: by, label: by === 'policy_error' ? 'Lỗi cấu hình' : BLOCKED_BY[by] || by || 'Không rõ', value, cls: 'r-blocked',
+        onclick: () => toTraces({ result: 'blocked', blocked_by: by })
+      }));
+      const detectors = SERVICES.filter(([key]) => o.service_requests[key]).map(([key, label]) => ({
+        key, label, value: o.service_requests[key], cls: `svc s-${key}`, onclick: () => toTraces({ service: key })
+      }));
+      const labels = new Map();
+      for (const { label, count } of o.labels) labels.set(label, (labels.get(label) || 0) + count);
+      const topLabels = [...labels].sort((a, b) => b[1] - a[1]).slice(0, 6);
+      return <>
+        <div className="mo-split">
+          {card('Giá trị đã che theo thời gian', `${interval} · ${num(t.masked)} giá trị đã che, ${num(t.allowed)} được phép`,
+            t.masked ? columns(timeline, [['masked', 'Giá trị đã che']], 'Giá trị đã che theo thời gian') : noData('Không có giá trị đã che.'))}
+          {card('Nguyên nhân chặn', `${num(r.blocked)} request bị chặn · ${pct(r.blocked, total)} tổng request`, <>
+            {r.blocked ? hbars(blockedRows, r.blocked) : noData('Không có request bị chặn.')}
+            <h3 className="mo-divider">Cho qua không che</h3>
+            <p className="muted small">Nhóm không quét gồm cả request rỗng và handshake WebSocket.</p>
+            {scanned == null || !r.passed ? noData('Chưa có số liệu quét.') : hbars([
+              { label: 'Có bước quét', value: scanned, cls: 'r-passed' },
+              { label: 'Không có bước quét', value: r.passed - scanned, cls: 'r-cancelled' },
+            ], r.passed)}
+          </>)}
+        </div>
+        <div className="mo-pair">
+          {card('Request theo bộ dò', 'Tỷ lệ trên tổng request. Một request có thể khớp nhiều bộ dò.',
+            detectors.length ? hbars(detectors, total) : noData('Chưa có phát hiện.'))}
+          {card('Nhãn phổ biến', 'Tối đa 6 nhãn có nhiều lượt phát hiện nhất.',
+            topLabels.length ? hbars(topLabels.map(([label, value]) => ({
+              label, value, cls: 'r-filtered', onclick: () => toTraces({ label }),
+            }))) : noData('Chưa có nhãn.'))}
+        </div>
+      </>;
+    }
+
+    if (sub === 'usage') return <>
+      {t.requests_with_usage ? <div className="mo-split">
+        {card('Token theo thời gian', interval, columns(timeline, TOKENS, 'Token vào và ra theo thời gian'))}
+        {card('Sử dụng token', `Có số liệu từ ${num(t.requests_with_usage)} / ${num(total)} request.`, hbars([
+          ...TOKENS.map(([key, label]) => ({ label, value: t[key], cls: `r-${key}` })),
+          { label: 'Đọc cache', value: t.cache_read_tokens, cls: 'r-passed' },
+          { label: 'Ghi cache', value: t.cache_write_tokens, cls: 'r-cancelled' },
+        ]))}
+      </div> : card('Sử dụng token', null, noData('Chưa có số liệu token.'))}
+      <div className="mo-pair">
+        {card('Lượt xử lý', 'Số văn bản gửi tới NER và số lần gọi OCR, VLM.', hbars([
+          { label: 'Văn bản NER', value: o.ner.calls || 0, cls: 's-ner' },
+          { label: 'OCR', value: o.vision.ocr || 0, cls: 's-ocr' },
+          { label: 'VLM', value: o.vision.vlm || 0, cls: 's-vlm' },
+        ]))}
+        {card('Kết quả xử lý ảnh', 'Số ảnh theo từng kết quả.', Object.keys(images).length ? hbars([
+          { label: 'Sạch', value: images.clean || 0, cls: 'r-passed' },
+          { label: 'Đã che', value: images.masked || 0, cls: 'r-filtered' },
+          { label: 'Bị chặn', value: images.blocked || 0, cls: 'r-blocked' },
+          { label: 'Chưa rõ', value: images.inconclusive || 0, cls: 'r-cancelled' },
+        ]) : noData('Chưa có ảnh được xử lý.'))}
+      </div>
+    </>;
+
+    if (sub === 'performance') {
+      const steps = Object.entries(STEPS).filter(([key]) => latency[key]);
+      const max = Math.max(1, ...steps.map(([key]) => latency[key].p95));
+      return <div className="mo-pair">
+        {card('Độ trễ p95 theo thời gian', '95% request hoàn tất trong khoảng thời gian này hoặc nhanh hơn.', latencyTimeline(timeline))}
+        {card('Độ trễ theo bước', 'Các bước có thể lồng nhau. Hai cột dùng cùng thang thời gian.',
+          steps.length ? <div className="table-scroll"><table className="grid" aria-label="Độ trễ theo bước">
+            <thead><tr><th>Bước</th><th className="num">Mẫu</th><th className="num">p50</th><th className="num">p95</th></tr></thead>
+            <tbody>{steps.map(([key, label]) =>
+              <tr key={key}><td>{label}</td><td className="num">{num(latency[key].n)}</td>
+                {['p50', 'p95'].map(q => <td key={q} className="num mo-percentile">{duration(latency[key][q])}
+                  <span className="hbar-track"><i className={q} style={{ width: `${100 * latency[key][q] / max}%` }} /></span>
+                </td>)}</tr>)}</tbody>
+          </table></div> : noData('Chưa có số đo thời gian.'))}
+      </div>;
+    }
+
     const sent = r.passed + r.filtered;
     const httpCount = Object.values(http).reduce((a, b) => a + b, 0);
-    const scanned = o.passed_scanned;
     const unknownFailures = r.error - (failures.upstream_error || 0);  // lỗi không rõ loại (dữ liệu cũ)
-    const blockedRows = Object.entries(o.blocked_by).map(([by, value]) => ({
-      key: by, label: by === 'policy_error' ? 'Lỗi cấu hình' : BLOCKED_BY[by] || by || 'Không rõ', value, cls: 'r-blocked',
-      onclick: () => toTraces({ result: 'blocked', blocked_by: by })
-    }));
-    const detectors = SERVICES.filter(([key]) => o.service_requests[key]).map(([key, label]) => ({
-      key, label, value: o.service_requests[key], cls: `svc s-${key}`, onclick: () => toTraces({ service: key })
-    }));
-    const labels = new Map();
-    for (const { label, count } of o.labels) labels.set(label, (labels.get(label) || 0) + count);
-    const step = timeline.bucket_seconds;
     return <>
       <div className="kpis">
         <ButtonBase className="kpi clickable" onClick={() => toTraces({})} title="Xem tất cả request trong Traces">
@@ -256,61 +366,27 @@ export default function Monitoring({ active }) {
         </ButtonBase>)}
       </div>
       <div className="mo-split">
-        {card('Request theo thời gian', `Mỗi cột ${step >= 86400 ? step / 86400 + ' ngày' : step / 3600 + ' giờ'}`, resultTimeline(timeline))}
-        {card('Nguyên nhân chặn', `${num(r.blocked)} request bị chặn · ${pct(r.blocked, total)} tổng request`, <>
-          {r.blocked ? hbars(blockedRows, r.blocked) : noData('Không có request bị chặn.')}
-          <h3 className="mo-divider">Cho qua không che</h3>
-          <p className="muted small">Nhóm không có bước quét gồm cả request rỗng và handshake WebSocket.</p>
-          {stats([['Có bước quét', num(scanned)], ['Không có bước quét', num(scanned == null ? null : r.passed - scanned)]])}
+        {card('Request theo thời gian', interval, columns(timeline, OUTCOMES, 'Số request theo thời gian và kết quả'))}
+        {card('Phản hồi HTTP từ upstream', `Có mã phản hồi cho ${num(httpCount)} / ${num(sent)} request đã gửi.`, <>
+          {httpCount ? httpChart(http, httpCount) : noData('Chưa ghi nhận mã phản hồi.')}
+          <h3 className="mo-divider">Lỗi kết nối và huỷ</h3>
+          {r.error || r.cancelled ? hbars([
+            { label: 'Lỗi upstream', value: failures.upstream_error || 0, cls: 'r-error' },
+            { label: 'Client huỷ', value: failures.cancelled || 0, cls: 'r-cancelled' },
+            ...(unknownFailures ? [{ label: 'Chưa phân loại', value: unknownFailures, cls: 'r-error' }] : []),
+          ]) : <p className="muted small">Không có lỗi kết nối hoặc request bị huỷ.</p>}
         </>)}
-      </div>
-      <div className="mo-pair">
-        {card('Phản hồi HTTP từ upstream', `Có mã phản hồi cho ${num(httpCount)} / ${num(sent)} request đã gửi.`,
-          httpCount ? stats(['1xx', '2xx', '3xx', '4xx', '5xx'].map(key => [key, num(http[key] || 0)])) : noData('Chưa ghi nhận mã phản hồi.'))}
-        {card('Lỗi kết nối và huỷ', 'Các phản hồi HTTP 4xx và 5xx được tính riêng.',
-          stats([['Lỗi upstream', num(failures.upstream_error || 0)], ['Client huỷ', num(failures.cancelled || 0)],
-            ...(unknownFailures ? [['Chưa phân loại', num(unknownFailures)]] : [])]))}
-      </div>
-      {groups && <Sources groups={groups} toTraces={toTraces} />}
-      <div className="mo-pair">
-        {card('Phát hiện dữ liệu nhạy cảm', 'Một request có thể được nhiều bộ dò phát hiện.', <>
-          {stats([['Giá trị đã che', num(t.masked)], ['Giá trị được phép', num(t.allowed)]])}
-          {detectors.length ? <><h4>Request có phát hiện</h4>{hbars(detectors, total)}</> : noData('Chưa có phát hiện.')}
-          {!!labels.size && <><h4>Nhãn phổ biến theo số lần phát hiện</h4><div className="mo-labels">
-            {[...labels].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([label, n]) =>
-              <ButtonBase key={label} onClick={() => toTraces({ label })}>{label} · {num(n)}</ButtonBase>)}
-          </div></>}
-        </>)}
-        {card('Token và xử lý ảnh', `Có số liệu token từ ${num(t.requests_with_usage)} / ${num(total)} request.`, <>
-          {t.requests_with_usage ? stats([['Token vào', num(t.input_tokens)], ['Token ra', num(t.output_tokens)],
-            ['Đọc cache', num(t.cache_read_tokens)], ['Ghi cache', num(t.cache_write_tokens)]]) : noData('Chưa có số liệu token.')}
-          <h4>Lượt xử lý</h4>
-          {stats([['Văn bản NER', num(o.ner.calls || 0)], ['OCR', num(o.vision.ocr || 0)], ['VLM', num(o.vision.vlm || 0)]])}
-          {Object.keys(images).length > 0 && <><h4>Kết quả theo ảnh</h4>{stats([
-            ['Sạch', num(images.clean || 0)], ['Đã che', num(images.masked || 0)],
-            ['Bị chặn', num(images.blocked || 0)], ['Chưa rõ', num(images.inconclusive || 0)]])}</>}
-        </>)}
-      </div>
-      <div className="mo-split">
-        {card('Độ trễ p95 theo thời gian', 'Ước tính thời gian xử lý của 95% request nhanh nhất.', latencyTimeline(timeline))}
-        {card('Độ trễ theo bước', 'Các bước có thể lồng nhau. Mỗi bước chỉ tính request có số đo.',
-          <div className="table-scroll"><table className="grid" aria-label="Độ trễ theo bước">
-            <thead><tr><th>Bước</th><th className="num">Mẫu</th><th className="num">p50</th><th className="num">p95</th></tr></thead>
-            <tbody>{Object.entries(STEPS).filter(([key]) => latency[key]).map(([key, label]) =>
-              <tr key={key}><td>{label}</td><td className="num">{num(latency[key].n)}</td>
-                <td className="num">{duration(latency[key].p50)}</td><td className="num">{duration(latency[key].p95)}</td></tr>)}</tbody>
-          </table></div>)}
       </div>
     </>;
   }
 
   return <>
     <div className="section-head"><div><h2>Monitoring</h2></div></div>
-    <Tabs value={sub} onChange={(_, value) => setSub(value)} variant="scrollable" scrollButtons="auto" aria-label="Monitoring">
-      {MO_SUBS.map(([key, label]) => <Tab key={key} value={key} label={label} id={`monitor-${key}`} aria-controls="monitor-panel" />)}
+    <Tabs value={sub} onChange={(_, value) => setSub(value)} className="mo-tabs" aria-label="Monitoring">
+      {MONITOR_TABS.map(([key, label]) => <Tab key={key} value={key} label={label} id={`monitor-${key}`} aria-controls="monitor-panel" />)}
     </Tabs>
     {onServices ? <div id="monitor-panel" role="tabpanel" aria-labelledby="monitor-services" className="mo-services"><ServiceHealth active={active} /></div> :
-      <div id="monitor-panel" role="tabpanel" aria-labelledby="monitor-overview" className="mo-page">
+      <div id="monitor-panel" role="tabpanel" aria-labelledby={`monitor-${sub}`} className="mo-page">
         <Paper variant="outlined" className="card filters">
           <FilterSelect label="Khoảng thời gian" options={MO_RANGES} value={range}
             onChange={e => changeRange(e.target.value)} />
@@ -325,7 +401,7 @@ export default function Monitoring({ active }) {
           <span>Cập nhật lúc {localTime(data.updated, false)}</span>
         </div>}
         {!data ? !error && <p role="status">Đang tải…</p> : data.empty ?
-          <p className="muted empty" role="status">Proxy chưa ghi số liệu request.</p> : renderOverview()}
+          <p className="muted empty" role="status">Proxy chưa ghi số liệu request.</p> : renderMetrics()}
       </div>}
   </>;
 }

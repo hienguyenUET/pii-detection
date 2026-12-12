@@ -343,6 +343,10 @@ function curlOf(request) {
 // Trace ID rút gọn cho cột danh sách: ".." + 6 ký tự cuối (ID đầy đủ nằm trong title).
 const shortId = (id) => `..${String(id || "").slice(-6)}`;
 // Hash -> màn hình. Link cũ chuyển sang đường mới (canonical); trace id phải đủ 12 ký tự hex.
+export const MONITOR_TABS = [
+  ["overview", "Tổng quan"], ["sources", "Nguồn"], ["protection", "Bảo vệ dữ liệu"],
+  ["performance", "Hiệu năng"], ["usage", "Tài nguyên"], ["services", "Dịch vụ"],
+];
 const TRACE_ID = /^[0-9a-f]{12}$/;
 const route = (hash, tab, sub = "", traceId = null) => ({ hash, tab, sub, traceId });
 function routeOf(hash) {
@@ -354,9 +358,8 @@ function routeOf(hash) {
   // Version (tag) đã tạm bỏ (docs/design/2026-12-12-remove-policy-tags.md): #versions, #pii/versions về Keyword.
   if (name === "versions" || (name === "pii" && sub === "versions")) return route("#pii/keyword", "pii", "keyword");
   if (name === "traces") return TRACE_ID.test(sub) ? route(`#traces/${sub}`, "traces", "", sub) : route("#traces", "traces");
-  // Monitoring còn Tổng quan và Dịch vụ; #monitoring/versions và #monitoring/latency (đã bỏ) về Tổng quan.
   if (name === "monitoring") {
-    const page = sub === "services" ? "services" : "overview";
+    const page = MONITOR_TABS.some(([key]) => key === sub) ? sub : "overview";
     return route(`#monitoring/${page}`, "monitoring", page);
   }
   if (name === "pii" || name === "logs") return route(`#${name}${sub ? `/${sub}` : ""}`, name, sub);
