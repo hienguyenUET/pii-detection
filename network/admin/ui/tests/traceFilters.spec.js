@@ -113,3 +113,38 @@ test('so sánh với request trước: chỉ khi có request trước, chữ đ�
   await expect(page.getByRole('menuitem', { name: 'Sao chép request JSON' })).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test('các ô tìm kiếm của Traces cùng một kiểu: ô tìm chính, ô nhập của Bộ lọc, Tìm bước xử lý', async ({ page }) => {
+  const traces = await openTraces(page);
+  const look = (locator) => locator.evaluate((input) => {
+    const root = input.closest('.MuiInputBase-root');
+    const style = getComputedStyle(root);
+    return { height: root.offsetHeight, font: getComputedStyle(input).fontSize, background: style.backgroundColor,
+      placeholder: getComputedStyle(input, '::placeholder').color, icon: !!root.querySelector('.search-icon svg') };
+  });
+  const base = await look(traces.getByLabel('Tìm kiếm', { exact: true }));
+  expect(base).toEqual({ height: 36, font: '13px', background: 'rgb(255, 255, 255)', placeholder: base.placeholder, icon: true });
+  // Autocomplete (trường ghim), kể cả khi đã có chip giá trị
+  await traces.getByRole('button', { name: 'Ứng dụng: Tất cả', exact: true }).click();
+  const app = page.getByRole('combobox', { name: 'Ứng dụng', exact: true });
+  expect(await look(app)).toEqual(base);
+  await app.fill('claude-code');
+  await page.keyboard.press('Enter');
+  expect(await look(app)).toEqual(base);
+  await page.keyboard.press('Escape');
+  // trường chữ (Thêm bộ lọc)
+  await traces.getByRole('button', { name: 'Thêm bộ lọc', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Hội thoại' }).click();
+  expect(await look(page.getByRole('searchbox', { name: 'Hội thoại', exact: true }))).toEqual(base);
+  await page.keyboard.press('Escape');
+  // trường số: cùng khung, không icon tìm, đơn vị ở cuối
+  await traces.getByRole('button', { name: 'Thêm bộ lọc', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Thời gian xử lý ≥' }).click();
+  const number = page.getByRole('spinbutton', { name: 'Thời gian xử lý ≥', exact: true });
+  expect(await look(number)).toEqual({ ...base, icon: false });
+  await expect(page.locator('.filter-popover .MuiInputAdornment-positionEnd')).toHaveText('ms');
+  await page.keyboard.press('Escape');
+  // Tìm bước xử lý trong panel chi tiết
+  await traces.locator('tbody tr').first().click();
+  expect(await look(panel(page).getByRole('searchbox', { name: 'Lọc span theo tên', exact: true }))).toEqual(base);
+});

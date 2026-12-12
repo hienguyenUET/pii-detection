@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Autocomplete, Chip, ListItemText, Menu, MenuItem, Popover, TextField } from '@mui/material';
-import { FilterSelect, FixedButton, query, useAdmin } from './ui.jsx';
+import { FilterSelect, FixedButton, SearchField, query, searchSlots, useAdmin } from './ui.jsx';
 import { FILTER_FIELDS, FILTER_FIELD, PINNED_FIELDS, filterChipLabel, num, splitValues } from './traceData.js';
 
 // Bộ lọc kiểu MLflow (docs/design/2026-12-12-trace-filters-capture.md mục 3.1): các trường Monitoring mở sang luôn
@@ -35,10 +35,10 @@ function FilterEditor({ field, filters, facets, onApply, onClose }) {
   }
 
   const input = field.kind === 'number' || field.kind === 'text'
-    ? <TextField autoFocus size="small" type={field.kind === 'number' ? 'number' : 'text'} value={text}
+    ? <SearchField autoFocus fullWidth type={field.kind === 'number' ? 'number' : 'search'} value={text} label={field.label}
+      icon={field.kind !== 'number'} unit={field.unit} placeholder={field.kind === 'number' ? '0' : 'Gõ giá trị'}
       onChange={event => { setText(event.target.value); setInvalid(''); }}
-      slotProps={{ htmlInput: { 'aria-label': field.label, min: 0, maxLength: 300 } }}
-      placeholder={field.unit ? field.unit : ''} />
+      slotProps={{ htmlInput: { min: 0, maxLength: 300 } }} />
     : <Autocomplete multiple={!field.single} freeSolo size="small" options={options} autoHighlight
       value={field.single ? (values[0] ?? null) : values}
       onChange={(_, next) => { setValues(field.single ? (next ? [String(next)] : []) : next.map(String).map(v => v.trim()).filter(Boolean)); setInvalid(''); }}
@@ -47,8 +47,8 @@ function FilterEditor({ field, filters, facets, onApply, onClose }) {
         <ListItemText primary={label(String(option))} />
         {counts.has(String(option)) && <span className="muted facet-count">{num(counts.get(String(option)))}</span>}
       </li>}
-      renderInput={params => <TextField {...params} autoFocus placeholder={options.length ? 'Chọn hoặc gõ rồi Enter' : 'Gõ rồi Enter'}
-        slotProps={{ ...params.slotProps, htmlInput: { ...params.slotProps.htmlInput, 'aria-label': field.label, maxLength: 300 } }} />} />;
+      renderInput={params => <TextField {...params} className="search-field" autoFocus placeholder={options.length ? 'Chọn hoặc gõ rồi Enter' : 'Gõ rồi Enter'}
+        slotProps={searchSlots({ ...params.slotProps, htmlInput: { ...params.slotProps.htmlInput, maxLength: 300 } }, { label: field.label })} />} />;
 
   // Popover nằm trong cây React của form tìm kiếm: submit lan qua portal lên form ngoài nếu không chặn.
   return <form className="filter-editor" onSubmit={event => { event.preventDefault(); event.stopPropagation(); apply(); }}>

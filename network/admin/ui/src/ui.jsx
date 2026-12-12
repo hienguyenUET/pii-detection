@@ -1,5 +1,5 @@
 import { createContext, useContext, useId, useState } from 'react';
-import { Button, Divider, ListItemIcon, Menu, MenuItem, Select } from '@mui/material';
+import { Button, Divider, InputAdornment, ListItemIcon, Menu, MenuItem, Select, TextField } from '@mui/material';
 import { Icon } from './icons.jsx';
 
 export const AdminContext = createContext(null);
@@ -12,6 +12,21 @@ export function FixedButton({ className = '', children, variant, icon, endIcon, 
     {...props} className={`btn ${className}`}>
     <span className="button-label">{children}</span>
   </Button>;
+}
+
+// Ô tìm kiếm dùng chung cho tab Traces (ô tìm chính, Tìm bước xử lý, ô nhập của popover Bộ lọc): cùng chiều cao, cỡ chữ,
+// nền và icon kính lúp. `adornment` đặt vào đầu ô cùng icon (chip của Autocomplete); icon={false} cho ô số (đơn vị ở cuối).
+export const searchIcon = <InputAdornment position="start" className="search-icon"><Icon name="search" size={17} /></InputAdornment>;
+export function searchSlots(slotProps = {}, { label, icon = true, unit } = {}) {
+  const input = slotProps.input || {};
+  return { ...slotProps,
+    htmlInput: { ...(label ? { 'aria-label': label } : {}), ...slotProps.htmlInput },
+    input: { ...input,
+      startAdornment: icon || input.startAdornment ? <>{icon && searchIcon}{input.startAdornment}</> : undefined,
+      ...(unit ? { endAdornment: <InputAdornment position="end">{unit}</InputAdornment> } : {}) } };
+}
+export function SearchField({ label, className = '', slotProps, icon = true, unit, type = 'search', ...props }) {
+  return <TextField type={type} className={`search-field ${className}`} {...props} slotProps={searchSlots(slotProps, { label, icon, unit })} />;
 }
 
 // Chỉ có một action thì hiện thẳng thành nút; từ hai action trở lên mới gom vào menu "Thao tác".

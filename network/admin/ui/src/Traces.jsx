@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Checkbox, FormControlLabel, Paper, TextField } from '@mui/material';
-import { FilterSelect, FixedButton, query, useAdmin } from './ui.jsx';
+import { FilterSelect, FixedButton, SearchField, query, useAdmin } from './ui.jsx';
 import { CAPTURES, PAGE_SIZES, RESULTS, SORTS, TR_RANGES, activityParams, duration, exportParams, exportSkipped, localTime, num, parseJson, rowKey, serviceByPlaceholder } from './traceData.js';
 import { FilterMenu } from './TraceFilters.jsx';
 import { download, onActivateKey, resultBadge, resultKey } from './TraceViews.jsx';
@@ -262,9 +262,8 @@ export default function Traces({ active, preset, traceId, onTrace }) {
         {isAdmin && <FixedButton className="w-wide" icon="download" aria-label="Xuất trace JSONL" title="Xuất trace JSONL" onClick={exportTraces}>Xuất JSONL</FixedButton>}
       </div></div>
       <Paper className="card filters" component="form" variant="outlined" onSubmit={event => { event.preventDefault(); change('q', text.trim()); }}>
-        <TextField className="grow" value={text} placeholder={filters.content === '1' ? 'Tìm id, host, path, ứng dụng hoặc nội dung đã che' : 'Tìm id, host, path hoặc ứng dụng'}
-          onChange={event => setText(event.target.value)}
-          slotProps={{ htmlInput: { 'aria-label': 'Tìm kiếm', maxLength: 200 } }} />
+        <SearchField className="grow" label="Tìm kiếm" value={text} placeholder={filters.content === '1' ? 'Tìm id, host, path, ứng dụng hoặc nội dung đã che' : 'Tìm id, host, path hoặc ứng dụng'}
+          onChange={event => setText(event.target.value)} slotProps={{ htmlInput: { maxLength: 200 } }} />
         {isAdmin && <FormControlLabel className="inline" label="Tìm cả nội dung" control={<Checkbox checked={filters.content === '1'}
           onChange={event => changeMany({ q: text.trim(), content: event.target.checked ? '1' : '' })} />} />}
         <FilterSelect label="Thời gian" value={timeValue} options={TR_RANGES} onChange={event => pickRange(event.target.value)} />

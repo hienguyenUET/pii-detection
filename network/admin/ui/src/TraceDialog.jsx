@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Drawer, Menu, MenuItem, ListItemIcon, Tab, Tabs, useMediaQuery } from '@mui/material';
-import { FixedButton, useAdmin } from './ui.jsx';
+import { FixedButton, SearchField, useAdmin } from './ui.jsx';
 import { Icon } from './icons.jsx';
 import TraceSteps from './TraceSteps.jsx';
 import { ROLES, appName, compareRequests, curlOf, duration, localTime, num, parseJson, serviceByPlaceholder, shortId } from './traceData.js';
@@ -92,11 +92,8 @@ function TraceContent({ trace, isAdmin, nav, onClose }) {
         </Menu>
         <CloseButton onClose={onClose} />
       </HeadNav>
-      <label className="span-search">
-        <Icon name="search" size={17} />
-        <input type="search" aria-label="Lọc span theo tên" placeholder="Tìm bước xử lý" maxLength={100}
-          value={search} onChange={event => setSearch(event.target.value)} />
-      </label>
+      <SearchField className="span-search" label="Lọc span theo tên" placeholder="Tìm bước xử lý" value={search}
+        onChange={event => setSearch(event.target.value)} slotProps={{ htmlInput: { maxLength: 100 } }} />
     </header>
     <div className="td-body">
       <div className="td-cols">
