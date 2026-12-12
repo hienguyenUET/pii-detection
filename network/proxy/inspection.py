@@ -30,7 +30,7 @@ _AUDIT_FILES: dict = {}
 DECISIONS = ("forward", "block", "ignore")
 STYLES = ("anthropic", "openai", "plain")
 # Bước đã chặn request, ghi ngay lúc quyết định (trace / Monitoring không đoán lại từ câu chữ reason).
-BLOCKED_BY = ("endpoint", "label", "keyword", "image", "file", "format", "policy_error", "detection_error",
+BLOCKED_BY = ("endpoint", "label", "keyword", "key", "image", "file", "format", "policy_error", "detection_error",
               "ner_error", "vision_error", "inspector_error", "proxy_error")
 # Ứng dụng gửi request, đoán từ User-Agent (chỉ để thống kê, không phải danh tính). Thứ tự: mẫu đầu tiên khớp.
 CLIENT_APPS = (("claude-code", re.compile(r"claude-cli|claude-code", re.I)),

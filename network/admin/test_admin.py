@@ -13,6 +13,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 
 from admin import monitoring as version_params
+from admin import server
 from admin.accounts import Accounts, check_password, hash_password
 from admin.server import Admin, make_server
 from admin.services import Services
@@ -226,36 +227,37 @@ class AdminTest(unittest.TestCase):
     def test_viewer_reads_but_cannot_change(self):
         cookie = self.login("xem")
         data = self.endpoints(cookie)
-        self.assertIn("anthropic_messages", [p["name"] for p in data["parsers"]])
-        status, _, _ = self.request("POST", "/api/endpoints", {"endpoints": data["endpoints"],
-                                                               "base_version": data["version"]}, cookie=cookie)
-        self.assertEqual(status, 403)
+        self.assertNotIn("parsers", data)  # Che PII quét mọi chuỗi, không còn chọn parser
+        self.assertEqual(self.request("POST", "/api/endpoints", {"endpoints": data["endpoints"],
+                                                                 "revision": data["revision"]}, cookie=cookie)[0], 403)
+        self.assertEqual(self.request("POST", "/api/rules", {}, cookie=cookie)[0], 403)
+        self.assertEqual(self.request("POST", "/api/versions", {}, cookie=cookie)[0], 403)
         self.assertEqual(self.request("POST", "/api/seen/clear", {}, cookie=cookie)[0], 403)
+        self.assertEqual(self.request("GET", "/api/versions", cookie=cookie)[0], 200)
+        self.assertEqual(self.request("POST", "/api/draft", {}, cookie=self.login())[0], 404)  # bản nháp đã bỏ
 
-    def test_admin_saves_new_version_and_proxy_sees_it(self):
+    def test_endpoint_change_applies_at_once_without_a_version(self):
         cookie = self.login()
         data = self.endpoints(cookie)
+        before = self.policy.get()["version"]
         table = data["endpoints"]
         table["endpoints"].append({"id": "claude-web", "host": "claude.ai", "method": "POST",
                                    "path": "/api/organizations/[^/]+/chat_conversations/[^/]+/completion",
                                    "action": "block"})
-        status, result, _ = self.request("POST", "/api/endpoints", {
-            "endpoints": table, "base_version": data["version"], "note": "thêm claude.ai", "activate": True},
-            cookie=cookie)
+        status, result, _ = self.request("POST", "/api/endpoints", {"endpoints": table, "revision": data["revision"]},
+                                         cookie=cookie)
         self.assertEqual(status, 200, result)
-        self.assertTrue(result["created"])
-        current = self.policy.get()
-        self.assertEqual(current["version"], result["version"])
-        self.assertEqual(current["author"], "quan-tri")
+        self.assertEqual(result["revision"], data["revision"] + 1)
+        self.assertEqual(self.policy.get()["version"], before)  # không có bản sửa rule mới
         self.policy.invalidate()
         rule = self.policy.current().endpoints.match(
             "claude.ai", "POST", "/api/organizations/abc/chat_conversations/def/completion")
         self.assertEqual(rule.id, "claude-web")
-        # các phần khác của policy giữ nguyên
-        self.assertEqual(current["content"]["regex"], self.policy.get(data["version"])["content"]["regex"])
-        # sửa từ version cũ -> xung đột
-        status, result, _ = self.request("POST", "/api/endpoints", {
-            "endpoints": data["endpoints"], "base_version": data["version"]}, cookie=cookie)
+        after = self.endpoints(self.login("xem"))
+        self.assertEqual((after["endpoints"], after["updated_by"]), (table, "quan-tri"))
+        # sửa từ bảng đã cũ -> xung đột
+        status, result, _ = self.request("POST", "/api/endpoints", {"endpoints": data["endpoints"],
+                                         "revision": data["revision"]}, cookie=cookie)
         self.assertEqual(status, 409, result)
 
     def test_invalid_table_is_rejected(self):
@@ -263,58 +265,115 @@ class AdminTest(unittest.TestCase):
         data = self.endpoints(cookie)
         bad = {"hosts": data["endpoints"]["hosts"], "endpoints": [
             {"id": "x", "host": "khong-khai-bao.com", "path": "/", "action": "pass"}]}
-        status, result, _ = self.request("POST", "/api/endpoints", {"endpoints": bad,
-                                                                    "base_version": data["version"]}, cookie=cookie)
+        status, result, _ = self.request("POST", "/api/endpoints", {"endpoints": bad, "revision": data["revision"]},
+                                         cookie=cookie)
         self.assertEqual(status, 400)
         self.assertIn("không nằm trong danh sách hosts", result["error"])
+        self.assertEqual(self.request("POST", "/api/endpoints", {"endpoints": data["endpoints"]}, cookie=cookie)[0],
+                         400)  # thiếu revision
 
-    def test_rules_are_admin_only_validated_and_versioned_together(self):
+    def test_parsers_in_table_are_validated_and_applied(self):
+        cookie = self.login()
+        data = self.endpoints(cookie)
+        table = data["endpoints"]
+        self.assertEqual([p["id"] for p in table["parsers"]], ["openai_chat", "openai_responses", "anthropic_messages"])
+        for parsers, message in ((table["parsers"] + [{"id": "web", "prompts": ["messages["]}], "thiếu ]"),
+                                 ([], "không có parser")):
+            bad = {**table, "parsers": parsers,
+                   "hosts": [{**h, "action": "mask", "parsers": ["openai_chat"]} for h in table["hosts"]]}
+            status, result, _ = self.request("POST", "/api/endpoints", {"endpoints": bad, "revision": data["revision"]},
+                                             cookie=cookie)
+            self.assertEqual(status, 400, result)
+            self.assertIn(message, result["error"])
+        good = {**table, "parsers": table["parsers"] + [{"id": "web", "requires": ["messages"],
+                                                          "prompts": ["messages[].content.parts[]"]}],
+                "hosts": [{**h, "action": "mask", "parsers": ["openai_chat", "web"]} for h in table["hosts"]]}
+        status, result, _ = self.request("POST", "/api/endpoints", {"endpoints": good, "revision": data["revision"]},
+                                         cookie=cookie)
+        self.assertEqual(status, 200, result)
+        self.addCleanup(self.policy.save_endpoints, table, "test", None, "trả bảng về như cũ")  # DB dùng chung giữa các test
+        self.policy.invalidate()
+        host = good["hosts"][0]["host"].removeprefix("*.")
+        rule = self.policy.current().endpoints.match(host, "POST", "/khong-khop-sub-endpoint")
+        self.assertEqual([p.id for p in rule.parsers], ["openai_chat", "web"])
+
+    def test_rule_change_is_a_revision_applied_at_once(self):
         self.assertEqual(self.request("GET", "/api/rules")[0], 401)
-        viewer = self.login("xem")
-        self.assertEqual(self.request("GET", "/api/rules", cookie=viewer)[0], 403)
-        self.assertEqual(self.request("POST", "/api/rules", {}, cookie=viewer)[0], 403)
+        self.assertEqual(self.request("GET", "/api/rules", cookie=self.login("xem"))[0], 403)
         cookie = self.login()
         status, data, _ = self.request("GET", "/api/rules", cookie=cookie)
         self.assertEqual(status, 200, data)
         before = self.policy.get()
-        data["base_version"] = data.pop("version")
-        data["rules"]["dictionary"]["terms"].append({"label": "INTERNAL", "rule": "admin_test",
-            "values": ["Dự án bí mật"], "applies_to": ["ocr", "vlm"]})
-        data["rules"]["regex"]["patterns"].append({"label": "INTERNAL_ID", "rule": "admin_test",
-            "pattern": "(", "applies_to": ["ner"]})
-        data["detection"]["ner_min_score"] = 0.7
-        status, result, _ = self.request("POST", "/api/rules", data, cookie=cookie)
+        endpoints = self.policy.endpoints()
+        terms = data["rules"]["dictionary"]
+        terms["terms"].append({"label": "INTERNAL", "rule": "admin_test", "values": ["Dự án bí mật"],
+                               "applies_to": ["ocr", "vlm"]})
+        regex = data["rules"]["regex"]
+        regex["patterns"].append({"label": "INTERNAL_ID", "rule": "admin_test", "pattern": "(", "applies_to": ["ner"]})
+        save = lambda section, value, revision: self.request("POST", "/api/rules", {
+            "section": section, "value": value, "revision": revision}, cookie=cookie)
+        status, result, _ = save("regex", regex, data["revision"])
         self.assertEqual(status, 400, result)
         self.assertEqual(self.policy.get()["version"], before["version"])
-        data["rules"]["regex"]["patterns"][-1]["pattern"] = r"NV-\d{4}"
-        status, result, _ = self.request("POST", "/api/rules", data, cookie=cookie)
+        status, result, _ = save("dictionary", terms, data["revision"])
         self.assertEqual(status, 200, result)
-        self.assertFalse(result["activated"])
-        self.assertEqual(self.policy.get()["version"], before["version"])
-        stored = self.policy.get(result["version"])
-        self.assertEqual(stored["author"], "quan-tri")
-        self.assertEqual(stored["content"]["endpoints"], before["content"]["endpoints"])
-        self.assertEqual(stored["content"]["policy"]["default"], before["content"]["policy"]["default"])
-        self.assertEqual(stored["content"]["policy"]["detection"]["ner_min_score"], 0.7)
-        data["activate"] = True
-        status, result, _ = self.request("POST", "/api/rules", data, cookie=cookie)
-        self.assertEqual(status, 200, result)
+        revision = result["revision"]
+        self.assertEqual(self.policy.get()["version"], revision)  # kích hoạt ngay
         self.policy.invalidate()
         self.assertEqual(self.policy.current().terms[-1].sources, ("ocr", "vlm"))
-        self.assertEqual(self.request("POST", "/api/rules", data, cookie=cookie)[0], 409)
+        self.assertEqual(save("regex", regex, data["revision"])[0], 409)  # từ bản đã cũ
+        status, result, _ = save("detection", {**data["detection"], "ner_min_score": 0.7}, revision)
+        self.assertEqual(status, 200, result)
+        stored = self.policy.get(result["revision"])
+        self.assertEqual(stored["author"], "quan-tri")
+        self.assertEqual(stored["content"]["policy"]["detection"]["ner_min_score"], 0.7)
+        self.assertEqual(stored["content"]["policy"]["default"], before["content"]["policy"]["default"])
+        self.assertEqual(self.policy.endpoints(), endpoints)  # bảng endpoint không đổi
+        self.assertEqual(save("endpoints", {}, result["revision"])[0], 400)
+        self.policy.activate(before["version"], "test")
 
-    def test_check_uses_draft(self):
+    def test_key_rules_section(self):
+        """Rule theo khoá JSON (PII › Khoá JSON): đọc / ghi như keyword, kèm danh sách khoá kỹ thuật cho ô Thử."""
+        cookie = self.login()
+        status, data, _ = self.request("GET", "/api/rules", cookie=cookie)
+        self.assertEqual(status, 200, data)
+        self.assertIn("name", data["key_meta"]["reserved"])
+        self.assertIn("thinking", data["key_meta"]["skip_types"])
+        rules = data["rules"]["keys"]
+        before = self.policy.get()
+        save = lambda value: self.request("POST", "/api/rules", {"section": "keys", "value": value,
+                                                                 "revision": data["revision"]}, cookie=cookie)
+        bad = {**rules, "rules": [*rules["rules"], {"label": "XX", "rule": "admin_key", "keys": ["name"]}]}
+        status, result, _ = save(bad)
+        self.assertEqual(status, 400, result)
+        self.assertIn("khoá kỹ thuật", result["error"])
+        good = {**rules, "rules": [*rules["rules"], {"label": "EMPLOYEE", "rule": "admin_key", "keys": ["ma nhan vien"]}]}
+        status, result, _ = save(good)
+        self.assertEqual(status, 200, result)
+        self.policy.invalidate()
+        self.assertEqual(self.policy.current().key_rules.match(("manhanvien",)).label, "EMPLOYEE")
+        self.policy.activate(before["version"], "test")
+
+    def test_describe_rule_follows_sub_endpoint_priority(self):
         cookie = self.login("xem")
         table = self.endpoints(cookie)["endpoints"]
         cases = [("POST", "https://api.anthropic.com/v1/messages?beta=true", True, "mask"),
-                 ("POST", "https://api.anthropic.com/v1/files", True, "unknown-block"),
+                 ("POST", "https://api.anthropic.com/v1/files", True, "default"),
                  ("GET", "https://api.anthropic.com/v1/models", False, "nobody"),
                  ("POST", "https://example.com/", True, "tunnel")]
+        table = {**table, "hosts": [{**h, "action": "block"} if h["host"] == "chatgpt.com" else h
+                                    for h in table["hosts"]],
+                 "endpoints": [*table["endpoints"], {"id": "chatgpt-ok", "host": "chatgpt.com", "method": "GET",
+                                                     "path": "/ok", "action": "pass"}]}
+        cases += [("POST", "https://chatgpt.com/backend-api/conversation", True, "block"),  # theo host
+                  ("GET", "https://chatgpt.com/ok", False, "pass")]  # sub-endpoint thắng host
+        endpoints = server.parse_endpoints(table)
         for method, url, has_body, decision in cases:
             with self.subTest(url=url):
-                status, result, _ = self.request("POST", "/api/check", {
-                    "endpoints": table, "method": method, "url": url, "has_body": has_body}, cookie=cookie)
-                self.assertEqual((status, result["decision"]), (200, decision), result)
+                host, _, path = url.removeprefix("https://").partition("/")
+                result = server.describe_rule(endpoints, host, method, "/" + path, has_body)
+                self.assertEqual(result["decision"], decision, result)
+        self.assertEqual(self.request("POST", "/api/check", {}, cookie=self.login())[0], 404)  # ô "Thử" đã bỏ
 
     def test_seen_shows_current_decision(self):
         cookie = self.login()
@@ -331,21 +390,57 @@ class AdminTest(unittest.TestCase):
         self.assertEqual(status, 200)
         rows = {row["path"]: row for row in data["rows"]}
         self.assertEqual(rows["/v1/messages"]["now"]["decision"], "mask")  # bảng hiện tại đã có endpoint này
-        self.assertEqual(rows["/backend-api/conversation"]["now"]["decision"], "unknown-block")
+        self.assertEqual(rows["/backend-api/conversation"]["now"]["decision"], "default")  # mặc định cho qua
         self.assertEqual(rows["/backend-api/conversation"]["suggest_path"], "/backend\\-api/conversation")
         status, result, _ = self.request("POST", "/api/seen/clear", {}, cookie=cookie)
         self.assertEqual((status, result["deleted"]), (200, 2))
 
-    def test_versions_and_activate(self):
+    def test_seen_lists_undecrypted_traffic_and_hides_addresses_from_viewer(self):
+        at = "2026-12-11T00:00:00+00:00"
+        row = {"kind": "tunnel", "host": "example.org", "port": 443, "method": "", "path": "",
+               "client_app": "browser", "count": 2, "first_seen": at, "last_seen": at}
+        traces.record_hosts([{**row, "client_addr": "192.168.64.4"}, {**row, "client_addr": "192.168.64.5"},
+                             {**row, "kind": "http", "port": 80, "method": "GET", "path": "/a/{id}",
+                              "client_addr": "192.168.64.4", "count": 1}], self.trace_db)
+        admin = self.login()
+        status, data, _ = self.request("GET", "/api/seen", cookie=admin)
+        self.assertEqual(status, 200)
+        self.assertEqual(sorted((h["kind"], h["client_addr"], h["count"]) for h in data["hosts"]),
+                         [("http", "192.168.64.4", 1), ("tunnel", "192.168.64.4", 2), ("tunnel", "192.168.64.5", 2)])
+        status, data, _ = self.request("GET", "/api/seen", cookie=self.login("xem"))
+        self.assertEqual(status, 200)
+        self.assertNotIn("192.168.64", json.dumps(data))
+        self.assertEqual(sorted((h["kind"], h["count"]) for h in data["hosts"]), [("http", 1), ("tunnel", 4)])
+        status, result, _ = self.request("POST", "/api/seen/clear", {}, cookie=admin)
+        self.assertEqual((status, result["hosts_deleted"]), (200, 3))
+        self.assertEqual(self.request("GET", "/api/seen", cookie=admin)[1]["hosts"], [])
+        self.assertEqual(len(traces.search({}, self.trace_db)["traces"]), 3)  # xoá host không đụng trace
+
+    def test_versions_are_snapshots_created_any_time(self):
         cookie = self.login()
         before = self.policy.get()["version"]
         status, data, _ = self.request("GET", "/api/versions", cookie=cookie)
-        self.assertEqual(status, 200)
-        first = data["versions"][-1]["version"]
-        status, _, _ = self.request("POST", f"/api/versions/{first}/activate", {"note": "quay lại"}, cookie=cookie)
-        self.assertEqual(status, 200)
-        self.assertEqual(self.policy.get()["version"], first)
-        self.policy.activate(before, "test")
+        self.assertEqual(status, 200, data)
+        count = len(data["versions"])
+        for note in ("chốt", "chốt lần nữa"):  # không đổi gì vẫn tạo được
+            status, result, _ = self.request("POST", "/api/versions", {"note": note}, cookie=cookie)
+            self.assertEqual(status, 200, result)
+        status, data, _ = self.request("GET", "/api/versions", cookie=cookie)
+        self.assertEqual(len(data["versions"]), count + 2)
+        latest = data["versions"][0]
+        self.assertEqual((latest["tag"], latest["version"], latest["note"], latest["active"], latest["author"]),
+                         (result["version"], before, "chốt lần nữa", True, "quan-tri"))
+        self.assertTrue(data["tagged"])
+        self.assertEqual(data["events"][0]["action"], "tag")
+        # Kích hoạt version = quay rule về bản sửa của nó.
+        terms = {"terms": [{"label": "SECRET", "rule": "secret", "values": ["Sao Mai"]}]}
+        self.policy.save_section("dictionary", terms, "test", activate=True)
+        status, data, _ = self.request("GET", "/api/versions", cookie=cookie)
+        self.assertFalse(data["tagged"])
+        status, result, _ = self.request("POST", f"/api/versions/{latest['tag']}/activate", {}, cookie=cookie)
+        self.assertEqual((status, result["revision"]), (200, before))
+        self.assertEqual(self.policy.get()["version"], before)
+        self.assertEqual(self.request("POST", "/api/versions/999/activate", {}, cookie=cookie)[0], 400)
 
     # --- trang ---------------------------------------------------------------------------------------------------
     def test_static_and_security_headers(self):
@@ -484,7 +579,7 @@ class AdminTest(unittest.TestCase):
         item = data["versions"][0]
         self.assertEqual((item["version"], item["totals"]["requests"]), (1, 3))
         self.assertEqual(item["params"]["ner_min_score"], 0.5)
-        self.assertGreater(item["params"]["endpoints"], 0)
+        self.assertNotIn("endpoints", item["params"])  # bảng endpoint không thuộc bản sửa rule
         self.assertIsNone(data["diff"])  # một version: không có gì để so
         for bad in ("v=a", "v=", "v=1,2,3,4,5"):
             self.assertEqual(self.request("GET", f"/api/monitoring/compare?{bad}", cookie=cookie)[0], 400)
@@ -504,6 +599,13 @@ class AdminTest(unittest.TestCase):
         self.assertEqual(rows["dictionary.terms[secret].values"], {1: "1 giá trị", 2: "2 giá trị"})
         self.assertNotIn("Mặt Trời", json.dumps(rows, ensure_ascii=False))
         self.assertEqual(version_params.params(new)["dictionary_terms"], 2)
+        keys = {1: {"keys": {"rules": [{"rule": "k", "label": "PHONE", "keys": ["sdt"]}]}},
+                2: {"keys": {"rules": [{"rule": "k", "label": "PHONE", "keys": ["sdt", "so dien thoai"]},
+                                       {"rule": "off", "label": "X", "keys": ["abc"], "enabled": False}]}}}
+        rows = {r["path"]: r["values"] for r in version_params.diff(keys)["rows"]}
+        self.assertEqual(rows["keys.rules[k].keys"], {1: "1 khoá", 2: "2 khoá"})  # tên khoá chỉ hiện số lượng
+        self.assertNotIn("so dien thoai", json.dumps(rows, ensure_ascii=False))
+        self.assertEqual((version_params.params(keys[2])["key_rules"], version_params.params(keys[2])["key_names"]), (1, 2))
 
     def test_trace_store_is_read_only_and_may_be_missing(self):
         with self.assertRaises(sqlite3.OperationalError):
@@ -522,9 +624,73 @@ class AdminTest(unittest.TestCase):
             status, data, _ = self.request("GET", "/api/traces", cookie=cookie)
             self.assertEqual((status, data["traces"], data["empty"]), (200, [], True))
             self.assertEqual(self.request("GET", "/api/traces/000000000000", cookie=cookie)[0], 404)
+            status, data, _ = self.request("GET", "/api/seen", cookie=cookie)
+            self.assertEqual((status, data["hosts"]), (200, []))
+            self.assertEqual(self.request("POST", "/api/seen/clear", {}, cookie=cookie)[1]["hosts_deleted"], 0)
         finally:
             self.admin._trace_db = original
         self.assertFalse(missing.exists())  # đọc không tạo file
+
+
+    def test_activity_api_roles_errors_and_viewer_privacy(self):
+        """GET /api/activity: 401 khi chưa đăng nhập, 400 khi tham số / cursor sai, viewer không thấy IP (kể cả trong
+        cursor). Dùng traces.db tạm có cả trace lẫn traffic không giải mã."""
+        cookie, viewer = self.login(), self.login("xem")
+        self.assertEqual(self.request("GET", "/api/activity")[0], 401)
+        self.assertEqual(self.request("GET", "/api/activity?cursor=!!!", cookie=cookie)[0], 400)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "traces.db"
+            for index, (action, endpoint, masked) in enumerate([("forwarded", "messages", 2), ("rejected", None, 0)]):
+                traces.record(fake_trace(f"{index:012x}", action, endpoint, masked), db)
+            traces.record_hosts([{"kind": "tunnel", "host": "outside.example", "port": 443, "method": "", "path": "",
+                                  "client_addr": addr, "client_app": "browser", "count": 4,
+                                  "first_seen": "2026-12-10T07:00:00+00:00",
+                                  "last_seen": "2026-12-10T09:00:00+00:00"}
+                                 for addr in ("192.168.64.4", "192.168.64.5")], db)
+            original = self.admin._trace_db
+            self.admin._trace_db = db
+            self.addCleanup(setattr, self.admin, "_trace_db", original)
+            status, data, _ = self.request("GET", "/api/activity?range=all&limit=2", cookie=viewer)
+            self.assertEqual(status, 200, data)
+            self.assertEqual(len(data["rows"]), 2)
+            self.assertTrue(all("client_addr" not in row for row in data["rows"]))
+            self.assertNotIn("192.168.64", json.dumps(data))
+            self.assertIsNotNone(data["next"])
+            decoded = traces.decode_cursor(data["next"])  # không có IP trong cursor của viewer
+            self.assertNotIn("192.168", json.dumps(decoded))
+            status, data, _ = self.request("GET", f"/api/activity?range=all&limit=2&cursor={data['next']}", cookie=viewer)
+            self.assertEqual((status, len(data["rows"])), (200, 1))  # 3 dòng: 2 trace + 1 đích đã gộp
+            status, admin_data, _ = self.request("GET", "/api/activity?range=all&type=undecrypted", cookie=cookie)
+            self.assertEqual(status, 200)
+            self.assertEqual(sorted(row["client_addr"] for row in admin_data["rows"]), ["192.168.64.4", "192.168.64.5"])
+            self.assertEqual(self.request("GET", "/api/activity?range=all&type=x", cookie=cookie)[0], 400)
+            self.assertEqual(self.request("GET", "/api/activity?from=hom-qua", cookie=cookie)[0], 400)
+            self.assertEqual(self.request("GET", "/api/activity?cursor=W10", cookie=cookie)[0], 400)
+            self.assertEqual(self.request("GET", "/api/activity?cursor=" + "A" * 5000, cookie=cookie)[0], 400)
+            self.assertEqual(self.request("GET", "/api/activity?type=undecrypted&result=passed", cookie=cookie)[0], 400)
+            status, data, _ = self.request("GET", "/api/activity?range=all&type=decrypted", cookie=viewer)
+            self.assertEqual((status, {row["kind"] for row in data["rows"]}), (200, {"trace"}))
+            self.assertTrue(all("preview" not in row for row in data["rows"]))  # viewer không có câu hỏi đã che
+            self.assertTrue(all("tokens" in row for row in data["rows"]))
+            status, admin_traces, _ = self.request("GET", "/api/activity?range=all&type=decrypted", cookie=cookie)
+            self.assertTrue(all("preview" in row for row in admin_traces["rows"]))  # admin có preview
+
+    def test_activity_missing_or_old_database(self):
+        cookie = self.login()
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "khong-co.db"
+            original = self.admin._trace_db
+            self.admin._trace_db = missing
+            self.addCleanup(setattr, self.admin, "_trace_db", original)
+            status, data, _ = self.request("GET", "/api/activity", cookie=cookie)
+            self.assertEqual((status, data["rows"], data["next"]), (200, [], None))
+            self.assertFalse(missing.exists())  # đọc không tạo file
+            old = Path(tmp) / "cu.db"
+            with sqlite3.connect(old) as con:
+                con.execute("CREATE TABLE traces (x INTEGER)")
+                con.execute("PRAGMA user_version = 5")
+            self.admin._trace_db = old
+            self.assertEqual(self.request("GET", "/api/activity", cookie=cookie)[0], 503)
 
 
 if __name__ == "__main__":

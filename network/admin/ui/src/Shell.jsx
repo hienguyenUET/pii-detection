@@ -3,10 +3,8 @@ import { AppBar, Avatar, Box, Breadcrumbs, Chip, Divider, Drawer, IconButton, Li
 import { FixedButton } from './ui.jsx';
 
 export const NAV_ITEMS = [
-  ['endpoints', 'Endpoint config', 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z'],
-  ['seen', 'API History', 'M12 8v5l3 2M4 6v4h4M4.5 10a8 8 0 1 1 0 5'],
-  ['rules', 'Rule Configuration', 'M4 7h16M4 17h16M8 4v6M16 14v6'],
-  ['versions', 'Version', 'M5 4h14v16H5zM8 8h8M8 12h8M8 16h5'],
+  ['endpoints', 'Endpoint', 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z'],
+  ['pii', 'PII', 'M4 7h16M4 17h16M8 4v6M16 14v6'],  // rule che PII (Keyword / Regex / Tên người / Ngưỡng) và Version
   ['traces', 'Traces', 'M5 4h14v16H5zM8 8h8M8 12h5M8 16h8'],
   ['monitoring', 'Monitoring', 'M4 4v16h16M8 15v-4M12 15V7M16 15V9'],
   ['logs', 'Logs', 'M5 5h14M5 9h14M5 13h9M5 17h11'],

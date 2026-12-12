@@ -1,5 +1,6 @@
 """Server E2E: Handler thật, tài khoản / policy trong bộ nhớ và trace tạm; không dùng database hay log thật."""
 import copy
+import json
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ from admin.test_admin import fake_trace
 from proxy import traces
 from proxy.policy_store import Conflict
 from proxy.policy_store import parse
+from proxy.endpoints import upgrade
 from proxy.rules_loader import read_files
 
 
@@ -28,24 +30,44 @@ class Accounts:
 
 
 class Policy:
+    """Kho policy trong bộ nhớ: bản sửa rule (items), version (tags) và bảng endpoint riêng (như policy_store)."""
+
     def __init__(self):
         self.current = 1
         self.items = [self.item(1), self.item(2)]
-        self.history = []
+        self.tags_ = [self.tag_row(1, 1, 'Policy 1'), self.tag_row(2, 2, 'Policy 2')]
+        # Một lần kích hoạt r2 trước đây 2 giờ: Monitoring vẽ vạch "Kích hoạt r2" trên hai biểu đồ thời gian.
+        self.history = [{'at': (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(timespec='seconds'),
+                         'action': 'activate', 'version': 2, 'tag': None, 'author': 'admin', 'note': ''}]
+        self.table = {'hosts': [{'host': 'api.example.test', 'unknown': 'block'}], 'endpoints': [
+            {'id': 'messages', 'host': 'api.example.test', 'app': 'demo', 'method': 'POST',
+             'path': '/v1/messages', 'action': 'mask', 'parser': 'anthropic_messages'}]}
+        self.table_revision, self.table_by, self.table_at = 1, 'bootstrap', datetime.now(timezone.utc).isoformat()
+
+    @staticmethod
+    def now():
+        return datetime.now(timezone.utc).isoformat()
 
     def item(self, version):
+        content = read_files()
+        content.pop('endpoints')
         return {'version': version, 'sha256': str(version) * 64, 'author': 'test', 'note': f'Policy {version}',
-                'created_at': datetime.now(timezone.utc).isoformat(), 'content': {**read_files(),
-                'endpoints': {'hosts': [{'host': 'api.example.test', 'unknown': 'block'}], 'endpoints': [
-                    {'id': 'messages', 'host': 'api.example.test', 'app': 'demo', 'method': 'POST',
-                     'path': '/v1/messages', 'action': 'mask', 'parser': 'anthropic_messages'}]}}}
+                'created_at': self.now(), 'content': content}
+
+    def tag_row(self, tag, version, note, author='test'):
+        return {'tag': tag, 'version': version, 'created_at': self.now(), 'author': author, 'note': note,
+                'sha256': str(version) * 64}
 
     def get(self, version=None):
         value = next((v for v in self.items if v['version'] == (version or self.current)), None)
         return copy.deepcopy(value) if value else None
 
     def versions(self):
-        return [{**v, 'active': v['version'] == self.current} for v in reversed(self.items)]
+        return [{**v, 'active': v['version'] == self.current,
+                 'tags': [t['tag'] for t in self.tags_ if t['version'] == v['version']]} for v in reversed(self.items)]
+
+    def tags(self):
+        return [{**t, 'active': t['version'] == self.current} for t in reversed(self.tags_)]
 
     def events(self, limit=100):
         return self.history[:limit]
@@ -53,20 +75,48 @@ class Policy:
     def seen(self, *args, **kwargs):
         return []
 
-    def save_section(self, section, value, author, note, base, activate=False):
-        return self.save_sections({section: value}, author, note, base, activate)
+    def endpoints(self):
+        # Như policy_store: bảng cũ chưa có "parsers" được chuyển khi đọc (thêm parser có sẵn, gán theo path).
+        return {'content': upgrade(copy.deepcopy(self.table)), 'revision': self.table_revision, 'updated_at': self.table_at,
+                'updated_by': self.table_by}
+
+    def save_endpoints(self, content, author, revision=None, note=''):
+        if revision is not None and revision != self.table_revision:
+            raise Conflict('bảng endpoint đã đổi')
+        parse({**self.get()['content'], 'endpoints': content})
+        if content != self.table:
+            self.table, self.table_by, self.table_at = copy.deepcopy(content), author, self.now()
+            self.table_revision += 1
+        return self.table_revision
 
     def save_sections(self, values, author, note, base, activate=False):
         if base != self.current:
-            raise Conflict('đã đổi version')
+            raise Conflict('đã đổi bản sửa')
         item = self.get()
-        item.update(version=len(self.items) + 1, author=author, note=note)
+        item.update(version=len(self.items) + 1, author=author, note=note, sha256=f'{len(self.items) + 1:064d}',
+                    created_at=self.now())
         item['content'].update(copy.deepcopy(values))
-        parse(item['content'])
+        parse({**item['content'], 'endpoints': self.table})
         self.items.append(item)
+        self.history.insert(0, {'at': item['created_at'], 'action': 'create', 'version': item['version'], 'tag': None,
+                                'author': author, 'note': note})
         if activate:
             self.current = item['version']
         return item['version'], True
+
+    def tag(self, author, note=''):
+        row = self.tag_row(len(self.tags_) + 1, self.current, note, author)
+        self.tags_.append(row)
+        self.history.insert(0, {'at': row['created_at'], 'action': 'tag', 'version': self.current, 'tag': row['tag'],
+                                'author': author, 'note': note})
+        return row['tag']
+
+    def activate_tag(self, tag, author, note=''):
+        row = next((t for t in self.tags_ if t['tag'] == tag), None)
+        if row is None:
+            raise ValueError(f'không có version {tag}')
+        self.activate(row['version'], author, note)
+        return row['version']
 
     def activate(self, version, author, note=''):
         self.current = version
@@ -134,19 +184,23 @@ def write_health(root: Path) -> Services:
     return Services(root / 'health.db', f'http://127.0.0.1:{server.server_address[1]}', token_file)
 
 
-with tempfile.TemporaryDirectory() as temp:
-    path = Path(temp) / 'traces.db'
-    for index in range(1, 4):
-        trace = fake_trace(f'{index:012x}', 'forwarded' if index != 2 else 'rejected', 'messages', 2 if index != 2 else 0)
-        trace['entry'].update(ts=datetime.now(timezone.utc).isoformat(), policy_version=1 if index != 3 else 2)
-        trace['spans'][0].update(status='error' if index == 2 else 'ok')
-        trace['spans'] += [
-            {'name': 'inspect', 'start_ms': 0.5, 'duration_ms': 1, 'depth': 1,
-             'status': 'error' if index == 2 else 'ok',
-             'error': 'Endpoint chưa cấu hình' if index == 2 else None,
-             'attributes': {'endpoint': 'messages'}},
-        ]
-        if index != 2:
+def make_trace(now: datetime, index: int, action: str = 'forwarded', masked: int = 0, minutes: float = 0,
+               policy: int = 1, passed_through: bool = False, body_note=None, body=None) -> dict:
+    """Trace theo đúng dạng inspection.finish ghi (fake_trace), kèm span và response như proxy thật."""
+    trace = fake_trace(f'{index:012x}', action, None if action == 'rejected' else 'messages', masked)
+    trace['entry'].update(ts=(now - timedelta(minutes=minutes)).isoformat(timespec='seconds'), policy_version=policy)
+    trace['spans'][0]['status'] = 'error' if action == 'rejected' else 'ok'
+    trace['spans'] += [{'name': 'inspect', 'start_ms': 0.5, 'duration_ms': 1, 'depth': 1,
+                        'status': 'error' if action == 'rejected' else 'ok',
+                        'error': 'Endpoint chưa cấu hình' if action == 'rejected' else None,
+                        'attributes': {'endpoint': 'messages'}}]
+    if passed_through:  # endpoint pass: không lưu body, không quét, không có phản hồi được ghi
+        trace['spans'] = [span for span in trace['spans'] if span['name'] != 'mask']
+        trace['request'].update(body=None, body_note=body_note)
+        trace['response'] = None
+        trace['findings'] = []
+    else:
+        if action != 'rejected':
             trace['spans'] += [
                 {'name': 'mask', 'start_ms': 1.5, 'duration_ms': 4, 'depth': 1, 'status': 'ok',
                  'attributes': {'parser': 'anthropic_messages'}},
@@ -157,9 +211,44 @@ with tempfile.TemporaryDirectory() as temp:
                 {'name': 'upstream', 'start_ms': 5.5, 'duration_ms': 7, 'depth': 1, 'status': 'ok',
                  'attributes': {'status': 200}},
             ]
-        trace['response'] = {'body': '{"content":[{"type":"text","text":"Xin chào"}]}',
-                             'content_type': 'application/json', 'status_line': 'HTTP/1.1 200 OK', 'headers': [], 'size': 60}
-        traces.record(trace, path)
+            trace['response'] = {'body': '{"content":[{"type":"text","text":"Xin chào"}]}',
+                                 'content_type': 'application/json', 'status_line': 'HTTP/1.1 200 OK',
+                                 'headers': [['content-type', 'application/json']], 'size': 60}
+        if body is not None:  # body chứa <script>: chỉ được hiện là chữ
+            trace['request'].update(body=json.dumps(body, ensure_ascii=False), body_note=body_note)
+        elif body_note is not None:
+            trace['request']['body_note'] = body_note
+    return trace
+
+
+# Dữ liệu thật: trace ghi bằng traces.record, traffic không giải mã ghi bằng traces.record_hosts (đường của proxy).
+PASS_FILLERS = 50  # trace qua nguyên văn thêm vào để danh sách có trang sau (50 dòng / trang)
+with tempfile.TemporaryDirectory() as temp:
+    path = Path(temp) / 'traces.db'
+    now = datetime.now(timezone.utc)
+    traces.record(make_trace(now, 1, 'forwarded', 2, minutes=3), path)  # che, rule r1
+    traces.record(make_trace(now, 2, 'rejected', 0, minutes=4, body_note='unsent',
+                             body={'model': 'claude-x', 'system': '<script>alert(1)</script>',
+                                   'messages': [{'role': 'user', 'content': 'câu hỏi [CUSTOMER_NAME_1]'}]}), path)
+    traces.record(make_trace(now, 3, 'forwarded', 2, minutes=5, policy=2), path)  # che, rule r2
+    traces.record(make_trace(now, 4, 'forwarded', 0, minutes=6, policy=2, passed_through=True,
+                             body_note='pass: không quét, không lưu body'), path)  # qua nguyên văn, rule r2
+    for i in range(PASS_FILLERS):
+        traces.record(make_trace(now, 0x100 + i, 'forwarded', 0, minutes=10 + i), path)
+    host = dict(kind='tunnel', host='outside.example', port=443, method='', path='', client_addr='10.9.8.7',
+                client_app='browser', count=12, first_seen=(now - timedelta(days=3)).isoformat(timespec='seconds'),
+                last_seen=(now - timedelta(seconds=30)).isoformat(timespec='seconds'))
+    traces.record_hosts([
+        host,
+        {**host, 'kind': 'http', 'host': 'plain.example', 'port': 80, 'method': 'GET',
+         'path': '/u/<img src=x onerror=alert(1)>', 'client_app': 'curl', 'count': 1,
+         'first_seen': (now - timedelta(hours=1)).isoformat(timespec='seconds'),
+         'last_seen': (now - timedelta(seconds=45)).isoformat(timespec='seconds')},
+        {**host, 'kind': 'refused', 'host': '<img src=x onerror=alert(1)>', 'port': 443, 'method': '', 'path': '',
+         'client_addr': '10.9.8.9', 'client_app': 'other', 'count': 2,
+         'first_seen': (now - timedelta(hours=2)).isoformat(timespec='seconds'),
+         'last_seen': (now - timedelta(seconds=90)).isoformat(timespec='seconds')},
+    ], path)
     admin = Admin(Accounts(), Policy(), trace_db=path, services=write_health(Path(temp)))
     admin.log_dir = write_logs(Path(temp) / 'logs')  # tab Logs: file log tạm, không đọc logs/ thật
     make_server(admin, '127.0.0.1', 8079).serve_forever()

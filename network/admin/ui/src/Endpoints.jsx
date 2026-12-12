@@ -1,40 +1,43 @@
 import { useEffect, useRef, useState } from 'react';
-import { TextField, Paper, Checkbox, FormControlLabel, Dialog, DialogTitle, DialogContent, DialogActions } from '@mui/material';
-import { ActionMenu, FixedButton, FilterSelect, clone, useAdmin } from './ui.jsx';
-import { cleanDraft, linkedTo } from './endpointData.js';
-export default function Endpoints({
-  active
-}) {
-  const {
-    api,
-    flash,
-    isAdmin,
-    draft,
-    setDraft,
-    markDirty,
-    pendingEndpoint,
-    setPendingEndpoint
-  } = useAdmin();
-  const [meta, setMeta] = useState(null),
-    [saved, setSaved] = useState(null);
-  const [checkMethod, setCheckMethod] = useState('POST');
-  const [note, setNote] = useState(''),
-    [saving, setSaving] = useState(false),
-    [result, setResult] = useState(null);
+import { Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, ListItemText, MenuItem, Paper, Tab, Tabs, TextField } from '@mui/material';
+import { ActionMenu, FixedButton, FilterSelect, clone, time, useAdmin } from './ui.jsx';
+import { Icon } from './icons.jsx';
+import { ACTION_LABELS, ACTION_OPTIONS, cleanDraft, groupEndpoints, linkedTo, makeId, parserUsers, toLines, withoutDisabled } from './endpointData.js';
+import JsonTester from './JsonTester.jsx';
+import Traffic from './Traffic.jsx';
+import { selectPrompts } from './selector.js';
+// Bảng endpoint không thuộc version: mỗi lần Áp dụng / Xoá là ghi cả bảng và proxy dùng ngay (không có Huỷ / Lưu).
+// Parser (docs/design/2026-12-11-configurable-parsers.md) nằm trong cùng bảng: card Parser + ô chọn parser của dòng Che PII.
+const PARSER_ID = /^[a-z0-9_]{1,40}$/;
+const parserChips = (ids) => <span className="chips">{(ids || []).map(id => <span key={id} className="chip parser">{id}</span>)}</span>;
+// Endpoint có hai mục: Cấu hình (bảng endpoint, parser) và Đã gặp (Traffic: API đã gặp, host tunnel / HTTP / bị từ chối).
+// Cả hai luôn được giữ trong DOM (ẩn bằng hidden) để đổi mục không mất form cấu hình đang sửa.
+export default function Endpoints({ active, section = 'config', onSection = () => {} }) {
+  const { api, flash, isAdmin, pendingEndpoint, setPendingEndpoint } = useAdmin();
+  const [meta, setMeta] = useState(null), [table, setTable] = useState(null);
+  const [saving, setSaving] = useState(false);
   const [editor, setEditor] = useState(null);
+  // Popup parser: {index (null = thêm), value: {id, name, note, requires / prompts / skip_prefixes dạng chữ nhiều dòng}}.
+  const [parserEditor, setParserEditor] = useState(null);
+  // Treetable: các endpoint (theo tên host; '' = nhóm "Host chưa khai báo") đang đóng. Mặc định mở hết.
+  const [collapsed, setCollapsed] = useState(() => new Set());
+  const toggle = key => setCollapsed(before => {
+    const next = new Set(before);
+    if (!next.delete(key)) next.add(key);
+    return next;
+  });
+  // Thêm sub-endpoint vào endpoint đang đóng thì mở endpoint đó để thấy dòng mới.
+  const reveal = ruleHost => setCollapsed(before => new Set([...before].filter(key => !linkedTo(key, ruleHost))));
   const loading = useRef(false);
-  const changed = !!draft && !!saved && JSON.stringify(draft) !== JSON.stringify(saved);
-  useEffect(() => {
-    markDirty('endpoints', changed);
-  }, [changed, markDirty]);
   async function load() {
     if (loading.current) return;
     loading.current = true;
     try {
       const data = await api('/api/endpoints');
+      const { table: loaded, dropped } = withoutDisabled(data.endpoints);
       setMeta(data);
-      setSaved(clone(data.endpoints));
-      setDraft(clone(data.endpoints));
+      setTable(loaded);
+      if (dropped && isAdmin) flash(`Bảng endpoint có ${dropped} sub-endpoint đã tắt (không có tác dụng). Chúng sẽ bị bỏ ở lần sửa tiếp theo.`);
     } catch (error) {
       if (error.name !== 'AbortError') flash(error.message, true);
     } finally {
@@ -42,46 +45,63 @@ export default function Endpoints({
     }
   }
   useEffect(() => {
-    if (active && (!draft || !meta)) load();
-  }, [active, draft]);
+    if (active) load();
+  }, [active]);
+  // Từ Endpoint › Đã gặp: mở popup thêm endpoint / sub-endpoint đã điền sẵn, bấm Áp dụng mới ghi.
   useEffect(() => {
-    if (!active || !draft || !meta || !pendingEndpoint) return;
-    setDraft(d => ({
-      ...d,
-      endpoints: [...d.endpoints, pendingEndpoint]
-    }));
+    if (!active || !table || !pendingEndpoint) return;
+    const { kind, ...value } = pendingEndpoint;
+    if (kind === 'host') {
+      if (table.hosts.some(h => h.host === value.host)) flash(`Endpoint ${value.host} đã có trong bảng.`);
+      else setEditor({ type: 'hosts', index: null, value: { action: 'pass', ...value } });
+    } else setEditor({ type: 'endpoints', index: null, value: { method: '*', ...value } });
     setPendingEndpoint(null);
-  }, [active, draft, meta, pendingEndpoint]);
-  function edit(update) {
-    setDraft(before => {
-      const next = clone(before);
-      update(next);
-      return next;
-    });
+  }, [active, table, pendingEndpoint]);
+  // Ghi bảng đã sửa; lỗi xung đột (người khác vừa sửa) thì tải lại bảng. Trả true nếu đã ghi.
+  async function commit(update, message) {
+    const next = clone(table);
+    update(next);
+    const cleaned = cleanDraft(next);
+    setSaving(true);
+    try {
+      const result = await api('/api/endpoints', { endpoints: cleaned, revision: meta.revision });
+      setTable(cleaned);
+      setMeta(before => ({ ...before, revision: result.revision }));
+      flash(`${message} Proxy áp dụng trong vài giây.`);
+      return true;
+    } catch (error) {
+      if (error.name === 'AbortError') return false;
+      flash(error.message, true);
+      if (error.status === 409) { setEditor(null); await load(); }
+      return false;
+    } finally {
+      setSaving(false);
+    }
   }
-  function openEditor(type, index = null) {
-    const value = index !== null ? draft[type][index] : type === 'hosts'
-      ? { host: '', unknown: 'block', note: '' }
-      : { id: '', app: '', host: draft.hosts.find(h => h.host)?.host || '', method: 'POST', path: '', action: 'block', note: '' };
-    setEditor({ type, index, value: { ...(type === 'hosts' ? { unknown: 'block' } : { method: '*' }), ...clone(value) } });
+  // type 'hosts' = endpoint (host được giải mã), 'endpoints' = sub-endpoint (method + path) của một host.
+  function openEditor(type, index = null, parentHost = '') {
+    const value = index !== null ? table[type][index] : type === 'hosts'
+      ? { host: '', action: 'pass', note: '' }
+      : { host: parentHost, method: 'POST', path: '', action: 'block', note: '' };
+    setEditor({ type, index, value: { ...(type === 'hosts' ? { action: 'pass' } : { method: '*' }), ...clone(value) } });
   }
   function updateEditor(key, value) {
-    setEditor(before => {
-      const next = { ...before, value: { ...before.value, [key]: value } };
-      if (key === 'action') {
-        if (value !== 'mask') delete next.value.parser;
-        else if (!next.value.parser && meta.parsers.length) next.value.parser = meta.parsers[0].name;
-      }
-      return next;
-    });
+    setEditor(before => ({ ...before, value: { ...before.value, [key]: value } }));
   }
-  function applyEditor(event) {
+  async function applyEditor(event) {
     event.preventDefault();
     const { type, index } = editor;
     const value = clone(editor.value);
     value.host = value.host.trim().toLowerCase();
-    if (type === 'endpoints') value.id = value.id.trim();
-    edit(d => {
+    delete value.parser;  // khoá cũ (một giá trị, chỉ chọn kiểu lỗi); parser prompt nằm ở `parsers`
+    if (value.action !== 'mask' || !value.parsers?.length) delete value.parsers;
+    if (type === 'endpoints') {
+      value.path = value.path.trim();
+      // Dòng mới: tự sinh ID; dòng đang sửa giữ ID cũ để trace cũ vẫn khớp.
+      if (!value.id) value.id = makeId(value, new Set(table.endpoints.filter((_, j) => j !== index).map(r => r.id)));
+    }
+    const name = type === 'hosts' ? `endpoint ${value.host}` : `sub-endpoint ${value.path}`;
+    const done = await commit(d => {
       if (index === null) d[type].push(value);
       else {
         const oldHost = d[type][index].host;
@@ -90,140 +110,249 @@ export default function Endpoints({
           if (rule.host === oldHost) rule.host = value.host;
         });
       }
-    });
-    setEditor(null);
+    }, `Đã ${index === null ? 'thêm' : 'sửa'} ${name}.`);
+    if (done) {
+      if (type === 'endpoints') reveal(value.host);
+      setEditor(null);
+    }
   }
   const field = (key, label, props = {}) => <TextField label={label} value={editor.value[key] ?? ''}
     onChange={e => updateEditor(key, e.target.value)} size="small" fullWidth {...props} />;
   const choice = (key, label, options, disabled = false) => <div className="endpoint-form-choice"><span>{label}</span>
     <FilterSelect options={options} value={editor.value[key] || ''} label={label} disabled={disabled}
       onChange={e => updateEditor(key, e.target.value)} /></div>;
-  async function save(activate) {
-    setSaving(true);
-    try {
-      const data = await api('/api/endpoints', {
-        endpoints: cleanDraft(draft),
-        base_version: meta.version,
-        note,
-        activate
-      });
-      flash(`${data.created ? `Đã tạo v${data.version}` : `Không có gì mới (trùng v${data.version})`}${activate ? ', đã kích hoạt: proxy áp dụng trong vài giây' : ', chưa kích hoạt (xem tab Version)'}.`);
-      setNote('');
-      await load();
-    } catch (error) {
-      if (error.name !== 'AbortError') flash(error.message, true);
-    } finally {
-      setSaving(false);
-    }
+  function openParser(index = null) {
+    const value = index === null ? { id: '', name: '', note: '', prompts: [], requires: [], skip_prefixes: [] } : table.parsers[index];
+    setParserEditor({ index, value: { id: value.id, name: value.name || '', note: value.note || '',
+      requires: (value.requires || []).join('\n'), prompts: (value.prompts || []).join('\n'), skip_prefixes: (value.skip_prefixes || []).join('\n') } });
   }
-  async function check(event) {
+  // Thêm parser trùng ID: báo ngay trong ô ID (thông báo chung bị popup che).
+  const duplicateParser = (state) => state.index === null && (table.parsers || []).some(p => p.id === state.value.id.trim());
+  function updateParser(key, value) {
+    setParserEditor(before => ({ ...before, value: { ...before.value, [key]: value } }));
+  }
+  async function applyParser(event) {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    try {
-      setResult(await api('/api/check', {
-        endpoints: cleanDraft(draft),
-        method: form.get('method'),
-        url: form.get('url'),
-        has_body: form.get('has_body') === 'on'
-      }));
-    } catch (error) {
-      setResult({
-        decision: 'block',
-        label: error.message
-      });
-    }
+    const { index, value: form } = parserEditor;
+    const value = { id: form.id.trim(), name: form.name.trim(), note: form.note.trim(),
+      requires: toLines(form.requires), prompts: toLines(form.prompts), skip_prefixes: toLines(form.skip_prefixes) };
+    if (duplicateParser(parserEditor)) return;  // ô ID đã báo lỗi
+    const done = await commit(d => {
+      d.parsers = d.parsers || [];
+      if (index === null) d.parsers.push(value); else d.parsers[index] = value;
+    }, `Đã ${index === null ? 'thêm' : 'sửa'} parser ${value.id}.`);
+    if (done) setParserEditor(null);
   }
-  if (!draft || !meta) return <p role="status" className="empty">Đang tải Endpoint config…</p>;
-  return <>
-    <div className="section-head"><div><h2>Endpoint config</h2></div>
-      <span id="dirty" className="badge warn" hidden={!changed}>Chưa lưu</span></div>
-    <Paper className="card endpoint-card" variant="outlined"><div className="card-head"><div><h3>1. Host được kiểm tra HTTPS</h3>
-      <p className="muted small">Proxy giải mã HTTPS để kiểm tra các host này; host khác đi qua tunnel. Chọn cách xử lý request có body chưa khớp endpoint.</p></div>
-      {isAdmin && <ActionMenu items={[
-        { label: 'Thêm host', icon: 'add', onClick: () => openEditor('hosts') }
+  function removeParser(index) {
+    const { id } = table.parsers[index], users = parserUsers(table, id);
+    if (users.length) {
+      flash(`Parser ${id} đang được dùng ở ${users.join(', ')}. Bỏ parser khỏi các dòng đó trước khi xoá.`, true);
+      return;
+    }
+    if (confirm(`Xoá parser ${id}?`)) commit(d => { d.parsers.splice(index, 1); }, `Đã xoá parser ${id}.`);
+  }
+  const sections = <Tabs value={section} onChange={(_, value) => onSection(value)} aria-label="Mục Endpoint" className="endpoint-sections">
+    <Tab value="config" label={<span className="button-label">Cấu hình</span>} id="endpoint-tab-config" aria-controls="endpoint-panel-config" />
+    <Tab value="seen" label={<span className="button-label">Đã gặp</span>} id="endpoint-tab-seen" aria-controls="endpoint-panel-seen" />
+  </Tabs>;
+  const seenPanel = <div id="endpoint-panel-seen" role="tabpanel" aria-labelledby="endpoint-tab-seen" hidden={section !== 'seen'}>
+    <Traffic active={active && section === 'seen'} />
+  </div>;
+  // Khung trang: tiêu đề (kèm người sửa cuối nếu có), tab mục, panel Cấu hình và panel Đã gặp.
+  const page = (config, updated = null) => <>
+    <div className="section-head"><div><h2>Endpoint</h2></div>{updated}</div>
+    {sections}
+    <div id="endpoint-panel-config" role="tabpanel" aria-labelledby="endpoint-tab-config" hidden={section !== 'config'}>{config}</div>
+    {seenPanel}
+  </>;
+  if (!table || !meta) return page(<p role="status" className="empty">Đang tải Endpoint…</p>);
+  const parsers = table.parsers || [];
+  const groups = groupEndpoints(table);
+  const actionCell = action => <span className={`badge ${action}`}>{ACTION_LABELS[action] || action}</span>;
+  const updated = meta.updated_by && <span className="muted small">Sửa lần cuối bởi {meta.updated_by} lúc {time(meta.updated_at)}</span>;
+  return page(<>
+    <Paper className="card endpoint-card" variant="outlined"><div className="card-head"><div><h3>Endpoint</h3></div>
+      {isAdmin && <ActionMenu className="w-wide" disabled={saving} items={[
+        { label: 'Thêm endpoint', icon: 'add', onClick: () => openEditor('hosts') }
       ]} />}</div>
-      <div className="table-scroll"><table className="grid host-grid" aria-label="Host được kiểm tra HTTPS"><thead><tr><th>Host</th><th>Không khớp endpoint</th><th className="num">Số endpoint</th><th>Ghi chú</th>{isAdmin && <th className="endpoint-actions-col">Thao tác</th>}</tr></thead>
-        <tbody>{draft.hosts.map((host, i) => <tr key={i}>
-          <td><code>{host.host || '—'}</code></td>
-          <td><span className={`badge ${host.unknown || 'block'}`}>{host.unknown === 'pass' ? 'Cho qua' : 'Chặn'}</span></td>
-          <td className="num">{draft.endpoints.filter(r => linkedTo(host.host, r.host)).length}</td>
-          <td>{host.note || '—'}</td>
-          {isAdmin && <td><ActionMenu aria-label={`Thao tác host ${i + 1}`} items={[
-            { label: 'Sửa', icon: 'edit', 'aria-label': `Sửa host ${i + 1}`, onClick: () => openEditor('hosts', i) },
-            { label: 'Xoá', icon: 'delete', className: 'danger', 'aria-label': `Xoá host ${i + 1}`, onClick: () => {
-              const linked = draft.endpoints.filter(r => r.host === host.host);
-              if (!confirm(linked.length ? `Xoá host ${host.host} và ${linked.length} endpoint thuộc host này?` : `Xoá host ${host.host}?`)) return;
-              edit(d => {
-                d.hosts.splice(i, 1);
-                d.endpoints = d.endpoints.filter(r => !host.host || r.host !== host.host);
-              });
-            } }
-          ]} /></td>}
-        </tr>)}{!draft.hosts.length && <tr><td colSpan={isAdmin ? 5 : 4} className="muted">Chưa có host. Thêm host trước khi cấu hình endpoint.</td></tr>}</tbody></table></div></Paper>
-    <Paper className="card endpoint-card" variant="outlined"><div className="card-head"><div><h3>2. Quy tắc endpoint</h3>
-      <p className="muted small">Mỗi endpoint thuộc một host ở trên. Xét từ trên xuống, áp dụng quy tắc đầu tiên khớp host, method và path.</p></div>
-      {isAdmin && <ActionMenu className="w-wide" items={[
-        { label: 'Thêm endpoint', icon: 'add', disabled: !draft.hosts.some(h => h.host), onClick: () => openEditor('endpoints') }
+      <div className="table-scroll"><table className="grid endpoint-grid" role="treegrid" aria-label="Endpoint"><thead><tr><th>Endpoint</th><th className="ep-col-method">Method</th><th className="ep-col-action">Hành động</th><th className="ep-col-parser">Parser</th><th>Ghi chú</th>{isAdmin && <th className="endpoint-actions-col">Thao tác</th>}</tr></thead>
+        <tbody>{groups.map(({ host, index, subs }) => {
+          const key = host ? host.host : '', open = !collapsed.has(key), name = host ? host.host || `endpoint ${index + 1}` : 'Host chưa khai báo';
+          return [
+          <tr key={`h${index}`} className="ep-parent" aria-level={1} aria-expanded={subs.length ? open : undefined}>
+            <td><div className="tree-cell">
+              {subs.length ? <button type="button" className="tree-toggle" aria-expanded={open} aria-label={`Mở / đóng sub-endpoint của ${name}`}
+                onClick={() => toggle(key)}><Icon name={open ? 'more' : 'next'} size={16} /></button> : <span className="tree-toggle" aria-hidden="true" />}
+              {host ? <code>{host.host || '—'}</code>
+                : <span className="error small">Host chưa khai báo</span>}
+            </div></td>
+            <td>{host && <MethodChip method="*" />}</td>
+            <td>{host && actionCell(host.action || 'pass')}</td>
+            <td>{host?.action === 'mask' && parserChips(host.parsers)}</td>
+            <td>{host?.note || ''}</td>
+            {isAdmin && <td>{host && <ActionMenu aria-label={`Thao tác endpoint ${index + 1}`} disabled={saving} items={[
+              { label: 'Sửa', icon: 'edit', 'aria-label': `Sửa endpoint ${index + 1}`, onClick: () => openEditor('hosts', index) },
+              { label: 'Thêm sub-endpoint', icon: 'add', 'aria-label': `Thêm sub-endpoint cho endpoint ${index + 1}`, disabled: !host.host, onClick: () => openEditor('endpoints', null, host.host) },
+              { label: 'Xoá', icon: 'delete', className: 'danger', 'aria-label': `Xoá endpoint ${index + 1}`, onClick: () => {
+                if (!confirm(subs.length ? `Xoá endpoint ${host.host} và ${subs.length} sub-endpoint?` : `Xoá endpoint ${host.host}?`)) return;
+                const gone = new Set(subs.map(([, j]) => j));
+                commit(d => {
+                  d.hosts.splice(index, 1);
+                  d.endpoints = d.endpoints.filter((_, j) => !gone.has(j));
+                }, `Đã xoá endpoint ${host.host}.`);
+              } }
+            ]} />}</td>}
+          </tr>,
+          ...(open ? subs : []).map(([rule, j], k) => <tr key={`s${j}`} aria-level={2} className={`ep-sub${k === subs.length - 1 ? ' last' : ''}`}>
+            <td><div className="tree-cell tree-child"><code>{rule.path || '—'}</code></div></td>
+            <td><MethodChip method={rule.method} /></td>
+            <td>{actionCell(rule.action)}</td>
+            <td>{rule.action === 'mask' && parserChips(rule.parsers)}</td>
+            <td>{rule.note || ''}</td>
+            {isAdmin && <td><ActionMenu aria-label={`Thao tác sub-endpoint ${j + 1}`} disabled={saving} items={[
+              { label: 'Sửa', icon: 'edit', 'aria-label': `Sửa sub-endpoint ${j + 1}`, onClick: () => openEditor('endpoints', j) },
+              { label: 'Xoá', icon: 'delete', className: 'danger', 'aria-label': `Xoá sub-endpoint ${j + 1}`, onClick: () => {
+                if (confirm(`Xoá sub-endpoint ${rule.path || j + 1}?`)) commit(d => { d.endpoints.splice(j, 1); }, `Đã xoá sub-endpoint ${rule.path || j + 1}.`);
+              } }
+            ]} /></td>}
+          </tr>)
+        ];
+        })}{!table.hosts.length && !table.endpoints.length && <tr><td colSpan={isAdmin ? 6 : 5} className="muted">Chưa có endpoint. Proxy không giải mã host nào, mọi traffic đi tunnel.</td></tr>}</tbody></table></div>
+</Paper>
+    <Paper className="card endpoint-card" variant="outlined"><div className="card-head"><div><h3>Parser</h3>
+      <p className="muted small">Chỉ ra phần người dùng gõ trong body JSON để NER / OCR chỉ chạy trên đó. Dòng Che PII gán nhiều parser thì gộp phần prompt của mọi parser dùng được; không parser nào dùng được thì NER / OCR trên mọi phần. Dictionary, keyword, regex, rule tên luôn quét mọi chuỗi.</p></div>
+      {isAdmin && <ActionMenu className="w-wide" disabled={saving} items={[
+        { label: 'Thêm parser', icon: 'add', onClick: () => openParser() }
       ]} />}</div>
-      <div className="table-scroll"><table className="grid endpoint-grid" aria-label="Quy tắc endpoint"><thead><tr><th>Endpoint / App</th><th>Host</th><th>Method</th><th>Path (regex) / Ghi chú</th><th>Hành động / Parser</th><th>Trạng thái</th>{isAdmin && <th className="endpoint-actions-col">Thao tác</th>}</tr></thead>
-        <tbody>{draft.endpoints.map((rule, i) => <tr key={i} className={rule.enabled === false ? 'disabled' : ''}>
-          <td><b>{rule.id || 'Chưa đặt ID'}</b><div className="muted small">{rule.app || '—'}</div></td>
-          <td><code>{rule.host || '—'}</code>{!draft.hosts.some(h => linkedTo(h.host, rule.host)) && <div className="error small">Host chưa khai báo</div>}</td>
-          <td>{!rule.method || rule.method === '*' ? 'Mọi method' : rule.method}</td>
-          <td><code>{rule.path || '—'}</code>{rule.note && <div className="muted small">{rule.note}</div>}</td>
-          <td><span className={`badge ${rule.action}`}>{{ mask: 'Che', pass: 'Cho qua', block: 'Chặn' }[rule.action]}</span>{rule.parser && <div className="muted small">{rule.parser}</div>}</td>
-          <td><span className={`badge ${rule.enabled === false ? 'off' : 'on'}`}>{rule.enabled === false ? 'Tắt' : 'Bật'}</span></td>
-          {isAdmin && <td><ActionMenu aria-label={`Thao tác endpoint ${i + 1}`} items={[
-            { label: 'Sửa', icon: 'edit', 'aria-label': `Sửa endpoint ${i + 1}`, onClick: () => openEditor('endpoints', i) },
-            { label: 'Xoá', icon: 'delete', className: 'danger', 'aria-label': `Xoá endpoint ${i + 1}`, onClick: () => {
-              if (confirm(`Xoá endpoint ${rule.id || i + 1}?`)) edit(d => d.endpoints.splice(i, 1));
-            } }
+      <div className="table-scroll"><table className="grid parser-grid" aria-label="Parser"><thead><tr>
+        {['STT', 'ID', 'Tên', 'Prompt', 'Bỏ qua', 'Dùng ở'].map(h => <th key={h} className={h === 'STT' || h === 'Bỏ qua' ? 'num' : undefined}>{h}</th>)}
+        {isAdmin && <th>Thao tác</th>}
+      </tr></thead><tbody>{parsers.map((parser, i) => {
+        const users = parserUsers(table, parser.id);
+        return <tr key={parser.id}>
+          <td className="num">{i + 1}</td><td><code>{parser.id}</code></td>
+          <td>{parser.name || parser.id}{parser.note && <p className="muted small">{parser.note}</p>}</td>
+          <td className="rule-content"><code>{(parser.prompts || []).join('\n')}</code>
+            {parser.requires?.length ? <p className="muted small">Bắt buộc có: {parser.requires.join(', ')}</p> : null}</td>
+          <td className="num">{(parser.skip_prefixes || []).length}</td>
+          <td>{users.length ? <span className="chips">{users.map(u => <span key={u} className="chip parser">{u}</span>)}</span> : <span className="muted">—</span>}</td>
+          {isAdmin && <td><ActionMenu aria-label={`Thao tác parser ${i + 1}`} disabled={saving} items={[
+            { label: 'Sửa', icon: 'edit', 'aria-label': `Sửa parser ${i + 1}`, onClick: () => openParser(i) },
+            { label: 'Xoá', icon: 'delete', className: 'danger', 'aria-label': `Xoá parser ${i + 1}`, onClick: () => removeParser(i) }
           ]} /></td>}
-        </tr>)}{!draft.endpoints.length && <tr><td colSpan={isAdmin ? 7 : 6} className="muted">Chưa có quy tắc endpoint. Request có body được xử lý theo cấu hình host ở trên.</td></tr>}</tbody></table></div>
-      <p className="muted small">Che: body JSON qua parser, các trường chữ được che rồi mới gửi. Cho qua: gửi nguyên văn, không quét, không lưu body. Chặn: trả lỗi, không gửi gì.</p></Paper>
-    <Dialog open={!!editor} onClose={() => setEditor(null)} fullWidth maxWidth="sm" aria-labelledby="endpoint-editor-title">
-      {editor && <form onSubmit={applyEditor}>
-        <DialogTitle id="endpoint-editor-title">{editor.index === null ? 'Thêm' : 'Sửa'} {editor.type === 'hosts' ? 'host' : 'endpoint'}</DialogTitle>
-        <DialogContent className="endpoint-editor">
-          <p className="muted small">Áp dụng vào bản nháp. Lưu version và kích hoạt để proxy sử dụng.</p>
-          {editor.type === 'hosts' ? <>
-            {field('host', 'Host', { required: true, autoFocus: true, placeholder: 'api.example.com' })}
-            {choice('unknown', 'Request có body không khớp endpoint', [['block', 'Chặn'], ['pass', 'Cho qua']])}
-            {field('note', 'Ghi chú')}
-          </> : <>
-            {field('id', 'ID endpoint', { required: true, autoFocus: true })}
-            {field('app', 'App')}
-            {choice('host', 'Host endpoint', [...new Set([editor.value.host, ...draft.hosts.map(h => h.host)].filter(Boolean))].map(h => [h, h]))}
-            {choice('method', 'Method endpoint', meta.methods.map(m => [m, m === '*' ? 'Mọi method' : m]))}
-            {field('path', 'Path (regex)', { required: true })}
-            {choice('action', 'Hành động endpoint', [['mask', 'Che'], ['pass', 'Cho qua'], ['block', 'Chặn']])}
-            {choice('parser', 'Parser endpoint', [['', '—'], ...meta.parsers.map(p => [p.name, p.name])], editor.value.action !== 'mask')}
-            {field('note', 'Ghi chú')}
-            <FormControlLabel control={<Checkbox checked={editor.value.enabled !== false} onChange={e => updateEditor('enabled', e.target.checked)} />} label="Bật endpoint" />
-          </>}
+        </tr>;
+      })}{!parsers.length && <tr><td colSpan={isAdmin ? 7 : 6} className="muted">Chưa có parser. Dòng Che PII quét NER / OCR trên mọi phần của body.</td></tr>}</tbody></table></div>
+    </Paper>
+    {active && parsers.length > 0 && <Paper className="card" variant="outlined"><div className="card-head"><div><h3>Thử parser với JSON mẫu</h3></div></div>
+      <ParserTester parsers={parsers} /></Paper>}
+    <Dialog open={!!parserEditor} onClose={() => setParserEditor(null)} fullWidth maxWidth="md" aria-labelledby="parser-editor-title">
+      {parserEditor && <form onSubmit={applyParser}>
+        <DialogTitle id="parser-editor-title">{parserEditor.index === null ? 'Thêm parser' : `Sửa parser ${parserEditor.value.id}`}</DialogTitle>
+        <DialogContent className="rule-form">
+          <p className="muted small">Mỗi dòng một selector đi trong body JSON, ngăn bằng dấu chấm. <code>[]</code> = mọi phần tử của mảng, <code>[role=user]</code> = phần tử có role là user, <code>[type=text|image]</code> = một trong các giá trị, <code>[type=message|null]</code> = kể cả khi thiếu khoá, <code>*</code> = mọi khoá. Ví dụ: <code>messages[role=user].content[type=text|image]</code>.</p>
+          <TextField label="ID" size="small" fullWidth required value={parserEditor.value.id} disabled={parserEditor.index !== null}
+            onChange={e => updateParser('id', e.target.value.toLowerCase())}
+            slotProps={{ htmlInput: { pattern: PARSER_ID.source.slice(1, -1) } }}
+            error={duplicateParser(parserEditor)}
+            helperText={duplicateParser(parserEditor) ? `Đã có parser ${parserEditor.value.id.trim()}.` : 'a-z, 0-9, _ (tối đa 40). Không đổi được sau khi tạo: trace ghi ID này.'} />
+          <TextField label="Tên" size="small" fullWidth value={parserEditor.value.name} onChange={e => updateParser('name', e.target.value)} />
+          <TextField label="Bắt buộc có" fullWidth multiline minRows={1} value={parserEditor.value.requires}
+            onChange={e => updateParser('requires', e.target.value)}
+            helperText="Body phải có mọi selector này thì parser mới được dùng, ví dụ messages." />
+          <TextField label="Prompt" fullWidth multiline minRows={3} required value={parserEditor.value.prompts}
+            onChange={e => updateParser('prompts', e.target.value)}
+            helperText="Phần người dùng gõ. Nút cuối là chuỗi hoặc object (part) thì được tính; mảng thì dùng [] hoặc bộ lọc để đi vào." />
+          <TextField label="Bỏ qua phần bắt đầu bằng" fullWidth multiline minRows={2} value={parserEditor.value.skip_prefixes}
+            onChange={e => updateParser('skip_prefixes', e.target.value)}
+            helperText="Mỗi dòng một chuỗi (ít nhất 3 ký tự), ví dụ <system-reminder>: ngữ cảnh ứng dụng tự chèn, không phải câu người dùng gõ." />
+          <TextField label="Ghi chú" size="small" fullWidth multiline value={parserEditor.value.note} onChange={e => updateParser('note', e.target.value)} />
+          <details className="group"><summary>Thử với JSON mẫu (parser đang sửa, chưa Áp dụng)</summary>
+            <JsonTester evaluate={parserEvaluate([{ id: parserEditor.value.id.trim() || 'parser', requires: toLines(parserEditor.value.requires),
+              prompts: toLines(parserEditor.value.prompts), skip_prefixes: toLines(parserEditor.value.skip_prefixes) }])} example={PARSER_EXAMPLE} /></details>
         </DialogContent>
-        <DialogActions><FixedButton className="ghost" icon="close" onClick={() => setEditor(null)}>Huỷ</FixedButton><FixedButton type="submit" className="primary" icon="check">Áp dụng</FixedButton></DialogActions>
+        <DialogActions><FixedButton className="ghost" icon="close" onClick={() => setParserEditor(null)}>Huỷ</FixedButton><FixedButton type="submit" className="primary" icon="check" disabled={saving}>Áp dụng</FixedButton></DialogActions>
       </form>}
     </Dialog>
-    <Paper className="card" variant="outlined"><h3>Thử với bảng đang soạn</h3><form className="row" onSubmit={check}>
-      <FilterSelect name="method" value={checkMethod} onChange={e => setCheckMethod(e.target.value)} label="Method thử" className="w-method" options={meta.methods.filter(m => m !== '*').map(m => [m, m])} />
-      <TextField name="url" type="url" className="grow" placeholder="https://api.anthropic.com/v1/messages" required slotProps={{
-          htmlInput: {
-            "aria-label": "URL thử"
-          }
-        }} />
-      <FormControlLabel className="inline" control={<Checkbox name="has_body" defaultChecked />} label="Có body" /><FixedButton type="submit" icon="play">Thử</FixedButton></form>
-      <p className="check-result" role="status">{result && <><span className={`badge ${result.decision}`}>{result.label}</span>{result.endpoint && ` theo endpoint ${result.endpoint}`}</>}</p></Paper>
-    {isAdmin && <div className="savebar"><TextField value={note} onChange={e => setNote(e.target.value)} className="grow" placeholder="Ghi chú thay đổi (vào lịch sử version)" slotProps={{
-        htmlInput: {
-          "maxLength": 300,
-          "aria-label": "Ghi chú thay đổi"
-        }
-      }} />
-      <ActionMenu aria-label="Thao tác bản nháp endpoint" className="primary w-wide" disabled={saving} label={saving ? 'Đang lưu…' : 'Thao tác'} items={[
-        { label: 'Lưu version mới', icon: 'save', onClick: () => save(false) },
-        { label: 'Lưu và kích hoạt', icon: 'activate', onClick: () => save(true) },
-        { label: 'Huỷ thay đổi', icon: 'undo', onClick: () => setDraft(clone(saved)) }
-      ]} /></div>}
+    <Dialog open={!!editor} onClose={() => setEditor(null)} fullWidth maxWidth="sm" aria-labelledby="endpoint-editor-title">
+      {editor && <form onSubmit={applyEditor}>
+        <DialogTitle id="endpoint-editor-title">{editor.index === null ? 'Thêm' : 'Sửa'} {editor.type === 'hosts' ? 'endpoint' : 'sub-endpoint'}</DialogTitle>
+        <DialogContent className="endpoint-editor">
+          <p className="muted small">Áp dụng là ghi luôn: proxy dùng bảng mới trong vài giây.</p>
+          {editor.type === 'hosts' ? <>
+            {field('host', 'Endpoint', { required: true, autoFocus: true, placeholder: 'api.example.com' })}
+            <div className="endpoint-form-choice"><span>Method</span>
+              <FilterSelect options={[['*', 'ALL']]} value="*" label="Method" disabled onChange={() => {}} /></div>
+            {choice('action', 'Hành động', ACTION_OPTIONS)}
+            {editor.value.action === 'mask' && <TextField select label="Parser" size="small" fullWidth value={editor.value.parsers || []}
+              onChange={e => updateEditor('parsers', parsers.map(p => p.id).filter(id => e.target.value.includes(id)))}
+              disabled={!parsers.length}
+              helperText={parsers.length ? 'NER / OCR chỉ chạy trên phần prompt gộp từ các parser dùng được. Không chọn: NER / OCR trên mọi phần.' : 'Chưa có parser: thêm ở card Parser.'}
+              slotProps={{ select: { multiple: true, renderValue: ids => parserChips(ids),
+                MenuProps: { slotProps: { paper: { className: 'dropdown-menu' } } } } }}>
+              {parsers.map(p => <MenuItem key={p.id} value={p.id}>
+                <Checkbox size="small" checked={(editor.value.parsers || []).includes(p.id)} /><ListItemText primary={p.name || p.id} secondary={p.id} />
+              </MenuItem>)}
+            </TextField>}
+            {field('note', 'Ghi chú')}
+          </> : <>
+            {field('path', 'Path', { required: true, autoFocus: true, placeholder: '/v1/messages' })}
+            {choice('method', 'Method', meta.methods.map(m => [m, methodLabel(m)]))}
+            {choice('action', 'Hành động', ACTION_OPTIONS)}
+            {editor.value.action === 'mask' && <TextField select label="Parser" size="small" fullWidth value={editor.value.parsers || []}
+              onChange={e => updateEditor('parsers', parsers.map(p => p.id).filter(id => e.target.value.includes(id)))}
+              disabled={!parsers.length}
+              helperText={parsers.length ? 'NER / OCR chỉ chạy trên phần prompt gộp từ các parser dùng được. Không chọn: NER / OCR trên mọi phần.' : 'Chưa có parser: thêm ở card Parser.'}
+              slotProps={{ select: { multiple: true, renderValue: ids => parserChips(ids),
+                MenuProps: { slotProps: { paper: { className: 'dropdown-menu' } } } } }}>
+              {parsers.map(p => <MenuItem key={p.id} value={p.id}>
+                <Checkbox size="small" checked={(editor.value.parsers || []).includes(p.id)} /><ListItemText primary={p.name || p.id} secondary={p.id} />
+              </MenuItem>)}
+            </TextField>}
+            {field('note', 'Ghi chú')}
+          </>}
+        </DialogContent>
+        <DialogActions><FixedButton className="ghost" icon="close" onClick={() => setEditor(null)}>Huỷ</FixedButton><FixedButton type="submit" className="primary" icon="check" disabled={saving}>Áp dụng</FixedButton></DialogActions>
+      </form>}
+    </Dialog>
+  </>, updated);
+}
+// Ô Thử parser (docs/design/2026-12-11-json-key-rules.md mục 3.2): chạy parser bằng bản JS (selector.js) trong trình
+// duyệt, tô phần được tính là prompt và phần bị skip_prefixes loại. JSON mẫu không gửi lên server.
+const PARSER_EXAMPLE = { model: 'demo', system: [{ type: 'text', text: 'You are a coding assistant' }], messages: [
+  { role: 'user', content: [{ type: 'text', text: '<system-reminder>ngữ cảnh công cụ tự chèn</system-reminder>' },
+    { type: 'text', text: 'Gửi hợp đồng cho Trần Thị Bình' }] },
+  { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_demo', name: 'Read', input: { file_path: 'khach.txt' } }] },
+  { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_demo', content: 'Khách: Trần Thị Bình' }] }] };
+const parserEvaluate = (list) => (body) => {
+  const { prompts, each } = selectPrompts(list, body);
+  const prompt = new Set(prompts || []), skipped = new Set(each.flatMap(e => e.skipped));
+  return {
+    mark: path => prompt.has(path) ? { className: 'jt-prompt', chip: 'prompt: NER / OCR' }
+      : skipped.has(path) ? { className: 'jt-skip', chip: 'bỏ qua (skip_prefixes)' } : null,
+    summary: <>{prompts ? `NER / OCR chỉ chạy trên ${prompts.length} phần prompt (tô vàng); dictionary, keyword, regex, rule tên vẫn quét mọi chuỗi.`
+      : 'Không parser nào dùng được: NER / OCR chạy trên mọi phần của body.'}
+      <ul className="small">{each.map(e => <li key={e.id}><code>{e.id}</code>: {e.paths ? `dùng được, ${e.paths.length} phần prompt` : `không dùng được (${e.reason})`}</li>)}</ul></>
+  };
+};
+function ParserTester({ parsers }) {
+  const [picked, setPicked] = useState(() => new Set(parsers.map(p => p.id)));
+  const chosen = parsers.filter(p => picked.has(p.id));
+  return <>
+    <div className="parser-test-pick" role="group" aria-label="Parser để thử">{parsers.map(p => <label key={p.id}>
+      <Checkbox size="small" checked={picked.has(p.id)} onChange={e => setPicked(before => {
+        const next = new Set(before);
+        if (e.target.checked) next.add(p.id); else next.delete(p.id);
+        return next;
+      })} />{p.name || p.id} <code>{p.id}</code></label>)}</div>
+    {chosen.length ? <JsonTester evaluate={parserEvaluate(chosen)} example={PARSER_EXAMPLE}
+      note="Chọn các parser gán cho một dòng Che PII để xem phần prompt gộp." />
+      : <p className="muted small">Chọn ít nhất một parser.</p>}
   </>;
+}
+
+// Method dạng chip, mỗi method một màu cố định (luôn kèm chữ); '*' hiện là ALL.
+const methodLabel = method => (!method || method === '*' ? 'ALL' : method);
+function MethodChip({ method }) {
+  const label = methodLabel(method);
+  return <span className={`method-chip m-${label.toLowerCase()}`}>{label}</span>;
 }

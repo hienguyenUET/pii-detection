@@ -36,7 +36,7 @@ function logSummary(entry) {
       add(entry.endpoint, `endpoint ${entry.endpoint}`);
       add(entry.masked, `che ${n(entry.masked)}${entry.labels && Object.keys(entry.labels).length ? ` (${counts(entry.labels)})` : ''}`);
       add(entry.blocked_by, `chặn bởi ${entry.blocked_by}`);
-      add(entry.policy_version != null, `policy v${entry.policy_version}`);
+      add(entry.policy_version != null, `rule r${entry.policy_version}`);
       break;
     case 'ner':
       add(entry.texts != null, `${n(entry.texts)} đoạn`);

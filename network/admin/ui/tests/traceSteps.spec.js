@@ -17,44 +17,99 @@ test.afterEach(async ({ page }) => {
   expect(await page.evaluate(() => window.traceErrors)).toEqual([]);
 });
 
-test('Graph và Step dùng cùng span, giữ lựa chọn và xem thuộc tính an toàn', async ({ page }, testInfo) => {
+const dialog = (page) => page.getByRole('dialog', { name: 'Chi tiết trace', exact: true });
+
+test('Flow và Graph thay nhau trong cùng khung, giữ bước đã chọn và cột chi tiết', async ({ page }, testInfo) => {
   await page.locator('#tab-traces tbody tr.r-row-filtered').first().click();
-  const steps = page.getByRole('region', { name: 'Các bước xử lý', exact: true });
-  const detail = steps.getByRole('region', { name: 'Chi tiết bước', exact: true });
-  await expect(steps.locator('.span-row')).toHaveCount(6);
-  await expect(steps.getByRole('button', { name: 'Step', exact: true })).toHaveAttribute('aria-pressed', 'true');
-  await steps.getByRole('button', { name: /4\. dictionary/ }).click();
-  await expect(detail).toContainText('hits');
-  await expect(detail).toContainText('<img src=x onerror=alert(1)>');
-  await expect(detail.locator('img')).toHaveCount(0);
-  await expect(detail).toContainText('0 ms');
-  await steps.getByRole('button', { name: 'Graph', exact: true }).click();
-  await expect(steps.locator('.span-node')).toHaveCount(6);
-  await expect(steps.locator('.span-graph path')).toHaveCount(5);
-  await expect(steps.getByRole('button', { name: /4\. dictionary/ })).toHaveAttribute('aria-pressed', 'true');
-  const nodes = steps.locator('.span-node');
-  const positions = await nodes.evaluateAll(nodes => nodes.map(node => ({ left: node.offsetLeft, top: node.offsetTop })));
-  expect(positions[3].left).toBeGreaterThan(positions[2].left);
-  expect(positions[4].left).toBe(positions[3].left);
-  expect(positions[5].left).toBe(positions[2].left);
-  await nodes.last().focus();
-  await page.keyboard.press('Enter');
-  await expect(detail.getByRole('heading', { name: '6. upstream', exact: true })).toBeVisible();
-  await page.screenshot({ path: testInfo.outputPath('trace-graph.png'), animations: 'disabled' });
-  await steps.getByRole('button', { name: 'Step', exact: true }).click();
-  await expect(steps.getByRole('button', { name: /6\. upstream/ })).toHaveAttribute('aria-pressed', 'true');
-  await page.screenshot({ path: testInfo.outputPath('trace-step.png'), animations: 'disabled' });
+  const drawer = dialog(page);
+  const spans = drawer.getByRole('region', { name: 'Spans', exact: true });
+  const center = drawer.getByRole('region', { name: 'Chi tiết span', exact: true });
+  const flow = spans.getByRole('list', { name: 'Flow', exact: true });
+  const flowButton = spans.getByRole('button', { name: 'Flow', exact: true });
+  await expect(flowButton).toHaveAttribute('aria-pressed', 'true');
+  const graph = spans.getByRole('button', { name: 'Graph', exact: true });
+  await expect(graph).toHaveAttribute('aria-pressed', 'false');
+  await expect(spans.locator('.span-name')).toHaveText(['proxy', 'inspect', 'mask', 'dictionary', 'regex', 'upstream']);
+  const positions = () => spans.locator('.span-row').evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+  const vertical = await positions();
+  expect(vertical.every((box, i) => !i || box.top >= vertical[i - 1].bottom)).toBe(true);
+  expect(vertical[2].left).toBeGreaterThan(vertical[0].left);
+  expect(vertical[3].left).toBeGreaterThan(vertical[2].left);
+  expect(vertical[4].left).toBe(vertical[3].left);
+  await expect(spans.locator('.span-row[aria-pressed="true"]')).toContainText('proxy');  // mặc định: span gốc
+  await expect(center.getByRole('tab')).toHaveText(['Request', 'Response', 'Attributes', 'Events', 'Chat', 'Che dữ liệu', 'Tóm tắt']);
+  await spans.getByRole('button', { name: /^dictionary/ }).click();
+  await expect(center.getByRole('tab')).toHaveText(['Request', 'Response', 'Attributes', 'Events', 'Che dữ liệu', 'Tóm tắt']);  // dictionary không có Chat
+  await expect(center.getByRole('tab', { name: 'Attributes', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(spans.locator('.span-ms').first()).toHaveText('13 ms');
+  await expect(center).toContainText('hits');
+  await expect(center).toContainText('<img src=x onerror=alert(1)>');
+  await expect(center.locator('img')).toHaveCount(0);
+  await expect(spans.locator('.span-row[aria-pressed="true"]')).toContainText('dictionary');
+  await expect(spans.locator('.span-list > li > ol > li > button .span-name')).toHaveText(['inspect', 'mask', 'upstream']);
+  await expect(spans.locator('li:has(> button .span-name:text-is("mask")) > ol .span-name')).toHaveText(['dictionary', 'regex']);
+  await spans.screenshot({ path: testInfo.outputPath('flow.png'), animations: 'disabled' });
+  const detailBefore = await center.boundingBox();
+  const treeBefore = await flow.boundingBox();
+  await graph.click();
+  await expect(graph).toHaveAttribute('aria-pressed', 'true');
+  const canvas = spans.getByRole('region', { name: 'Sơ đồ bước xử lý' });
+  expect(await center.boundingBox()).toEqual(detailBefore);
+  const area = await canvas.boundingBox();
+  await expect(flow).toHaveCount(0);
+  await expect(flowButton).toHaveAttribute('aria-pressed', 'false');
+  expect(area).toEqual(treeBefore);
+  expect((await graph.boundingBox()).y).toBe((await flowButton.boundingBox()).y);
+  expect(area.x + area.width).toBeLessThanOrEqual(detailBefore.x);
+  await expect(canvas.locator('.graph-node[aria-pressed="true"]')).toHaveText('dictionary');
+  const [proxy, inspect, mask, dictionary, regex, upstream] = await canvas.locator('.graph-node').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
+  expect(mask.top).toBeGreaterThan(proxy.bottom);
+  expect(inspect.top).toBe(mask.top);
+  expect(upstream.top).toBe(mask.top);
+  expect(dictionary.top).toBeGreaterThan(mask.bottom);
+  expect(dictionary.top).toBe(regex.top);
+  expect(dictionary.right).toBeLessThan(regex.left);
+  await expect(center).toContainText('hits');
+  await graph.hover();
+  await drawer.screenshot({ path: testInfo.outputPath('graph.png'), animations: 'disabled' });
+  await canvas.getByRole('button', { name: 'regex', exact: true }).click();
+  await expect(canvas.locator('[aria-pressed="true"]')).toContainText('regex');
+  await canvas.getByRole('button', { name: 'Phóng to' }).click();
+  expect((await canvas.locator('.graph-node').first().boundingBox()).width).toBeGreaterThan(proxy.width);
+  await canvas.getByRole('button', { name: 'Vừa khung' }).click();
+  expect((await canvas.locator('.graph-node').first().boundingBox()).width).toBeCloseTo(proxy.width);
+  await flowButton.click();
+  await expect(flowButton).toHaveAttribute('aria-pressed', 'true');
+  await expect(canvas).toHaveCount(0);
+  expect(await center.boundingBox()).toEqual(detailBefore);
+  await expect(spans.locator('.span-row[aria-pressed="true"]')).toContainText('regex');
+  await expect(center).toContainText('Span · regex');
 });
 
-test('request bị chặn chỉ hiện bước đã ghi và lý do lỗi', async ({ page }) => {
+test('lọc bước theo tên và chọn đúng bước trong danh sách gốc', async ({ page }) => {
+  await page.locator('#tab-traces tbody tr.r-row-filtered').first().click();
+  const spans = dialog(page).getByRole('region', { name: 'Spans', exact: true });
+  await dialog(page).getByRole('searchbox', { name: 'Lọc span theo tên', exact: true }).fill('up');
+  await expect(spans.locator('.span-name')).toHaveText(['proxy', 'upstream']);
+  await spans.getByRole('button', { name: /^upstream/ }).click();
+  await expect(dialog(page).locator('.td-center-body')).toContainText('Span · upstream');
+  await spans.getByRole('button', { name: 'Graph' }).click();
+  await dialog(page).getByRole('searchbox').fill('regex');
+  await expect(spans.locator('.span-row')).toHaveCount(0);
+  await expect(spans.locator('.graph-node')).toHaveText(['proxy', 'mask', 'regex']);
+  await dialog(page).getByRole('searchbox').fill('missing');
+  await expect(spans).toContainText('Không có bước phù hợp.');
+});
+
+test('request bị chặn chỉ hiện bước đã ghi, span lỗi có viền đỏ và lý do lỗi', async ({ page }) => {
   await page.locator('#tab-traces tbody tr.r-row-blocked').click();
-  const steps = page.getByRole('region', { name: 'Các bước xử lý', exact: true });
-  await expect(steps.locator('.span-row')).toHaveCount(2);
-  await steps.getByRole('button', { name: /2\. inspect/ }).click();
-  await expect(steps.getByRole('region', { name: 'Chi tiết bước' })).toContainText('Endpoint chưa cấu hình');
-  await steps.getByRole('button', { name: 'Graph', exact: true }).click();
-  await expect(steps.locator('.span-node.error')).toHaveCount(2);
-  await expect(steps.getByRole('button', { name: /upstream/ })).toHaveCount(0);
+  const drawer = dialog(page);
+  const spans = drawer.getByRole('region', { name: 'Spans', exact: true });
+  await expect(spans.locator('.span-row')).toHaveCount(2);
+  await expect(spans.locator('.span-row.error')).toHaveCount(2);
+  await spans.getByRole('button', { name: /^inspect/ }).click();
+  await drawer.getByRole('region', { name: 'Chi tiết span', exact: true }).getByRole('tab', { name: 'Attributes', exact: true }).click();
+  await expect(drawer.getByRole('region', { name: 'Chi tiết span', exact: true })).toContainText('Endpoint chưa cấu hình');
 });
 
 test('trace không có span không dựng bước giả', async ({ page }) => {
@@ -62,22 +117,26 @@ test('trace không có span không dựng bước giả', async ({ page }) => {
     const response = await route.fetch();
     await route.fulfill({ json: { ...await response.json(), spans: [] } });
   });
-  await page.locator('#tab-traces tbody tr').first().click();
-  const steps = page.getByRole('region', { name: 'Các bước xử lý', exact: true });
-  await expect(steps).toContainText('Trace này chưa lưu các bước xử lý.');
-  await steps.getByRole('button', { name: 'Graph', exact: true }).click();
-  await expect(steps.locator('.span-node')).toHaveCount(0);
+  await page.locator('#tab-traces tbody tr.r-row-filtered').first().click();
+  const spans = dialog(page).getByRole('region', { name: 'Spans', exact: true });
+  await expect(spans).toContainText('Trace này chưa lưu các bước xử lý.');
+  await expect(spans.locator('.span-row')).toHaveCount(0);
+  await expect(spans.getByRole('button')).toHaveCount(0);
 });
 
-test('Graph cuộn trong khung trên mobile', async ({ page }) => {
+test('cột Spans cuộn được trên mobile, span bấm bằng bàn phím', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.locator('#tab-traces tbody tr.r-row-filtered').first().click();
-  const steps = page.getByRole('region', { name: 'Các bước xử lý', exact: true });
-  await steps.getByRole('button', { name: 'Graph', exact: true }).click();
-  const scroll = steps.locator('.trace-steps-scroll');
-  expect(await scroll.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
-  expect(await page.getByRole('dialog').evaluate(node => node.scrollWidth === node.clientWidth)).toBe(true);
-  await steps.getByRole('button', { name: /5\. regex/ }).focus();
-  await page.keyboard.press('Space');
-  await expect(steps.getByRole('region', { name: 'Chi tiết bước' }).getByRole('heading', { name: '5. regex', exact: true })).toBeVisible();
+  const drawer = dialog(page);
+  const spans = drawer.getByRole('region', { name: 'Spans', exact: true });
+  await spans.getByRole('button', { name: /^regex/ }).focus();
+  await page.keyboard.press('Enter');
+  const before = await drawer.locator('.td-center').boundingBox();
+  await spans.getByRole('button', { name: 'Graph' }).click();
+  await expect(spans.locator('.graph-node[aria-pressed="true"]')).toBeInViewport({ ratio: 1 });
+  await expect(spans.locator('.graph-node[aria-pressed="true"]')).toHaveText('regex');
+  expect(await drawer.locator('.td-center').boundingBox()).toEqual(before);
+  await page.screenshot({ path: testInfo.outputPath('graph-mobile.png'), animations: 'disabled' });
+  expect(await drawer.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
 });

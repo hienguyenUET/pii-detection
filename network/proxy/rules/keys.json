@@ -1,0 +1,62 @@
+{
+  "_comment": [
+    "Rule theo khoá JSON (docs/design/2026-12-11-json-key-rules.md): khoá trong body JSON khớp rule thì che NGUYÊN giá trị thành [label_n], kể cả khi sai định dạng; dictionary / regex / rule tên / NER vẫn quét mọi chuỗi như cũ.",
+    "Mỗi mục: label (nhãn CHỮ_HOA, như keyword / regex), rule (tên duy nhất), keys (tên khoá hoặc chuỗi khoá ngăn bằng dấu chấm, ví dụ customer.name), action: mask (mặc định) / block (khoá có giá trị là chặn cả request), enabled, note.",
+    "So khớp sau khi chuẩn hoá: không phân biệt hoa thường, bỏ dấu tiếng Việt, bỏ _ - và khoảng trắng (so dien thoai = so_dien_thoai = soDienThoai). Một tên khoá khớp ở mọi độ sâu; chuỗi khoá khớp khi đường dẫn kết thúc bằng các khoá đó.",
+    "Khoá kỹ thuật / cấu trúc message (name, id, type, role, content, text, input...) không dùng một mình được: ghi kèm khoá cha (customer.name). Một khoá chỉ thuộc một rule.",
+    "Đây là file nguồn: sửa trên Admin UI (PII › Khoá JSON), hoặc sửa file rồi import (uv run proxy/policy_store.py import --author <tên> --activate)."
+  ],
+  "rules": [
+    {
+      "label": "NATIONAL_ID",
+      "rule": "key_national_id",
+      "keys": ["cccd", "cmnd", "so cccd", "so cmnd", "can cuoc", "can cuoc cong dan", "national id", "id card", "id number",
+               "passport", "passport no", "ho chieu", "my number", "マイナンバー", "個人番号"],
+      "note": "Số CCCD / CMND / hộ chiếu / マイナンバー"
+    },
+    {
+      "label": "PHONE",
+      "rule": "key_phone",
+      "keys": ["sdt", "so dien thoai", "dien thoai", "phone", "phone number", "mobile", "tel", "telephone", "電話番号", "携帯番号"],
+      "note": "Số điện thoại"
+    },
+    {
+      "label": "EMAIL",
+      "rule": "key_email",
+      "keys": ["email", "メールアドレス"],
+      "note": "Địa chỉ email"
+    },
+    {
+      "label": "BANK_ACCOUNT",
+      "rule": "key_bank_account",
+      "keys": ["stk", "so tai khoan", "tai khoan ngan hang", "account number", "bank account", "iban", "口座番号"],
+      "note": "Số tài khoản ngân hàng"
+    },
+    {
+      "label": "TAX_CODE",
+      "rule": "key_tax_code",
+      "keys": ["mst", "ma so thue", "tax code", "tax id", "法人番号"],
+      "note": "Mã số thuế"
+    },
+    {
+      "label": "ADDRESS",
+      "rule": "key_address",
+      "keys": ["dia chi", "address", "住所"],
+      "note": "Địa chỉ (object địa chỉ: che mọi giá trị bên trong)"
+    },
+    {
+      "label": "PERSON_NAME",
+      "rule": "key_person_name",
+      "keys": ["ho ten", "ho va ten", "full name", "ten khach hang", "customer.name", "氏名"],
+      "note": "Họ tên người; khoá name chung chung chỉ che khi nằm trong customer"
+    },
+    {
+      "label": "SECRET",
+      "rule": "key_secret",
+      "action": "block",
+      "keys": ["password", "mat khau", "private key", "api secret", "パスワード"],
+      "enabled": false,
+      "note": "Ví dụ: chặn request có mật khẩu / khoá bí mật. Tắt sẵn vì có thể chặn nhầm (tool đọc file cấu hình mẫu)."
+    }
+  ]
+}

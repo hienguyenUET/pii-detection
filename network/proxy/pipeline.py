@@ -6,6 +6,8 @@ Chạy trong inspector (inspector.py); adapter gửi host, method, path và body
     block    không gửi gì, trả lỗi cho client (status, kind, reason theo kiểu API của endpoint)
     ignore   host không có trong bảng endpoint (HTTP thường tới host khác): không xem, không ghi
 
+Sub-endpoint khớp đầu tiên quyết định; không khớp thì theo hành động của host (mặc định cho qua nguyên văn, không quét).
+
 Quyết định theo bảng endpoint của version policy đang kích hoạt (endpoints.py); mọi lớp che của một request dùng cùng
 version. Mọi lỗi (kho policy, parser, detector, models.json, OCR / VLM) -> block (fail closed).
 
@@ -22,7 +24,7 @@ from pathlib import Path
 try:
     from . import database, parsers
     from .images import scan as images
-    from .detector import Detector, MaskSession, NerUnavailable
+    from .detector import Detector, MaskSession, NerUnavailable, find_blocked_keys
     from .inspection import Decision, ms, new_trace
     from .policy_store import PolicyStore
     from .seen import body_keys
@@ -30,7 +32,7 @@ except ImportError:
     import database
     from images import scan as images
     import parsers
-    from detector import Detector, MaskSession, NerUnavailable
+    from detector import Detector, MaskSession, NerUnavailable, find_blocked_keys
     from inspection import Decision, ms, new_trace
     from policy_store import PolicyStore
     from seen import body_keys
@@ -92,6 +94,12 @@ def unscanned_files(obj) -> int:
     return (obj.get("type") in UNSCANNED_TYPES) + sum(map(unscanned_files, obj.values()))
 
 
+def prompt_images(body: dict, fields, prompts) -> list[tuple[str, bytes | None, dict]]:
+    """Khối ảnh được gửi vision: ảnh trong phần prompt (parsers.select_prompts), mọi ảnh khi prompts None."""
+    return [image for name in fields for image in images.image_blocks(body.get(name), name)
+            if parsers.in_prompt(image[0], prompts)]
+
+
 def layer_steps(at: float, stages, texts: int, ner: dict | None, candidates) -> list[dict]:
     """Bước con cho từng lớp detector (dictionary, regex, ner, names), cộng qua mọi đoạn chữ (aggregated)."""
     steps, ner = [], ner or {}
@@ -150,6 +158,7 @@ class Inspection:
                              "department": DEPARTMENT, "bytes": len(raw)}
         self.decision.trace = new_trace(self.method, self.host, path, headers)
         self.snapshot = self.detection = None
+        self.prompts = None  # đường dẫn phần prompt (parsers.select_prompts); None = NER / OCR trên mọi phần
 
     # --- span ----------------------------------------------------------------------------------------------------
     def begin(self, name: str, **attributes) -> dict:
@@ -179,7 +188,7 @@ class Inspection:
             finding["blocked"] = finding["label"] in blocked or finding["rule"] in rules
         try:
             trace["body"] = DETECTOR.session(detection=self.detection, snapshot=self.snapshot,
-                                             strict=True).mask_fields(original, fields)
+                                             strict=True).mask_fields(original, fields, self.prompts)
         except Exception:  # không che được thì không lưu body
             trace["body"] = None
         trace["body_note"] = "unsent"
@@ -189,6 +198,11 @@ class Inspection:
         names = sorted(rule.removeprefix("dictionary.json:") for rule in rules)
         self.unsent(original, fields, rules=set(rules))
         return self.block(403, "permission_error", f"{prefix}có keyword bị chặn (rule {', '.join(names)})", "keyword")
+
+    def key_block(self, original: dict, fields, rules) -> Decision:
+        """Gặp rule theo khoá action block. Lý do chỉ ghi tên rule, không ghi giá trị."""
+        self.unsent(original, fields, rules=set(rules))
+        return self.block(403, "permission_error", f"Có khoá JSON bị chặn (rule {', '.join(sorted(rules))})", "key")
 
     # --- luồng chính -----------------------------------------------------------------------------------------------
     def run(self) -> Decision:
@@ -207,36 +221,36 @@ class Inspection:
             d.action = "ignore"
             return d
         rule = endpoints.match(self.host, self.method, self.path)
+        d.style = parsers.error_style(rule.parser if rule is not None else None, self.host)
         if rule is not None:
             d.endpoint, d.rule_action = rule.id, rule.action
-            d.style = parsers.error_style(rule.parser)
             d.ctx.update(endpoint=rule.id, app=rule.app)
-        d.trace["policy"] = {"version": self.snapshot.version, "sha256": self.snapshot.sha256, "endpoint": d.endpoint}
+        d.trace["policy"] = {"version": self.snapshot.version, "sha256": self.snapshot.sha256, "endpoint": d.endpoint,
+                             "endpoints_revision": self.snapshot.endpoints_revision}
         self.decision.trace["spans"][-1]["attributes"].update(version=self.snapshot.version, endpoint=d.endpoint)
-        if self.websocket:  # nội dung WebSocket không quét được: chỉ cho qua khi endpoint ghi rõ pass
+        if self.websocket:  # nội dung WebSocket không quét được: dòng mask cũng chặn
             d.rule_action = "websocket" if rule is None else rule.action
-            if rule is None or rule.action != "pass":
+            if rule is not None and rule.action != "pass":
                 return self.block(403, "permission_error",
-                                  f"WebSocket tới {self.host}{d.ctx['path']} chưa được cho phép trong bảng endpoint",
-                                  "endpoint")
+                                  f"WebSocket tới {self.host}{d.ctx['path']} bị chặn theo bảng endpoint "
+                                  f"({rule.id}: proxy không quét được WebSocket)", "endpoint")
+            d.record = True  # handshake được phép: ghi metadata, không ghi nội dung khung
+            d.trace["body_note"] = "Handshake WebSocket, không lưu nội dung."
             return d
-        if rule is None:
+        if rule is None:  # không khớp sub-endpoint nào, host cho qua (mặc định): gửi nguyên văn
             if not self.raw:
-                d.rule_action = "nobody"
+                d.rule_action, d.record = "nobody", True
+                d.trace["body_note"] = "Request không có body."
                 return d
-            if host.unknown == "pass":
-                d.rule_action, d.record = "unknown", True
-                d.trace["body_note"] = "pass: endpoint chưa cấu hình, host cho qua (không quét, không lưu body)"
-                return d
-            return self.block(403, "permission_error",
-                              f"Endpoint {self.method} {d.ctx['path']} trên {self.host} chưa được cấu hình che dữ "
-                              "liệu, request bị chặn. Admin thêm endpoint này trong Admin UI.", "endpoint")
+            d.rule_action, d.record = "unknown", True
+            d.trace["body_note"] = "pass: không khớp sub-endpoint nào, host cho qua (không quét, không lưu body)"
+            return d
         if rule.action == "block":
-            return self.block(403, "permission_error", f"Endpoint {rule.id} bị chặn theo bảng endpoint", "endpoint")
-        if rule.action == "pass" or not self.raw:
-            d.record = bool(self.raw)
-            if self.raw:
-                d.trace["body_note"] = "pass: không quét, không lưu body"
+            what = f"Endpoint {rule.id}" if rule.sub else f"Host {rule.host}"
+            return self.block(403, "permission_error", f"{what} bị chặn theo bảng endpoint", "endpoint")
+        if rule.action == "pass" or not self.raw:  # GET rỗng cũng ghi trace (không có body để quét)
+            d.record = True
+            d.trace["body_note"] = "pass: không quét, không lưu body" if self.raw else "Request không có body."
             return d
         return self.mask(rule)
 
@@ -255,15 +269,22 @@ class Inspection:
         if not isinstance(body, dict):
             return self.block(400, "invalid_request_error", "Body không phải JSON object, request bị chặn", "format")
         d.keys = body_keys(body)
+        fields = parsers.text_fields(body)  # mọi khoá trừ cấu hình request (model, tools...)
+        # NER / OCR chỉ trên phần người dùng gõ: gộp phần prompt của mọi parser gán cho dòng khớp (bảng endpoint);
+        # không parser nào dùng được (thiếu khoá, lệch cấu trúc) -> mọi phần.
+        self.prompts, used = parsers.select_prompts(rule.parsers, body)
+        mask_span = self.begin("mask", fields=list(fields), parser=", ".join(used) or None,
+                               prompt_parts=None if self.prompts is None else len(self.prompts))
         try:
-            fields = parsers.fields_for(rule.parser, d.ctx["path"], body)
-        except ValueError as error:
-            return self.block(403, "permission_error", f"Không che được request: {error}", "format")
-        mask_span = self.begin("mask", fields=list(fields), parser=rule.parser)
+            blocked_keys = find_blocked_keys(self.snapshot.key_rules, body, fields)
+        except Exception as error:
+            return self.block(500, "api_error", f"Lỗi detection, request bị chặn: {error}", "detection_error")
+        if blocked_keys:  # chặn trước khi quét (không gọi NER / vision)
+            return self.key_block(body, fields, blocked_keys)
         try:
             sess = DETECTOR.session(policy.get("allow_labels", []), self.detection, snapshot=self.snapshot)
             prepared = time.monotonic()
-            original, body = body, sess.mask_fields(body, fields)
+            original, body = body, sess.mask_fields(body, fields, self.prompts)
         except NerUnavailable as error:
             return self.block(500, "api_error", f"Lỗi detection, request bị chặn: {error}", "ner_error")
         except Exception as error:
@@ -276,21 +297,24 @@ class Inspection:
         methods = Counter()
         for finding in sess.findings:
             methods[finding["method"]] += finding["count"]
-        mask_span["attributes"].update(masked=masked, allowed=allowed, methods=dict(methods),
+        mask_span["attributes"].update(masked=masked, allowed=allowed, methods=dict(methods), key_hits=sess.key_hits,
                                        name_candidates=dict(sess.name_stats), ner=sess.ner_stats.as_dict())
         d.ctx.update(model=body.get("model"), masked=masked, allowed_unmasked=allowed)
         files = sum(unscanned_files(body.get(name)) for name in fields)
         block_labels = set(policy.get("block_labels", []))
-        blocked = sorted((set(masked) | set(allowed)) & block_labels)
+        # inner_labels: nhãn các lớp khác thấy bên trong giá trị đã bị rule theo khoá thay cả giá trị.
+        blocked = sorted((set(masked) | set(allowed) | sess.inner_labels) & block_labels)
         if blocked:
             self.unsent(original, fields, blocked)
             return self.block(403, "permission_error", f"Không được gửi dữ liệu loại {', '.join(blocked)}", "label")
+        if sess.blocked_keys:  # find_blocked_keys đã chặn trước; phòng khi hai đường đi lệch nhau
+            return self.key_block(original, fields, sess.blocked_keys)
         if sess.blocked_rules:
             return self.keyword_block(original, fields, sess.blocked_rules, "")
         allow_files = policy.get("allow_unscanned_files") is True  # thiếu khoá = chặn
         scan = None
-        found = ([image for name in fields for image in images.image_blocks(body.get(name), name)]
-                 if images.VISION.enabled else [])
+        # Ảnh ngoài prompt không gửi vision: tính là tệp chưa quét, allow_unscanned_files quyết định.
+        found = prompt_images(body, fields, self.prompts) if images.VISION.enabled else []
         if found and (allow_files or len(found) == files):
             image_span = self.begin("images", images=len(found))
             try:

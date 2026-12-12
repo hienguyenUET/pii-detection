@@ -3,10 +3,10 @@
 %% NER: ner.mmd · ảnh: vision.mmd · kho policy / trace: database.mmd
 flowchart TB
     IN["Client: CONNECT host:443"] --> CONN{"Hỏi được inspector danh sách host<br/>(GET /v1/hosts, cache 2 giây)?"}
-    PG[("policy_versions<br/>version đang active")] --> HOSTS["Inspector: hosts của bảng endpoint"] --> CONN
-    CONN -->|"không"| E503C["503: từ chối CONNECT, không giải mã, không tunnel"]
+    PG[("endpoint_config<br/>bảng endpoint (không thuộc version)")] --> HOSTS["Inspector: hosts của bảng endpoint<br/>(proxy cache theo TTL)"] --> CONN
+    CONN -->|"không"| E503C["503: từ chối CONNECT, không giải mã, không tunnel<br/>(ghi hosts_seen: refused)"]
     CONN -->|"có"| TLS{"SNI / host CONNECT<br/>trong hosts của bảng?"}
-    TLS -->|"không"| TUNNEL["Tunnel TCP nguyên vẹn<br/>proxy không đọc, không ghi gì"]
+    TLS -->|"không"| TUNNEL["Tunnel TCP nguyên vẹn, proxy không đọc nội dung<br/>(ghi hosts_seen: tunnel, host, cổng, IP, ứng dụng)"]
     TLS -->|"có (hoặc lỗi khi xét)"| DECRYPT["Giải mã bằng CA của proxy"]
 
     DECRYPT --> SIZE{"Body ≤ PROXY_MAX_BODY_BYTES<br/>và giải nén được?"}
@@ -20,28 +20,28 @@ flowchart TB
     SNAP{"Một snapshot policy cho cả request"}
     SNAP -->|"kho lỗi / không có bảng endpoint"| E503["503 api_error"]
     SNAP -->|"ok"| WS{"WebSocket?"}
-    WS -->|"có, không có dòng pass"| E403W["403"]
-    WS -->|"có dòng pass"| PASS
-    WS -->|"không"| MATCH{"Dòng endpoint đầu tiên khớp<br/>(host, method, path regex)"}
-    MATCH -->|"không khớp, không body"| PASS["Gửi nguyên văn"]
-    MATCH -->|"không khớp, có body"| UNKNOWN{"unknown của host"}
-    UNKNOWN -->|"block (mặc định)"| E403U["403: endpoint chưa cấu hình<br/>(hiện ở Admin UI > Đã gặp)"]
-    UNKNOWN -->|"pass"| PASS
+    WS -->|"có, gặp block / mask"| E403W["403"]
+    WS -->|"có, pass"| PASS
+    WS -->|"không"| MATCH{"Sub-endpoint bật đầu tiên khớp<br/>(host, method, path regex);<br/>không khớp: hành động của host (endpoint cha)"}
+    MATCH -->|"không khớp, không body<br/>(vẫn ghi trace metadata)"| PASS["Gửi nguyên văn"]
+    MATCH -->|"host pass (mặc định), có body:<br/>không quét, không lưu body<br/>(hiện ở Admin UI > Traces, không có body)"| PASS
     MATCH -->|"block"| E403B["403"]
     MATCH -->|"pass"| PASS
-    MATCH -->|"mask"| JSON{"Body là JSON object<br/>và parser nhận path?"}
+    MATCH -->|"mask"| JSON{"Body là JSON object?"}
     JSON -->|"không"| E400["400 / 403"]
-    JSON -->|"có"| MASK["Che các trường của parser: dictionary (CSV + dictionary.json;<br/>keyword pass giữ nguyên, lớp sau không che)<br/>→ regex → NER → ứng viên tên<br/>cùng giá trị → cùng placeholder"]
+    JSON -->|"có"| KEYB{"Rule theo khoá JSON (keys.json)<br/>action block có giá trị?"}
+    KEYB -->|"có (chặn trước NER / vision)"| E403K["403 (blocked_by key)"]
+    KEYB -->|"không"| MASK["Khoá khớp rule theo khoá: che nguyên giá trị thành [nhãn_n]<br/>(giá trị gốc vẫn xét keyword block / block_labels)<br/>Quét mọi chuỗi còn lại (trừ model, tools, id, signature, thinking...): dictionary (CSV + dictionary.json;<br/>keyword pass giữ nguyên, lớp sau không che)<br/>→ regex → NER → ứng viên tên<br/>cùng giá trị → cùng placeholder<br/>dòng có parser (bảng endpoint, gộp nhiều parser):<br/>NER chỉ trên prompt người dùng,<br/>phần khác che lại giá trị NER đã tìm"]
     CSV[("data/catalog.json + CSV")] --> MASK
     MASK -->|"lỗi detection / NER"| E500B["500 api_error"]
     MASK --> BLOCKL{"Có nhãn trong block_labels<br/>hoặc keyword action block?"}
     BLOCKL -->|"có"| E403C["403"]
     BLOCKL -->|"không"| IMG{"Có ảnh base64 và đã bật vision?"}
-    IMG -->|"có"| SCAN["Quét ảnh (vision.mmd):<br/>resize theo models.json → OCR / VLM →<br/>dictionary / regex / tên (không NER) → che → kiểm tra lại"]
+    IMG -->|"có (có parser prompt: chỉ ảnh trong prompt)"| SCAN["Quét ảnh (vision.mmd):<br/>resize theo models.json → OCR / VLM →<br/>dictionary / regex / tên (không NER) → che → kiểm tra lại"]
     SCAN -->|"models.json lỗi / lỗi detector"| E500C["500 api_error"]
     SCAN -->|"nhãn cấm / không xác định vị trí để che"| E403D["403"]
     SCAN --> FILES
-    IMG -->|"không"| FILES{"Còn tệp chưa quét (PDF, URL, file id,<br/>ảnh chưa kết luận)?"}
+    IMG -->|"không"| FILES{"Còn tệp chưa quét (PDF, URL, file id,<br/>ảnh chưa kết luận, ảnh ngoài prompt)?"}
     FILES -->|"có và allow_unscanned_files ≠ true"| E403E["403"]
     end
     FILES -->|"không / được phép"| FORWARD["Proxy gửi body đã che (mã hoá lại theo content-encoding)<br/>header + credential người dùng giữ nguyên"]

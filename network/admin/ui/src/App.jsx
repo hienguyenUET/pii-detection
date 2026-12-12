@@ -3,27 +3,32 @@ import { Alert, Paper, Snackbar, TextField, Typography } from '@mui/material';
 import { AdminContext, FixedButton } from './ui.jsx';
 import Endpoints from './Endpoints.jsx';
 import Shell, { NAV_ITEMS } from './Shell.jsx';
-import { Seen, Versions } from './PolicyPages.jsx';
+import PiiPage from './PiiPage.jsx';
 import Traces from './Traces.jsx';
+import { routeOf } from './traceData.js';
 import Monitoring from './Monitoring.jsx';
-import Rules from './Rules.jsx';
 import Logs from './Logs.jsx';
 
-const TABS = NAV_ITEMS.map(([key, label]) => [key, label]);
-const initialTab = () => TABS.some(([key]) => key === location.hash.slice(1).split('/')[0]) ? location.hash.slice(1).split('/')[0] : 'endpoints';
+// Hash hiện tại -> màn hình (traceData.routeOf): link cũ được đổi sang đường mới bằng replaceState.
+const currentRoute = () => {
+  const route = routeOf(location.hash);
+  if (route.hash !== location.hash) history.replaceState(null, '', route.hash);
+  return route;
+};
 
 export default function App() {
   const [me, setMe] = useState(null);
   const [checked, setChecked] = useState(false);
-  const [tab, setTab] = useState(initialTab);
+  const [route, setRoute] = useState(currentRoute);
+  const tab = route.tab;
   const [preset, setPreset] = useState(null);
   const [notice, setNotice] = useState(null);
   const [loginError, setLoginError] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
   const [busy, setBusy] = useState(0);
-  const [draft, setDraft] = useState(null);
   const [pendingEndpoint, setPendingEndpoint] = useState(null);
   const requests = useRef(new AbortController());
+  const signedIn = useRef(false);
   const dirty = useRef(false);
   const dirtySections = useRef(new Set());
   const markDirty = useCallback((section, changed) => {
@@ -31,16 +36,20 @@ export default function App() {
     else dirtySections.current.delete(section);
     dirty.current = dirtySections.current.size > 0;
   }, []);
-  const refreshEndpoints = useCallback(() => {
-    if (!dirtySections.current.has('endpoints')) setDraft(null);
-  }, []);
   const flash = useCallback((message, error = false) => setNotice({ message, error, id: Date.now() }), []);
   const clearSession = useCallback(() => {
     requests.current.abort();
     requests.current = new AbortController();
     dirty.current = false;
     dirtySections.current.clear();
-    setMe(null); setDraft(null); setPendingEndpoint(null); setPreset(null); setNotice(null); setLoginError('');
+    setMe(null); setPendingEndpoint(null); setPreset(null); setNotice(null); setLoginError('');
+    // Đăng xuất (hoặc phiên hết hạn sau khi đã đăng nhập) xoá chi tiết trace đang mở. Lần kiểm tra phiên đầu
+    // tiên trả 401 khi chưa đăng nhập: không được xoá link #traces/<id> đang mở.
+    if (signedIn.current) {
+      signedIn.current = false;
+      if (location.hash.startsWith('#traces/')) history.replaceState(null, '', '#traces');
+      setRoute(before => (before.traceId ? { ...before, traceId: null, hash: '#traces' } : before));
+    }
   }, []);
   const api = useCallback(async (path, body) => {
     const signal = requests.current.signal;
@@ -52,15 +61,29 @@ export default function App() {
       const data = await response.json().catch(() => ({}));
       signal.throwIfAborted();
       if (response.status === 401 && path !== '/api/login') clearSession();
-      if (!response.ok) throw new Error(data.error || `Lỗi ${response.status}`);
+      if (!response.ok) throw Object.assign(new Error(data.error || `Lỗi ${response.status}`), { status: response.status });
       return data;
     } finally { setBusy((n) => Math.max(0, n - 1)); }
   }, [clearSession]);
   const navigate = useCallback((name, filters) => {
-    setTab(name); setPreset(filters || null);
-    history.replaceState(null, '', `#${name}`);
+    const next = routeOf(`#${name}`);
+    setPreset(filters || null);
+    history.replaceState(null, '', next.hash);
+    setRoute(next);
   }, []);
-  useEffect(() => { api('/api/me').then(setMe).catch(() => {}).finally(() => setChecked(true)); }, [api]);
+  // Mở / đóng chi tiết trace: 'push' khi mở từ danh sách (Back đóng lại), 'replace' khi chuyển / đóng.
+  const showTrace = useCallback((id, mode = 'replace') => {
+    const next = routeOf(id ? `#traces/${id}` : '#traces');
+    if (mode === 'push' && location.hash !== next.hash) history.pushState(null, '', next.hash);
+    else history.replaceState(null, '', next.hash);
+    setRoute(next);
+  }, []);
+  useEffect(() => {  // Back / Forward và sửa hash bằng tay
+    const sync = () => setRoute(currentRoute());
+    window.addEventListener('popstate', sync);
+    return () => window.removeEventListener('popstate', sync);
+  }, []);
+  useEffect(() => { api('/api/me').then(user => { signedIn.current = true; setMe(user); }).catch(() => {}).finally(() => setChecked(true)); }, [api]);
   useEffect(() => { document.body.classList.toggle('busy', busy > 0); }, [busy]);
   useEffect(() => {
     const before = (event) => { if (dirty.current) event.preventDefault(); };
@@ -100,7 +123,7 @@ export default function App() {
     setLoggingIn(true); setLoginError('');
     try {
       const user = await api('/api/login', { username: data.get('username'), password: data.get('password') });
-      form.reset(); setMe(user);
+      form.reset(); signedIn.current = true; setMe(user);
     } catch (error) { setLoginError(error.message); }
     finally { setLoggingIn(false); }
   }
@@ -125,15 +148,14 @@ export default function App() {
       <FixedButton className="primary w-wide" icon="login" type="submit" disabled={loggingIn}>{loggingIn ? 'Đang đăng nhập…' : 'Đăng nhập'}</FixedButton>
     </Paper></div>
   </section>;
-  const context = { me, isAdmin: me.role === 'admin', api, flash, clearSession, navigate, draft, setDraft, dirty, markDirty, refreshEndpoints, pendingEndpoint, setPendingEndpoint };
+  const context = { me, isAdmin: me.role === 'admin', api, flash, clearSession, navigate, dirty, markDirty, pendingEndpoint, setPendingEndpoint };
   return <AdminContext.Provider value={context}>
     <Shell me={me} tab={tab} navigate={navigate} onLogout={logout}>
-      {TABS.map(([key, label]) => <section key={key} id={`tab-${key}`} className="tab-panel" role="region" aria-label={label} hidden={tab !== key}>
-        {key === 'endpoints' && <Endpoints active={tab === key} />}
-        {key === 'rules' && <Rules active={tab === key} />}
-        {key === 'seen' && <Seen active={tab === key} />}
-        {key === 'versions' && <Versions active={tab === key} />}
-        {key === 'traces' && <Traces active={tab === key} preset={preset} />}
+      {NAV_ITEMS.map(([key, label]) => <section key={key} id={`tab-${key}`} className="tab-panel" role="region" aria-label={label} hidden={tab !== key}>
+        {key === 'endpoints' && <Endpoints active={tab === key} section={route.sub === 'seen' ? 'seen' : 'config'}
+          onSection={(name) => navigate(name === 'seen' ? 'endpoints/seen' : 'endpoints')} />}
+        {key === 'pii' && <PiiPage active={tab === key} />}
+        {key === 'traces' && <Traces active={tab === key} preset={preset} traceId={route.traceId} onTrace={showTrace} />}
         {key === 'monitoring' && <Monitoring active={tab === key} />}
         {key === 'logs' && <Logs active={tab === key} />}
       </section>)}

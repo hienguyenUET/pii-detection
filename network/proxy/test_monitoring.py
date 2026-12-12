@@ -3,6 +3,7 @@ dạng JSON inspector <-> proxy (inspection.py). traces.db tạm, không đụng
 
 Chạy từ network/: uv run python -m unittest proxy.test_monitoring
 """
+import base64
 import json
 import sqlite3
 import tempfile
@@ -261,6 +262,62 @@ class MigrationTest(Base):
         self.assertEqual(sum(m["requests"] for m in self.metrics()), 1)
 
 
+class HostsTest(Base):
+    def test_recorder_counts_and_keeps_only_the_newest_rows(self):
+        recorder = traces.HostRecorder(self.db, every=3600)
+        recorder.add("tunnel", "Example.ORG.", 443, client_addr="10.0.0.2", client_app="browser")
+        recorder.add("tunnel", "example.org", 443, client_addr="10.0.0.2", client_app="browser")
+        recorder.add("http", "plain.test", 80, "get", "/u/{id}", "10.0.0.2", "curl")
+        recorder.add("khac", "x.test", 1)  # loại lạ: bỏ qua
+        recorder.flush()
+        recorder.add("tunnel", "example.org", 443, client_addr="10.0.0.2", client_app="browser")
+        recorder.flush()
+        rows = {(r["kind"], r["host"]): r for r in traces.hosts(self.db)}
+        self.assertEqual(set(rows), {("tunnel", "example.org"), ("http", "plain.test")})
+        self.assertEqual(rows[("tunnel", "example.org")]["count"], 3)
+        self.assertEqual((rows[("http", "plain.test")]["method"], rows[("http", "plain.test")]["path"]),
+                         ("GET", "/u/{id}"))
+        with patch.object(traces, "HOSTS_KEEP", 2):
+            for n in range(3):
+                at = f"2026-12-11T00:00:0{n}+00:00"
+                traces.record_hosts([{"kind": "tunnel", "host": f"h{n}.test", "port": 443, "method": "", "path": "",
+                                      "client_addr": "", "client_app": "", "count": 1, "first_seen": at,
+                                      "last_seen": f"2099-01-01T00:00:0{n}+00:00"}], self.db)
+            self.assertEqual([r["host"] for r in traces.hosts(self.db)], ["h2.test", "h1.test"])
+        self.assertEqual(traces.clear_hosts(self.db), 2)
+        self.assertEqual(traces.hosts(self.db), [])
+
+    def test_table_has_no_header_body_or_query(self):
+        traces.connect(self.db).close()
+        with sqlite3.connect(self.db) as con:
+            columns = {row[1] for row in con.execute("PRAGMA table_info(hosts_seen)")}
+        self.assertEqual(columns, {"kind", "host", "port", "method", "path", "client_addr", "client_app", "count",
+                                   "first_seen", "last_seen"})
+
+    def test_disabled_with_trace_keep_zero(self):
+        with patch.object(traces, "KEEP", 0):
+            recorder = traces.HostRecorder(self.db, every=3600)
+            recorder.add("tunnel", "example.org", 443)
+            recorder.flush()
+        self.assertFalse(self.db.exists())
+
+
+class RedactHeadersTest(unittest.TestCase):
+    def test_secret_names_and_authorization_schemes(self):
+        items = [["Authorization", "Bearer abc"], ["Proxy-Authorization", "Basic xyz"],
+                 ["Authorization", "Digest xyz"], ["X-Custom-Token", "t1"], ["X-Session-Id", "s1"],
+                 ["x-amz-signature", "sig"], ["X-Password-Hint", "p"], ["Cookie", "a=b"], ["x-api-key", "k"],
+                 ["Keep-Alive", "timeout=5"], ["Content-Type", "application/json"], ["User-Agent", "claude-cli/2"]]
+        before = [list(item) for item in items]
+        out = traces.redact_headers(items)
+        self.assertEqual(out, [["Authorization", "Bearer ***"], ["Proxy-Authorization", "Basic ***"],
+                               ["Authorization", "***"], ["X-Custom-Token", "***"], ["X-Session-Id", "***"],
+                               ["x-amz-signature", "***"], ["X-Password-Hint", "***"], ["Cookie", "***"],
+                               ["x-api-key", "***"], ["Keep-Alive", "timeout=5"], ["Content-Type", "application/json"],
+                               ["User-Agent", "claude-cli/2"]])
+        self.assertEqual(items, before)  # đầu vào không bị sửa (header chuyển tiếp đi nguyên văn)
+
+
 class WireTest(unittest.TestCase):
     def wire(self, **changes):
         decision = inspection.Decision("block", status=403, kind="permission_error", reason="x", blocked_by="label")
@@ -283,6 +340,212 @@ class WireTest(unittest.TestCase):
         for agent, app in cases.items():
             with self.subTest(agent=agent):
                 self.assertEqual(inspection.client_app(agent), app)
+
+
+def host(kind, name, at, addr="10.1.2.3", app="browser", count=1, port=443, method="", path="", first=None):
+    return {"kind": kind, "host": name, "port": port, "method": method, "path": path, "client_addr": addr,
+            "client_app": app, "count": count, "first_seen": (first or at).isoformat(timespec="seconds"),
+            "last_seen": at.isoformat(timespec="seconds")}
+
+
+def b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode()
+
+
+class ActivityTest(Base):
+    """GET /api/activity (traces.activity): trace + hosts_seen trong một danh sách, cursor, quyền viewer."""
+
+    def ago(self, hours):
+        return NOW - timedelta(hours=hours)
+
+    def seed(self):
+        self.record(trace("a00000000001", masked=2, findings=[TEXT_EMAIL], ts=self.ago(1)),
+                    trace("a00000000002", "rejected", findings=[TEXT_EMAIL], blocked_by="label", version=4,
+                          ts=self.ago(1), addr="10.1.2.4"),
+                    trace("a00000000003", ts=self.ago(30)))  # ngoài 24 giờ
+        traces.record_hosts([host("tunnel", "outside.example", self.ago(1), addr="10.1.2.3", count=12,
+                                  first=self.ago(200)),
+                             host("tunnel", "outside.example", self.ago(2), addr="10.1.2.4", count=3,
+                                  first=self.ago(5)),
+                             host("http", "plain.test", self.ago(3), app="curl", port=80, method="GET",
+                                  path="/u/{id}"),
+                             host("refused", "blocked.test", self.ago(4), app="browser", count=2)], self.db)
+
+    def items(self, full=True, **params):
+        return traces.activity({k: str(v) for k, v in params.items()}, self.db, now=NOW, full=full)
+
+    def walk(self, limit, full=True, **params):
+        out, cursor = [], None
+        while True:
+            page = self.items(full=full, limit=limit, **({"cursor": cursor} if cursor else {}), **params)
+            out += page["rows"]
+            cursor = page["next"]
+            if cursor is None:
+                return out
+
+    @staticmethod
+    def keys(rows):
+        return [(r["kind"], r["key"]) for r in rows]
+
+    def test_order_and_shapes(self):
+        self.seed()
+        data = self.items()
+        self.assertIsNone(data["next"])
+        stamp = lambda hours: self.ago(hours).isoformat(timespec="seconds")  # noqa: E731
+        # ts giảm dần; cùng ts thì kind giảm dần ("tunnel" > "trace"), rồi key giảm dần.
+        self.assertEqual([(r["kind"], r["ts"]) for r in data["rows"]], [
+            ("tunnel", stamp(1)), ("trace", stamp(1)), ("trace", stamp(1)), ("tunnel", stamp(2)),
+            ("http", stamp(3)), ("refused", stamp(4))])
+        tunnel, blocked = data["rows"][0], data["rows"][1]
+        self.assertEqual(data["rows"][2]["key"], "a00000000001")
+        self.assertEqual(blocked["key"], "a00000000002")
+        self.assertEqual((blocked["result"], blocked["blocked_by"], blocked["policy_version"]), ("blocked", "label", 4))
+        self.assertEqual((blocked["host"], blocked["path"], blocked["port"], blocked["client_addr"]),
+                         ("api.example", "/v1/messages", None, "10.1.2.4"))
+        self.assertEqual((tunnel["count"], tunnel["client_addr"], tunnel["method"], tunnel["port"]),
+                         (12, "10.1.2.3", None, 443))
+        self.assertNotIn("result", tunnel)  # tunnel không có kết quả passed
+        http = data["rows"][4]
+        self.assertEqual((http["method"], http["path"], http["port"]), ("GET", "/u/{id}", 80))
+
+    def test_trace_rows_have_preview_for_admin_only_and_tokens(self):
+        with_usage = trace("d00000000001", ts=self.ago(1))
+        with_usage["preview"] = "Câu hỏi [CUSTOMER_NAME_1]"
+        without_usage = trace("d00000000002", ts=self.ago(2))
+        without_usage["usage"] = traces.no_usage()
+        self.record(with_usage, without_usage)
+        admin = {r["key"]: r for r in self.items(range="all")["rows"]}
+        viewer = {r["key"]: r for r in self.items(full=False, range="all")["rows"]}
+        self.assertEqual(admin["d00000000001"]["preview"], "Câu hỏi [CUSTOMER_NAME_1]")
+        self.assertEqual(admin["d00000000001"]["tokens"], 15)  # input 10 + output 5 (trace() ghi usage này)
+        self.assertIsNone(admin["d00000000002"]["tokens"])  # không có usage: NULL, không phải 0
+        self.assertEqual(viewer["d00000000001"]["tokens"], 15)  # token có cho cả hai role
+        self.assertTrue(all("preview" not in row for row in viewer.values()))
+        self.assertTrue(all("preview" not in row for row in self.items(full=False, range="all", type="undecrypted")["rows"]))
+
+    def test_type_and_trace_only_filters(self):
+        self.seed()
+        self.assertEqual({r["kind"] for r in self.items(type="decrypted")["rows"]}, {"trace"})
+        self.assertEqual({r["kind"] for r in self.items(type="undecrypted")["rows"]}, {"tunnel", "http", "refused"})
+        self.assertEqual([r["key"] for r in self.items(result="blocked")["rows"]], ["a00000000002"])
+        self.assertEqual([r["key"] for r in self.items(result="filtered")["rows"]], ["a00000000001"])
+        self.assertEqual({r["kind"] for r in self.items(result="filtered")["rows"]}, {"trace"})  # loại nhánh host
+        self.assertEqual([r["key"] for r in self.items(version="4")["rows"]], ["a00000000002"])
+        self.assertEqual(self.items(endpoint="ep1", app="codex")["rows"], [])
+        self.assertEqual([r["host"] for r in self.items(q="plain", type="undecrypted")["rows"]], ["plain.test"])
+        self.assertEqual({r["kind"] for r in self.items(app="claude-code")["rows"]}, {"trace"})
+        self.assertEqual(self.items(q="a00000000003")["rows"], [])  # trace ngoài 24 giờ
+
+    def test_pages_do_not_repeat_and_cover_everything(self):
+        self.seed()
+        self.record(*(trace(f"b0000000{i:04x}", ts=self.ago(5 + i / 10)) for i in range(30)))
+        traces.record_hosts([host("tunnel", f"h{i}.test", self.ago(6 + i / 7), addr=f"10.9.0.{i}") for i in range(10)],
+                            self.db)
+        everything = self.items(range="all", limit=200)["rows"]
+        paged = self.walk(7, range="all")
+        self.assertEqual(self.keys(paged), self.keys(everything))
+        self.assertEqual(len({(r["kind"], r["key"]) for r in paged}), len(paged))
+        stamps = [(r["ts"], r["kind"]) for r in paged]
+        self.assertEqual(stamps, sorted(stamps, reverse=True))
+
+    def test_new_rows_between_pages_do_not_repeat_or_skip(self):
+        self.seed()
+        first = self.items(limit=2)  # tunnel outside.example (IP .3) và trace a2
+        self.record(trace("c00000000001", ts=NOW))  # trace mới hơn mọi dòng đã thấy
+        traces.record_hosts([host("tunnel", "outside.example", NOW, addr="10.1.2.3", count=1)], self.db)
+        rest = self.items(limit=50, cursor=first["next"])["rows"]
+        shown = self.keys(first["rows"]) + self.keys(rest)
+        self.assertEqual(len(shown), len(set(shown)))  # không lặp dòng
+        self.assertNotIn(("trace", "c00000000001"), shown)  # dòng mới nằm trên trang đầu, không nằm ở trang sau
+        reload = traces.activity({"limit": "3"}, self.db, now=NOW + timedelta(minutes=1))["rows"]  # tải lại sau đó
+        self.assertEqual({(r["kind"], r["key"]) for r in reload[:2]}, {("trace", "c00000000001"), ("tunnel", first["rows"][0]["key"])})
+        self.assertEqual(reload[0]["ts"], NOW.isoformat(timespec="seconds"))  # nhóm vừa có lượt mới lên đầu khi tải lại
+
+    def test_viewer_merges_addresses_and_hides_them(self):
+        self.seed()
+        rows = self.items(full=False, type="undecrypted")["rows"]
+        merged = [r for r in rows if r["host"] == "outside.example"]
+        self.assertEqual(len(merged), 1)
+        self.assertEqual((merged[0]["count"], merged[0]["first_seen"], merged[0]["ts"]),
+                         (15, self.ago(200).isoformat(timespec="seconds"), self.ago(1).isoformat(timespec="seconds")))
+        dump = json.dumps(self.items(full=False, limit=2), ensure_ascii=False)
+        self.assertNotIn("client_addr", dump)
+        self.assertNotIn("10.1.2", dump)
+        self.assertIn("client_addr", json.dumps(self.items(full=True)))
+        cursor = self.items(full=False, limit=2)["next"]
+        self.assertIsNotNone(cursor)
+        self.assertNotIn("10.1.2", json.dumps(traces.decode_cursor(cursor)))  # cursor của viewer cũng không có IP
+
+    def test_count_is_the_stored_total_when_filtered_by_time(self):
+        self.seed()
+        since = (NOW - timedelta(hours=1, minutes=30)).isoformat()
+        data = self.items(full=False, type="undecrypted", **{"from": since})
+        tunnel = next(r for r in data["rows"] if r["host"] == "outside.example")
+        self.assertEqual(tunnel["count"], 15)  # cả IP ngoài cửa sổ vẫn được cộng vào tổng
+        admin = self.items(full=True, type="undecrypted", **{"from": since})
+        self.assertEqual([(r["client_addr"], r["count"]) for r in admin["rows"] if r["host"] == "outside.example"],
+                         [("10.1.2.3", 12)])
+
+    def test_window_is_half_open_and_echoed(self):
+        self.seed()
+        at = self.ago(1).isoformat()
+        self.assertEqual(self.items(**{"from": at, "to": at})["rows"], [])  # [từ, đến): đúng biên đến bị loại
+        data = self.items(**{"from": self.ago(1.5).isoformat(), "to": at})
+        self.assertEqual([r["kind"] for r in data["rows"] if r["kind"] == "trace"], [])
+        data = self.items(**{"from": at})
+        self.assertEqual(data["window"], {"from": at, "to": None})
+        self.assertEqual(self.items(range="all")["window"], {"from": None, "to": None})
+        data = self.items(range="7d")
+        self.assertEqual(data["window"], {"from": (NOW - timedelta(days=7)).isoformat(), "to": NOW.isoformat()})
+        self.assertEqual(len(self.items(range="7d", limit=200)["rows"]), 7)  # gồm trace 30 giờ trước
+        self.assertEqual(len(self.items(range="90d", limit=200)["rows"]), 7)
+        self.assertEqual(len(self.items(limit=200)["rows"]), 6)  # mặc định 24 giờ
+
+    def test_cursor_round_trip_and_bad_cursors(self):
+        self.seed()
+        cursor = self.items(limit=2)["next"]
+        self.assertEqual(traces.decode_cursor(cursor)[1:], ("trace", "a00000000002"))
+        bad = ["!!!", b64(b"[]"), traces.encode_cursor({"ts": "x", "kind": "trace", "key": "k"}),
+               b64('["2026-12-11T10:00:00+00:00","lạ","k"]'.encode()), b64(b'{"a":1}'),
+               b64(b'["2026-12-11T10:00:00","trace","k"]'), b64(b'["2026-12-11T10:00:00+00:00","trace",3]'),
+               "A" * 5000]
+        for text in bad:
+            with self.subTest(cursor=text[:20]):
+                with self.assertRaises(ValueError):
+                    traces.activity({"cursor": text}, self.db, now=NOW)
+
+    def test_bad_parameters_are_value_errors(self):
+        self.seed()
+        cases = [{"type": "x"}, {"range": "2y"}, {"limit": "0"}, {"limit": "201"}, {"limit": "abc"},
+                 {"q": "x" * 201}, {"result": "x"}, {"blocked_by": "đoán"}, {"version": "abc"},
+                 {"from": "2026-12-11T10:00:00"},
+                 {"from": "2026-12-11T12:00:00+00:00", "to": "2026-12-11T10:00:00+00:00"},
+                 {"type": "undecrypted", "result": "passed"}, {"type": "undecrypted", "version": "4"}]
+        for params in cases:
+            with self.subTest(params=params):
+                with self.assertRaises(ValueError):
+                    traces.activity(params, self.db, now=NOW)
+
+    def test_search_escapes_and_ignores_addresses(self):
+        self.seed()
+        self.assertEqual(self.items(q="%")["rows"], [])
+        self.assertEqual(self.items(q="10.1.2.4")["rows"], [])  # không tìm IP
+        self.assertEqual([r["key"] for r in self.items(q="a00000000002")["rows"]], ["a00000000002"])
+        self.assertEqual(len(self.items(q="example")["rows"]), 4)  # 2 trace (api.example) và 2 dòng outside.example
+
+    def test_missing_database_is_empty_and_not_created(self):
+        missing = self.db.parent / "khong-co" / "traces.db"
+        data = traces.activity({}, missing, now=NOW, full=False)
+        self.assertEqual((data["rows"], data["next"]), ([], None))
+        self.assertFalse(missing.exists())
+        self.assertFalse(missing.parent.exists())
+
+    def test_old_database_is_refused(self):
+        with sqlite3.connect(self.db) as con:
+            con.execute("CREATE TABLE traces (x INTEGER)")
+            con.execute("PRAGMA user_version = 5")
+        with self.assertRaises(traces.OldTraces):
+            traces.activity({}, self.db, now=NOW)
 
 
 if __name__ == "__main__":

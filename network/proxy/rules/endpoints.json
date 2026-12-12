@@ -1,26 +1,26 @@
 {
   "_comment": [
-    "Bảng endpoint của proxy tầng mạng (mitmproxy). Thường sửa qua Admin UI; file này là bản khởi đầu, import cùng các rule khác thành version policy.",
-    "hosts: chỉ các host này bị giải mã HTTPS. unknown: request CÓ body trên host này mà không khớp endpoint nào thì block (mặc định) hay pass. Request không body (GET...) luôn cho qua.",
-    "endpoints: xét theo thứ tự, dòng đầu khớp (host, method, path) thắng. path là regex khớp toàn bộ path, không có query. action: mask (che bằng parser) / pass / block.",
-    "Path của Codex là giả định, cần xác nhận bằng traffic thật (Admin UI > API đã ghi nhận). claude.ai và chatgpt.com chưa có parser: request có body bị chặn cho tới khi cấu hình."
+      "Bảng endpoint của proxy tầng mạng (mitmproxy). Thường sửa qua Admin UI; file này là bản khởi đầu, import cùng các rule khác thành version policy.",
+      "hosts (endpoint): chỉ các host này bị giải mã HTTPS. action: pass (mặc định) / block / mask, áp dụng khi request không khớp sub-endpoint nào.",
+      "endpoints (sub-endpoint, ưu tiên hơn host): xét theo thứ tự, dòng đầu khớp (host, method, path) thắng. path là regex khớp toàn bộ path, không có query. action: pass / block / mask (quét mọi chuỗi trong body JSON trừ cấu hình như model, tools, id; không cần parser).",
+      "parsers (docs/design/2026-12-11-configurable-parsers.md): parser prompt, admin sửa trên Admin UI. Dòng Che PII gán nhiều parser qua \"parsers\": [id...]; NER / OCR chỉ chạy trên phần prompt gộp từ mọi parser dùng được, không parser nào dùng được thì quét mọi phần. Dictionary / keyword / regex / rule tên luôn quét mọi chuỗi.",
+      "Path của Codex là giả định, cần xác nhận bằng traffic thật (Admin UI > Traces › Traffic). claude.ai và chatgpt.com mặc định cho qua: request được gửi nguyên văn, không che, cho tới khi admin đặt host Chặn / Che PII hoặc thêm sub-endpoint."
   ],
   "hosts": [
-    {"host": "api.anthropic.com", "unknown": "block", "note": "Claude Code (Pro/Max, OAuth), SDK có key riêng"},
-    {"host": "api.openai.com", "unknown": "block", "note": "SDK OpenAI, Codex dùng API key"},
-    {"host": "chatgpt.com", "unknown": "block", "note": "ChatGPT web / desktop, Codex đăng nhập ChatGPT"},
-    {"host": "claude.ai", "unknown": "block", "note": "claude.ai web, Claude desktop"}
+    {"host": "api.anthropic.com", "note": "Claude Code (Pro/Max, OAuth), SDK có key riêng"},
+    {"host": "api.openai.com", "note": "SDK OpenAI, Codex dùng API key"},
+    {"host": "chatgpt.com", "note": "ChatGPT web / desktop, Codex đăng nhập ChatGPT"},
+    {"host": "claude.ai", "note": "claude.ai web, Claude desktop"}
   ],
   "endpoints": [
-    {"id": "anthropic-messages", "app": "claude-code", "host": "api.anthropic.com", "method": "POST",
-     "path": "/v1/messages(/count_tokens)?", "action": "mask", "parser": "anthropic_messages",
-     "note": "Hỏi đáp của Claude Code / SDK"},
-    {"id": "openai-chat", "app": "openai-api", "host": "api.openai.com", "method": "POST",
-     "path": "/v1/chat/completions", "action": "mask", "parser": "openai_api"},
-    {"id": "openai-responses", "app": "openai-api", "host": "api.openai.com", "method": "POST",
-     "path": "/v1/responses(/input_tokens)?", "action": "mask", "parser": "openai_api"},
-    {"id": "codex-responses", "app": "codex", "host": "chatgpt.com", "method": "POST",
-     "path": "/backend-api/codex/responses", "action": "mask", "parser": "openai_api",
-     "note": "Giả định, cần xác nhận"}
+    {"id": "anthropic-messages", "app": "claude-code", "host": "api.anthropic.com", "method": "POST", "path": "/v1/messages(/count_tokens)?", "action": "mask", "note": "Hỏi đáp của Claude Code / SDK", "parsers": ["anthropic_messages"]},
+    {"id": "openai-chat", "app": "openai-api", "host": "api.openai.com", "method": "POST", "path": "/v1/chat/completions", "action": "mask", "parsers": ["openai_chat"]},
+    {"id": "openai-responses", "app": "openai-api", "host": "api.openai.com", "method": "POST", "path": "/v1/responses(/input_tokens)?", "action": "mask", "parsers": ["openai_responses"]},
+    {"id": "codex-responses", "app": "codex", "host": "chatgpt.com", "method": "POST", "path": "/backend-api/codex/responses", "action": "mask", "note": "Giả định, cần xác nhận", "parsers": ["openai_responses"]}
+  ],
+  "parsers": [
+    {"id": "openai_chat", "name": "OpenAI Chat Completions", "requires": ["messages"], "prompts": ["messages[role=user].content", "messages[role=user].content[type=text|image_url]"], "note": "Message role user: content dạng chuỗi, part text và ảnh image_url"},
+    {"id": "openai_responses", "name": "OpenAI Responses (Codex, SDK)", "requires": ["input"], "prompts": ["input", "input[type=message|null][role=user].content", "input[type=message|null][role=user].content[type=input_text|input_image|image_url]", "prompt.variables.*"], "skip_prefixes": ["<environment_context>", "<user_instructions>", "# AGENTS.md instructions", "<permissions instructions>"], "note": "Bỏ qua ngữ cảnh Codex tự chèn dưới role user"},
+    {"id": "anthropic_messages", "name": "Anthropic Messages (Claude Code, SDK)", "requires": ["messages"], "prompts": ["messages[role=user].content", "messages[role=user].content[type=text|image]"], "skip_prefixes": ["<system-reminder>", "<command-name>", "<command-message>", "<local-command-stdout>", "<local-command-caveat>"], "note": "tool_result trong message user không phải prompt; mẫu bỏ qua của Claude Code cần xác nhận bằng traffic thật"}
   ]
 }

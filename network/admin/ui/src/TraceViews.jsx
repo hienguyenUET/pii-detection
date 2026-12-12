@@ -1,250 +1,38 @@
-import { Children, useRef, useState } from 'react';
-import { ActionMenu, FixedButton, useAdmin } from './ui.jsx';
+import { useRef, useState } from 'react';
+import { FixedButton, useAdmin } from './ui.jsx';
 import { Icon } from './icons.jsx';
-import TraceSteps from './TraceSteps.jsx';
-import { SERVICES, SERVICE_NAME, RESULT, BLOCKED_BY, appName, TR_ACTIONS, PLACEHOLDER, num, localTime, parseJson, pretty, fieldText, readResponse, toolsOf, conversationOf, ROLES, PART_LABELS, curlOf } from './traceData.js';
-function highlighted(text, services = {}, onPick = null) {
+import { SERVICE_NAME, RESULT, BLOCKED_BY, TR_ACTIONS, appName, num, localTime, duration, hostPath, pretty, parseJson, fieldText, parseSse, readResponse, toolsOf, conversationOf, PART_LABELS, PLACEHOLDER } from './traceData.js';
+
+// Enter / Space kích hoạt phần tử bấm được không phải <button> (dòng bảng, mark role="button").
+export const onActivateKey = (callback) => (event) => {
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    callback(event);
+  }
+};
+
+// Placeholder [LOẠI_n] trong chữ: mark có màu theo service. onPick (nếu có) biến mark thành nút bấm được.
+export function highlighted(text, services = {}, onPick = null) {
   const nodes = [];
+  const source = String(text ?? '');
+  const clickable = Boolean(onPick);
   let last = 0;
-  for (const match of String(text).matchAll(PLACEHOLDER)) {
-    if (match.index > last) nodes.push(text.slice(last, match.index));
+  for (const match of source.matchAll(PLACEHOLDER)) {
+    if (match.index > last) nodes.push(source.slice(last, match.index));
     const ph = match[0];
     const service = services[ph];
-    nodes.push(<mark key={match.index} className={`ph ph-${service || "other"}${onPick ? " ph-link" : ""}`} data-ph={ph} title={`${match[1]} · ${SERVICE_NAME[service] || "?"}${onPick ? " · bấm để xem giá trị phát hiện" : ""}`} tabIndex={onPick ? "0" : null} role={onPick ? "button" : null} onClick={onPick ? () => onPick(ph) : null} onKeyDown={onPick ? event => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        onPick(ph);
-      }
-    } : null}>{ph}</mark>);
-    last = match.index + match[0].length;
+    nodes.push(<mark key={match.index} className={`ph ph-${service || 'other'}${clickable ? ' ph-link' : ''}`} data-ph={ph}
+      title={`${match[1]} · ${SERVICE_NAME[service] || '?'}${clickable ? ' · bấm để xem giá trị phát hiện' : ''}`}
+      tabIndex={clickable ? 0 : null} role={clickable ? 'button' : null} onClick={clickable ? () => onPick(ph) : null}
+      onKeyDown={clickable ? onActivateKey(() => onPick(ph)) : null}>{ph}</mark>);
+    last = match.index + ph.length;
   }
-  if (last < String(text).length) nodes.push(String(text).slice(last));
+  if (last < source.length) nodes.push(source.slice(last));
   return nodes;
 }
-// Placeholder -> service của phát hiện ra nó (giá trị có trong chữ của body thì theo lớp detector).
-const codeBlock = (text, services) => <pre className={"code"}>{services ? highlighted(text, services) : text}</pre>;
-function resultBadge(row) {
-  const key = row.result || (row.action === "rejected" ? "blocked" : "passed");
-  const item = RESULT[key] || {
-    label: key,
-    icon: ""
-  };
-  return <span className={`badge r-${key}`} title={`${TR_ACTIONS[row.action] || row.action || ""} ${row.status ?? ""}`.trim()}><span className={"r-icon"} aria-hidden={"true"}>{item.icon}</span>{`${item.label} ${row.status ?? ""}`.trim()}</span>;
-}
-const actionBadge = resultBadge;
-function serviceChip(service, extra = "") {
-  return <span key={service} className={`chip s-${service}`}>{`${SERVICE_NAME[service] || service}${extra}`}</span>;
-}
-function serviceChips(row) {
-  const found = new Set(row.services || []);
-  return SERVICES.filter(([k]) => found.has(k)).map(([k]) => serviceChip(k));
-}
-function legendServices() {
-  return <span className={"legend"}>{SERVICES.map(([k, label], _index) => <span key={_index}><mark className={`ph ph-${k}`}>{"[…]"}</mark>{label}</span>)}</span>;
-}
-function senderCell(row) {
-  return <div><div>{appName(row.client_app)}</div>{row.client_addr ? <div className={"keys mono"}>{row.client_addr}</div> : null}</div>;
-}
-const FLOW_LAYOUT = {
-  client: [1, 0, "Máy người dùng"],
-  proxy: [1, 1, "Proxy"],
-  inspector: [1, 2, "Inspector (lõi)"],
-  endpoint: [1, 3, "Endpoint config"],
-  dictionary: [0, 4, "Từ điển"],
-  regex: [0, 5, "Regex"],
-  names: [0, 6, "Rule tên"],
-  ner: [0, 7, "NER"],
-  resize: [2, 4, "Thu nhỏ ảnh"],
-  ocr: [2, 5, "OCR"],
-  image_detect: [2, 6, "Tìm trong chữ của ảnh"],
-  vlm: [2, 7, "VLM"],
-  redact: [2, 8, "Che ảnh"],
-  recheck: [2, 9, "Kiểm tra lại ảnh"],
-  provider: [1, 10, "Provider AI"],
-  result: [1, 11, "Kết quả"]
-};
-const FLOW_EDGES = [["client", "proxy"], ["proxy", "inspector"], ["inspector", "endpoint"], ["endpoint", "dictionary"], ["dictionary", "regex"], ["regex", "names"], ["names", "ner"], ["ner", "provider"], ["endpoint", "resize"], ["resize", "ocr"], ["ocr", "image_detect"], ["image_detect", "vlm"], ["vlm", "redact"], ["redact", "recheck"], ["recheck", "provider"], ["provider", "result"]];
-const FLOW_SERVICE = {
-  dictionary: "dictionary",
-  regex: "regex",
-  names: "names",
-  ner: "ner",
-  ocr: "ocr",
-  vlm: "vlm",
-  image_detect: "ocr"
-};
 
-// nodes: {id: {state: ok | error | skip, sub: dòng phụ, title: chú thích khi rê chuột}}. Trạng thái luôn có chữ / biểu tượng
-// đi kèm (không chỉ dựa vào màu).
-function flowDiagram(nodes, {
-  caption
-} = {}) {
-  const W = 150,
-    H = 34,
-    GX = 180,
-    GY = 46,
-    PAD = 8;
-  const xOf = col => PAD + col * GX,
-    yOf = row => PAD + row * GY;
-  const width = PAD * 2 + GX * 2 + W,
-    height = PAD * 2 + GY * 11 + H;
-  const state = id => nodes[id] && nodes[id].state || "skip";
-  const root = [];
-  root.push(<defs>{["ok", "skip", "error"].map((kind, _index2) => <marker key={_index2} id={`flow-arrow-${kind}`} viewBox={"0 0 8 8"} refX={7} refY={4} markerWidth={7} markerHeight={7} orient={"auto"}><path d={"M0 0 L8 4 L0 8 z"} className={`flow-arrow ${kind}`} /></marker>)}</defs>);
-  root.push(<text x={xOf(0)} y={yOf(4) - 5} className={"flow-lane"} textAnchor={"start"}>{"Chữ của body"}</text>, <text x={xOf(2) + W} y={yOf(4) - 5} className={"flow-lane"} textAnchor={"end"}>{"Ảnh (không NER)"}</text>);
-  for (const [from, to] of FLOW_EDGES) {
-    const [c1, r1] = FLOW_LAYOUT[from],
-      [c2, r2] = FLOW_LAYOUT[to];
-    const x1 = xOf(c1) + W / 2,
-      y1 = yOf(r1) + H,
-      x2 = xOf(c2) + W / 2,
-      y2 = yOf(r2);
-    const kind = state(from) === "skip" || state(to) === "skip" ? "skip" : state(to) === "error" ? "error" : "ok";
-    const mid = (y1 + y2) / 2;
-    const d = c1 === c2 ? `M${x1} ${y1} L${x2} ${y2 - 2}` : `M${x1} ${y1} C${x1} ${mid} ${x2} ${mid} ${x2} ${y2 - 2}`;
-    root.push(<path d={d} className={`flow-edge ${kind}`} markerEnd={`url(#flow-arrow-${kind})`} />);
-  }
-  for (const [id, [col, row, label]] of Object.entries(FLOW_LAYOUT)) {
-    const node = nodes[id] || {};
-    const kind = state(id);
-    const x = xOf(col),
-      y = yOf(row);
-    const service = FLOW_SERVICE[id];
-    const icon = kind === "error" ? "⛔ " : kind === "skip" ? "" : "";
-    root.push(<g className={`flow-node ${kind}`} tabIndex={"0"}><title>{[label, node.title].filter(Boolean).join("\n")}</title><rect x={x} y={y} width={W} height={H} rx={6} />{service ? <rect x={x + 1} y={y + 1} width={4} height={H - 2} rx={2} className={`flow-tag s-${service}`} /> : null}<text x={x + 12} y={y + 14} className={"flow-label"}>{`${icon}${label}`}</text><text x={x + 12} y={y + 27} className={"flow-sub"}>{node.sub || (kind === "skip" ? "không chạy" : "")}</text></g>);
-  }
-  return <div className={"flow-wrap"}><svg className={"flow"} viewBox={`0 0 ${width} ${height}`} role={"img"} aria-label={caption || "Đồ thị luồng xử lý request"}>{Children.toArray(root)}</svg><div className={"legend flow-legend"}><span><i className={"flow-key ok"} />{"đã chạy"}</span><span><i className={"flow-key error"} />{"⛔ chặn / lỗi tại đây"}</span><span><i className={"flow-key skip"} />{"không chạy"}</span>{SERVICES.map(([k, label], _index3) => <span key={_index3}><i className={`flow-key svc s-${k}`} />{label}</span>)}</div></div>;
-}
-
-function kv(pairs) {
-  return <dl className={"kv"}>{pairs.filter(([, v]) => v !== undefined).map(([k, v]) => [<dt key={k + "-0"}>{k}</dt>, <dd key={k + "-1"}>{v === null || v === "" ? "—" : v}</dd>])}</dl>;
-}
-function detailSummary(t, copy) {
-  const out = [kv([["Người gửi", <span>{appName(t.client_app)}{t.client_addr ? <span className={"keys mono"}>{` · ${t.client_addr}`}</span> : null}</span>], ["Endpoint", t.endpoint ? <code>{t.endpoint}</code> : "không khớp dòng nào"], ["Model", t.model], ["Kiểu API", t.provider], ["Kết quả", <span>{actionBadge(t)}{t.reason ? ` ${t.reason}` : ""}</span>], ["Chặn bởi", t.blocked_by ? <span className={"block-text"}>{BLOCKED_BY[t.blocked_by] || t.blocked_by}</span> : undefined], ["Service phát hiện", (t.services || []).length ? <span className={"chips"}>{serviceChips(t)}</span> : null], ["Đã che / cho qua", `${num(t.masked)} / ${num(t.allowed)}`], ["Nhãn cấm", t.blocked.length ? t.blocked.join(", ") : null], ["Tệp chưa quét", num(t.unscanned_files || 0)], ["Token vào / ra", `${num(t.input_tokens)} / ${num(t.output_tokens)}`], ["Cache đọc / ghi", `${num(t.cache_read_tokens)} / ${num(t.cache_write_tokens)}`], ["Policy", t.policy ? `v${t.policy.version} (${String(t.policy.sha256 || "").slice(0, 12)})` : null]])];
-  out.unshift(<TraceSteps key={t.id} spans={t.spans || []} total={t.duration_ms} />);
-  if (t.policy) out.push(<details><summary>{"Policy đã áp dụng"}</summary>{codeBlock(pretty(t.policy))}</details>);
-  out.push(<div className="row actions"><ActionMenu aria-label="Thao tác chi tiết trace" items={[
-    { label: 'Sao chép curl', icon: 'terminal', onClick: () => copy(curlOf(t), 'lệnh curl') },
-    { label: 'Tải trace JSON', icon: 'download', onClick: () => download(`trace-${t.id}.json`, JSON.stringify(stripDetail(t), null, 2)) },
-    { label: 'Sao chép id', icon: 'hash', onClick: () => copy(t.id, 'id') }
-  ]} /></div>);
-  return out;
-}
-const stripDetail = t => {
-  const {
-    body,
-    methods,
-    ...rest
-  } = t;
-  return rest;
-};
-const FINDING_ACTIONS = {
-  masked: ["Che", "mask"],
-  allowed: ["Cho qua", "pass"],
-  blocked: ["Chặn", "block"]
-};
-const MATCH_KIND = {
-  dictionary: "Khớp bản ghi trong từ điển (không có điểm)",
-  regex: "Khớp mẫu regex (không có điểm)"
-};
-
-// Khối "Thông tin che dữ liệu": trạng thái, endpoint / parser / policy, tóm tắt theo nhãn và danh sách giá trị.
-function maskingPanel(t, findings, entities) {
-  const spans = t.spans || [];
-  const maskSpan = spans.find(s => s.name === "mask");
-  const parser = maskSpan && maskSpan.attributes ? maskSpan.attributes.parser : null;
-  const mode = maskSpan ? "Che trước khi gửi provider" : t.action === "rejected" ? "Chặn, không gửi provider" : "Không che (cho qua)";
-  const totals = action => {
-    const map = new Map();
-    for (const f of findings) if (f.action === action) map.set(f.label, (map.get(f.label) || 0) + (f.count || 0));
-    return [...map];
-  };
-  const masked = totals("masked"),
-    allowed = totals("allowed");
-  const blocked = t.blocked || [];
-  const services = SERVICES.map(([k]) => k).filter(k => (t.services || []).includes(k));
-  const summaryChips = [...masked.map(([label, n], _index4) => <span key={_index4} className={"badge mask"}>{`${label}: ${num(n)}`}</span>), ...allowed.map(([label, n], _index5) => <span key={_index5} className={"badge pass"} title={"Policy cho gửi nguyên văn"}>{`${label}: ${num(n)} (cho qua)`}</span>), ...blocked.map((label, _index6) => <span key={_index6} className={"badge block"} title={"Nhãn cấm: request bị chặn"}>{`${label} (nhãn cấm)`}</span>)];
-  return <details className={"panel"} open={true}><summary className={"panel-head"}><h3>{"Thông tin che dữ liệu"}</h3>{actionBadge(t)}<span className={"badge mask"}>{`${num(t.masked || 0)} giá trị đã che`}</span>{t.allowed ? <span className={"badge pass"}>{`${num(t.allowed)} cho qua`}</span> : null}</summary><div className={"panel-body"}><div className={"box"}>{kv([["Endpoint", t.endpoint ? <code>{t.endpoint}</code> : "không khớp dòng nào"], ["Parser", parser ? <code>{parser}</code> : null], ["Chế độ", mode], ["Trạng thái", <span>{actionBadge(t)}{t.reason ? ` ${t.reason}` : ""}</span>], ["Service", services.length ? <span className={"chips"}>{services.map(s => serviceChip(s))}</span> : null], ["Chặn bởi", t.blocked_by ? <span className={"block-text"}>{BLOCKED_BY[t.blocked_by] || t.blocked_by}</span> : undefined], ["Tệp chưa quét", t.unscanned_files ? num(t.unscanned_files) : undefined], ["Policy", t.policy ? `v${t.policy.version}` : null]])}<h4>{"Tóm tắt theo nhãn"}</h4>{summaryChips.length ? <div className={"chips"}>{summaryChips}</div> : <p className={"muted"}>{"Không phát hiện giá trị nào."}</p>}</div>{findings.length ? <details className={"group"} open={true}><summary>{`Giá trị phát hiện (${findings.length})`}</summary><p className={"muted small"}>{"Trace không lưu giá trị gốc. Vị trí tính trên body đã che: chỗ placeholder nằm trong trường."}</p>{entities}</details> : null}</div></details>;
-}
-
-// Một giá trị phát hiện: tiêu đề (nhãn, placeholder, phương pháp, điểm NER), mở ra xem rule, xử lý, vị trí.
-function entityItem(f, body, toBody, hover, key) {
-  const [actionLabel, actionClass] = FINDING_ACTIONS[f.action] || [f.action, "warn"];
-  const hasScore = f.score !== undefined && f.score !== null;
-  const ph = f.placeholder;
-  const service = f.service || f.method;
-  const phMark = (cls = "") => <mark className={`ph ph-${service}${cls}`} data-ph={ph} title={"Bấm để xem trong body"} tabIndex={"0"} role={"button"} onClick={event => {
-    event.preventDefault();
-    event.stopPropagation();
-    toBody(ph);
-  }} onKeyDown={event => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      event.stopPropagation();
-      toBody(ph);
-    }
-  }}>{ph}</mark>;
-  const item = <details key={key} className={"entity"} data-ph={ph || ""} onMouseEnter={() => hover(ph, true)} onMouseLeave={() => hover(ph, false)}><summary><span className={"entity-label"}>{f.label}</span>{ph ? phMark(" ph-link") : <span className={`badge ${actionClass}`}>{actionLabel}</span>}{serviceChip(service)}{hasScore ? <span className={"score"}>{`Điểm: ${Number(f.score).toFixed(2)}`}</span> : null}{f.count > 1 ? <span className={"keys"}>{`× ${num(f.count)}`}</span> : null}</summary>{kv([["Nhãn", f.label], ["Placeholder", ph ? phMark(" ph-link") : "— (cho qua, giữ nguyên giá trị)"], ["Service", <span>{serviceChip(service)}{f.rule && f.rule !== f.method ? [" ", <code>{f.rule}</code>] : null}</span>], ["Tìm thấy ở", (f.sources || []).map(s => ({
-      text: "chữ của body",
-      ocr: "ảnh (OCR)",
-      vlm: "ảnh (VLM)"
-    })[s] || s).join(", ") || null], ["Xử lý", <span className={`badge ${actionClass}`}>{actionLabel}</span>], ["Độ tin cậy", hasScore ? <span className={"score"}>{Number(f.score).toFixed(2)}</span> : MATCH_KIND[f.method] || null], ["Bản ghi", f.record ? <code>{f.record}</code> : undefined], ["Số lần", num(f.count)], ["Vị trí", positions(f, body)]])}</details>;
-  return item;
-}
-function BodyModes({ value, onChange }) {
-  return <div className="body-modes" role="group" aria-label="Cách xem body">
-    {[['default', 'Mặc định'], ['json', 'JSON'], ['raw', 'Thô']].map(([key, label]) => <FixedButton key={key} aria-pressed={value === key} onClick={() => onChange(key)}>{label}</FixedButton>)}
-  </div>;
-}
-function ResponseView({ t }) {
-  const [view, setView] = useState('default');
-  const copy = useCopy();
-  const response = t.response;
-  if (!response) return <p className="muted">{t.action === "rejected" ? "Request bị chặn, không gửi đi: không có phản hồi của provider." : "Không lưu phản hồi (chỉ endpoint che mới lưu)."}</p>;
-  const read = readResponse(response);
-  const json = parseJson(response.body);
-  return <section className="panel trace-payload" aria-label="Response">
-    <div className="panel-head"><h3>Response</h3><span className="keys">{t.model}</span><span className="spacer" /><BodyModes value={view} onChange={setView} /><FixedButton className="icon" aria-label="Sao chép response" onClick={() => copy(response.body || '', 'response')}><Icon name="copy" /></FixedButton></div>
-    <div className="panel-body">
-      <div className="payload-meta"><span>{response.status_line}</span><span>{response.content_type}</span><span>{num(response.size)} byte</span><span>Output: {num(t.output_tokens)} token</span></div>
-      {response.truncated && <p className="warn-text">Body dài, chỉ lưu phần đầu.</p>}
-      {view === 'raw' ? codeBlock(response.body || '', t.methods) : view === 'json' ? codeBlock(JSON.stringify(json === undefined ? (read.kind === 'sse' ? read.events : response.body) : json, null, 2), t.methods) : <>
-        {read.error && <p className="error" role="alert">Lỗi: {read.error}</p>}
-        {read.thinking && <details className="payload-section"><summary>Suy luận</summary><div className="turn-text">{highlighted(read.thinking, t.methods)}</div></details>}
-        {read.answer && <div className="turn role-assistant"><div className="turn-role">Assistant · Response</div><div className="turn-text">{highlighted(read.answer, t.methods)}</div></div>}
-        {read.tools.map((call, index) => <details key={index} className="payload-section tool-call" open><summary>Gọi tool: <code>{call.name || '?'}</code></summary>{codeBlock(call.args, t.methods)}</details>)}
-        {!read.answer && !read.tools.length && !read.thinking && codeBlock(json === undefined ? response.body || 'Response không có body.' : pretty(json), t.methods)}
-        {read.kind === 'sse' && <details className="payload-section"><summary>SSE Events · {read.events.length}</summary><div className="events">{read.events.map((event, index) => <details key={index}><summary className="mono">{event.event}</summary>{codeBlock(pretty(event.data), t.methods)}</details>)}</div></details>}
-      </>}
-    </div>
-  </section>;
-}
-function detailTools(t) {
-  const tools = toolsOf(t.body);
-  if (!tools.length) return <p className={"muted"}>{"Request không khai báo tool."}</p>;
-  return [<p className={"muted small"}>{`${tools.length} tool trong body request.`}</p>, ...tools.map((x, _index8) => <details key={_index8} className={"tool"}><summary><b>{x.name}</b>{x.type ? <span className={"keys"}>{` (${x.type})`}</span> : null}</summary>{x.description ? <p className={"tool-desc"}>{highlighted(x.description, t.methods)}</p> : null}{x.schema ? codeBlock(pretty(x.schema)) : <p className={"muted"}>{"Không có schema."}</p>}</details>)];
-}
-function Conversation({ turns, methods, onPick }) {
-  return <div className="turns">{turns.map((turn, index) => <div key={index} className={`turn role-${turn.role}`}><div className="turn-role">{ROLES[turn.role] || turn.role}<span className="keys"> #{index + 1}</span></div>{turn.parts.map((part, i) => part.kind === 'text'
-    ? <div key={i} className="turn-text">{highlighted(part.text, methods, onPick)}</div>
-    : <details key={i} className={`turn-part ${part.error ? 'error' : ''}`} open={part.kind !== 'thinking'}><summary>{PART_LABELS[part.kind] || part.kind}{part.name ? <code> · {part.name}</code> : null}</summary>{part.text && <pre className="code">{highlighted(part.text, methods, onPick)}</pre>}</details>)}</div>)}</div>;
-}
-function detailChat(t) {
-  const turns = conversationOf(t.body);
-  return <>{turns.length ? <Conversation turns={turns} methods={t.methods} /> : <p className="muted">Không dựng được hội thoại từ body này.</p>}<ResponseView key={t.id} t={t} /></>;
-}
-function headerTable(headers) {
-  if (!headers || !headers.length) return <p className={"muted"}>{"Không có."}</p>;
-  return <table className={"grid headers"}><tbody>{headers.map(([name, value], _index0) => <tr key={_index0}><td className={"mono"}>{name}</td><td className={"mono"}>{value}</td></tr>)}</tbody></table>;
-}
-function detailHeaders(t) {
-  return [<p className={"muted small"}>{"Header chứa token, key, cookie đã được thay bằng ***."}</p>, <h4>{"Request (client gửi, đi nguyên văn tới provider)"}</h4>, headerTable((t.request || {}).headers), <h4>{"Phản hồi"}</h4>, headerTable((t.response || {}).headers)];
-}
-export { highlighted, resultBadge, serviceChip, serviceChips, senderCell, flowDiagram, FLOW_LAYOUT };
-function useCopy() {
-  const {
-    flash
-  } = useAdmin();
+export function useCopy() {
+  const { flash } = useAdmin();
   return async (text, what) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -254,10 +42,9 @@ function useCopy() {
     }
   };
 }
+
 export function download(name, text, type = 'application/json') {
-  const url = URL.createObjectURL(new Blob([text], {
-    type
-  }));
+  const url = URL.createObjectURL(new Blob([text], { type }));
   const link = document.createElement('a');
   link.href = url;
   link.download = name;
@@ -266,96 +53,431 @@ export function download(name, text, type = 'application/json') {
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-function RequestView({
-  t
-}) {
+
+export const statusText = (span) => span.status === 'error' ? 'Lỗi / bị chặn' : span.status === 'ok' ? 'Thành công' : span.status || 'Không rõ';
+export const tokenText = (value) => (value == null ? '— token' : `${num(value)} token`);
+
+export function resultBadge(row) {
+  const key = row.result || (row.action === 'rejected' ? 'blocked' : 'passed');
+  const item = RESULT[key] || { label: key, icon: '' };
+  return <span className={`badge r-${key}`} title={`${TR_ACTIONS[row.action] || row.action || ''} ${row.status ?? ''}`.trim()}>
+    <span className="r-icon" aria-hidden="true">{item.icon}</span>{`${item.label} ${row.status ?? ''}`.trim()}</span>;
+}
+
+export function serviceChip(service, extra = '') {
+  return <span key={service} className={`chip s-${service}`}>{`${SERVICE_NAME[service] || service}${extra}`}</span>;
+}
+
+export function kv(pairs) {
+  return <dl className="kv">{pairs.filter(([, v]) => v !== undefined).flatMap(([k, v]) => [
+    <dt key={`${k}-0`}>{k}</dt>,
+    <dd key={`${k}-1`}>{v === null || v === '' ? '—' : v}</dd>,
+  ])}</dl>;
+}
+
+// Trạng thái body request: bị chặn (chưa gửi provider), pass / WebSocket (không lưu), không có body.
+export const passNote = (note) => /^(pass|handshake)/i.test(note || '');
+export function requestNote(note) {
+  if (note === 'unsent') return 'Body chưa gửi provider: request bị chặn ở proxy.';
+  if (passNote(note)) return `Không lưu body (${note}).`;
+  return note;
+}
+
+// Response: trạng thái không có body, phân biệt bị chặn với pass / handshake. null = có body để hiện.
+export function responseState(t) {
+  const response = t.response;
+  if (t.action === 'rejected') return 'Proxy đã chặn, không gửi provider.';
+  if (!response || !response.body) {
+    if (passNote(t.request?.body_note)) return 'Không lưu body phản hồi: endpoint pass hoặc kết nối WebSocket chỉ ghi metadata.';
+    return response ? 'Response không có body.' : 'Không có phản hồi được ghi.';
+  }
+  return null;
+}
+
+// JSON thụt lề có tối đa một khoá trên mỗi dòng. Giữ nguyên text và các placeholder bấm được.
+function codeLine(line, json, services, onPick) {
+  const render = text => services ? highlighted(text, services, onPick) : text;
+  if (!json) return render(line);
+  const key = line.match(/^\s*"(?:[^"\\]|\\.)*": /)?.[0];
+  const value = key ? line.slice(key.length) : line;
+  const type = /^\s*"/.test(value) ? 'jt-string' : /^\s*(?:-?\d|true|false|null)/.test(value) ? 'jt-number' : '';
+  return <>{key && <span className="jt-key">{render(key)}</span>}<span className={type}>{render(value)}</span></>;
+}
+
+// Khối code có số dòng bên trái và nút sao chép. Placeholder tô màu (và bấm được nếu có onPick).
+export function NumberedCode({ text, services, onPick, json = false, label = 'nội dung' }) {
   const copy = useCopy();
+  const source = String(text ?? '');
+  return <div className="code-box">
+    <FixedButton className="ghost icon code-copy" aria-label={`Sao chép ${label}`} title="Sao chép" onClick={() => copy(source, label)}>
+      <Icon name="copy" size={16} /></FixedButton>
+    <pre className="code numbered"><code>{source.split('\n').map((line, i) => <span key={i} className="code-line">
+      <span className="ln" aria-hidden="true">{i + 1}</span><span className="lc">{codeLine(line, json, services, onPick)}</span></span>)}</code></pre>
+  </div>;
+}
+
+// Đưa một placeholder vào tầm nhìn: mở các details chứa nó, tô nhấp nháy rồi cuộn tới.
+const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+function pulse(node) {
+  node.classList.remove('pulse');
+  void node.offsetWidth;
+  node.classList.add('pulse');
+}
+function openAncestors(node, stop) {
+  for (let up = node.parentElement; up && up !== stop; up = up.parentElement) if (up.tagName === 'DETAILS') up.open = true;
+}
+// Che dữ liệu -> Chi tiết: mở đúng phát hiện chứa placeholder rồi cuộn tới.
+export function revealEntity(root, ph) {
+  const items = [...(root?.querySelectorAll('.entity') || [])].filter(item => item.dataset.ph === ph);
+  if (!items.length) return;
+  items.forEach(item => { item.open = true; pulse(item); });
+  openAncestors(items[0], root);
+  items[0].scrollIntoView({ block: 'nearest', behavior: reduced() ? 'instant' : 'smooth' });
+}
+// Chi tiết -> tab Request: cuộn tới placeholder trong body đã che.
+export function revealBody(root, ph) {
+  const marks = [...(root?.querySelectorAll('mark.ph') || [])].filter(mark => mark.dataset.ph === ph);
+  if (!marks.length) return;
+  marks.forEach(pulse);
+  for (const mark of marks) openAncestors(mark, root);
+  marks[0].scrollIntoView({ block: 'center', behavior: reduced() ? 'instant' : 'smooth' });
+}
+
+const ROLE_ICONS = { user: 'person', assistant: 'assistant', tool: 'terminal', system: 'settings' };
+const ROLE_LABELS = { system: 'System', user: 'User', assistant: 'Assistant', tool: 'Tool' };
+
+// Một lượt hội thoại: chữ (placeholder tô màu), tool call và kết quả tool dạng JSON có số dòng.
+export function TurnCard({ turn, methods, onPick }) {
+  return <div className={`turn role-${turn.role}`}>
+    <div className="turn-role"><Icon name={ROLE_ICONS[turn.role] || 'trace'} size={16} />{ROLE_LABELS[turn.role] || turn.role}</div>
+    {turn.parts.map((part, i) => {
+      if (part.kind === 'text') return <div key={i} className="turn-text">{highlighted(part.text, methods, onPick)}</div>;
+      if (part.kind === 'tool_call') return <div key={i} className="turn-part">
+        <div className="turn-note">Assistant dùng <code>{`ƒ ${part.name || '?'}`}</code></div>
+        <NumberedCode json text={part.text} services={methods} onPick={onPick} label="tham số tool" /></div>;
+      if (part.kind === 'tool_result') return <div key={i} className="turn-part">
+        <div className="turn-note">Tool được gọi trong <code>{part.name || '?'}</code></div>
+        <NumberedCode text={part.text} services={methods} onPick={onPick} label="kết quả tool" /></div>;
+      if (part.kind === 'thinking') return <details key={i} className="turn-part"><summary>Suy luận</summary>
+        <div className="turn-text">{part.text}</div></details>;
+      return <div key={i} className="turn-part"><div className="turn-note">{PART_LABELS[part.kind] || part.kind}</div>
+        {part.text && <NumberedCode text={part.text} services={methods} onPick={onPick} label="nội dung" />}</div>;
+    })}
+  </div>;
+}
+
+// Chat (span gốc hoặc upstream): Inputs có nút "Hiện các lượt trước", Output có token và lượt Assistant.
+export function ChatView({ t, methods, onPick }) {
+  const [past, setPast] = useState(false);
   const request = t.request || {};
   const hasBody = request.body !== null && request.body !== undefined;
-  const [view, setView] = useState(t.body === undefined ? 'raw' : 'default');
   const turns = conversationOf(t.body);
-  const parameters = t.body && typeof t.body === 'object' && !Array.isArray(t.body) ? Object.fromEntries(Object.entries(t.body).filter(([key]) => !['system', 'instructions', 'messages', 'input', 'tools'].includes(key))) : {};
-  const bodyRef = useRef(null);
-  const entitiesRef = useRef(null);
-  const pulse = node => {
-    node.classList.remove("pulse");
-    void node.offsetWidth; // chạy lại hiệu ứng khi bấm liên tiếp
-    node.classList.add("pulse");
-  };
-  const toEntity = ph => {
-    const items = [...entitiesRef.current.querySelectorAll(".entity")].filter(item => item.dataset.ph === ph);
-    if (!items.length) return;
-    items.forEach(item => {
-      item.open = true;
-      pulse(item);
-    });
-    for (let node = entitiesRef.current.parentElement; node; node = node.parentElement) if (node.tagName === "DETAILS") node.open = true;
-    items[0].scrollIntoView({
-      block: "nearest",
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth"
-    });
-  };
-  const toBody = ph => {
-    const marks = [...(bodyRef.current?.querySelectorAll("mark.ph") || [])].filter(m => m.dataset.ph === ph);
-    marks.forEach(pulse);
-    for (const mark of marks) for (let node = mark.parentElement; node && node !== bodyRef.current; node = node.parentElement) if (node.tagName === "DETAILS") node.open = true;
-    if (marks.length) marks[0].scrollIntoView({
-      block: "center",
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth"
-    });
-  };
-  const hover = (ph, on) => bodyRef.current?.querySelectorAll("mark.ph").forEach(m => {
-    if (m.dataset.ph === ph) m.classList.toggle("hl", on);
-  });
-  const pre = <pre className="code">{highlighted(view === 'raw' ? request.body : JSON.stringify(t.body === undefined ? request.body : t.body, null, 2), t.methods, toEntity)}</pre>;
-  let requestPanel;
-  if (hasBody) {
-    requestPanel = <section className="panel trace-payload" aria-label="Request"><div className="panel-head"><h3>Request</h3><span className="keys">{t.model}</span><span className="spacer" /><BodyModes value={view} onChange={setView} /><ActionMenu aria-label="Thao tác request" items={[
-      { label: 'Sao chép body', icon: 'copy', onClick: () => copy(request.body, 'body') },
-      { label: 'Sao chép curl', icon: 'terminal', onClick: () => copy(curlOf(t), 'lệnh curl') }
-    ]} /></div><div className="panel-body">
-      <div className="payload-meta"><span>Input: {num(t.input_tokens)} token</span>{legendServices()}</div>
-      {request.body_note && <p className="muted small">Ghi chú: {request.body_note}</p>}{request.body_truncated && <p className="warn-text">Body dài, chỉ lưu phần đầu.</p>}
-      <div ref={bodyRef}>{view === 'default' && turns.length ? <>
-        {turns.some(turn => turn.role === 'system') && <details className="payload-section" open><summary>System prompt</summary><Conversation turns={turns.filter(turn => turn.role === 'system')} methods={t.methods} onPick={toEntity} /></details>}
-        <details className="payload-section" open><summary>Messages · {turns.filter(turn => turn.role !== 'system').length}</summary><Conversation turns={turns.filter(turn => turn.role !== 'system')} methods={t.methods} onPick={toEntity} /></details>
-        {toolsOf(t.body).length > 0 && <details className="payload-section"><summary>Tools · {toolsOf(t.body).length}</summary>{detailTools(t)}</details>}
-        {Object.keys(parameters).length > 0 && <details className="payload-section"><summary>Parameters</summary>{codeBlock(pretty(parameters), t.methods)}</details>}
-      </> : pre}</div>
-    </div></section>;
-  } else {
-    requestPanel = <section className={"panel"}><div className={"panel-head"}><h3>{"Request"}</h3></div><div className={"panel-body"}><p className={"muted"}>{request.body_note ? `Không lưu body (${request.body_note}).` : "Request không có body."}</p></div></section>;
-  }
-  const findings = t.findings || [];
-  const entities = <div className={"entities"} ref={entitiesRef}>{findings.map((f, i) => entityItem(f, t.body, toBody, hover, i))}</div>;
-  return <>{requestPanel}{maskingPanel(t, findings, entities)}</>;
+  const system = turns.filter(turn => turn.role === 'system');
+  const messages = turns.filter(turn => turn.role !== 'system');
+  const lastUser = messages.map(turn => turn.role).lastIndexOf('user');
+  const hidden = past || lastUser < 1 ? 0 : lastUser;  // các lượt trước lượt user cuối
+  const response = readResponse(t.response);
+  const state = responseState(t);
+  const note = request.body_note;
+  return <div className="chat">
+    <section className="chat-block" aria-label="Inputs">
+      <div className="chat-head"><h4>Inputs</h4><span className="token-badge">{tokenText(t.input_tokens)}</span></div>
+      {!hasBody ? <p className="muted">{note ? requestNote(note) : 'Request không có body.'}</p> : <>
+        {note === 'unsent' && <p className="warn-text">{requestNote(note)}</p>}
+        {note && note !== 'unsent' && <p className="muted small">Ghi chú: {requestNote(note)}</p>}
+        {request.body_truncated && <p className="warn-text">Body dài, chỉ lưu phần đầu.</p>}
+        {!turns.length ? <NumberedCode text={request.body} services={methods} onPick={onPick} label="body request" /> : <>
+          {hidden > 0 && <button type="button" className="link-btn chat-past" onClick={() => setPast(true)}>
+            <Icon name="up" size={16} /> Hiện các lượt trước ({num(hidden)})</button>}
+          {past && lastUser >= 1 && <button type="button" className="link-btn chat-past" onClick={() => setPast(false)}>
+            <Icon name="down" size={16} /> Ẩn các lượt trước</button>}
+          {system.length > 0 && <details className="chat-system"><summary>System prompt</summary>
+            {system.map((turn, i) => <TurnCard key={i} turn={turn} methods={methods} onPick={onPick} />)}</details>}
+          {messages.slice(hidden).map((turn, i) => <TurnCard key={i + hidden} turn={turn} methods={methods} onPick={onPick} />)}
+        </>}
+      </>}
+    </section>
+    <section className="chat-block" aria-label="Output">
+      <div className="chat-head"><h4>Output</h4><span className="token-badge">{tokenText(t.output_tokens)}</span></div>
+      {state ? <p className={t.action === 'rejected' ? 'block-text' : 'muted'}>{state}</p> : <>
+        {response.error && <p className="error" role="alert">Lỗi: {response.error}</p>}
+        {response.thinking && <details className="turn-part"><summary>Suy luận</summary><div className="turn-text">{response.thinking}</div></details>}
+        {response.answer && <TurnCard turn={{ role: 'assistant', parts: [{ kind: 'text', text: response.answer }] }} methods={methods} />}
+        {response.tools.map((call, i) => <div key={i} className="turn-part">
+          <div className="turn-note">Assistant dùng <code>{`ƒ ${call.name || '?'}`}</code></div>
+          <NumberedCode json text={call.args} label="tham số tool" /></div>)}
+        {!response.answer && !response.tools.length && !response.thinking && !response.error && <NumberedCode text={response.kind === 'sse' ? t.response.body : pretty(parseJson(t.response.body) ?? t.response.body)} label="response" />}
+      </>}
+    </section>
+  </div>;
 }
-export default function TraceView({
-  trace,
-  tab
-}) {
+
+function PrettyRequest({ t, methods, onPick }) {
+  const turns = conversationOf(t.body);
+  const system = turns.filter(turn => turn.role === 'system');
+  const messages = turns.filter(turn => turn.role !== 'system');
+  const tools = toolsOf(t.body);
+  const parameters = t.body && typeof t.body === 'object' && !Array.isArray(t.body)
+    ? Object.fromEntries(Object.entries(t.body).filter(([key]) => !['system', 'instructions', 'messages', 'input', 'tools'].includes(key))) : {};
+  if (!turns.length) return <NumberedCode json={t.body !== undefined} text={t.body === undefined ? t.request.body : pretty(t.body)}
+    services={methods} onPick={onPick} label="body request" />;
+  return <>
+    {system.length > 0 && <details className="payload-section" open><summary>System prompt</summary>
+      {system.map((turn, i) => <TurnCard key={i} turn={turn} methods={methods} onPick={onPick} />)}</details>}
+    {messages.map((turn, i) => <TurnCard key={i} turn={turn} methods={methods} onPick={onPick} />)}
+    {tools.length > 0 && <details className="payload-section"><summary>Tools · {tools.length}</summary>
+      {tools.map((tool, i) => <details key={i} className="tool"><summary><b>{tool.name}</b>{tool.type ? <span className="keys">{` (${tool.type})`}</span> : null}</summary>
+        {tool.description ? <p className="tool-desc">{highlighted(tool.description, methods)}</p> : null}
+        {tool.schema ? <NumberedCode json text={pretty(tool.schema)} label="schema tool" /> : <p className="muted">Không có schema.</p>}</details>)}</details>}
+    {Object.keys(parameters).length > 0 && <details className="payload-section"><summary>Parameters</summary>
+      <NumberedCode json text={pretty(parameters)} label="parameters" /></details>}
+  </>;
+}
+
+function PrettyResponse({ response, methods }) {
+  const read = readResponse(response);
+  return <>
+    {read.error && <p className="error" role="alert">Lỗi: {read.error}</p>}
+    {read.thinking && <details className="payload-section"><summary>Suy luận</summary><div className="turn-text">{highlighted(read.thinking, methods)}</div></details>}
+    {read.answer && <TurnCard turn={{ role: 'assistant', parts: [{ kind: 'text', text: read.answer }] }} methods={methods} />}
+    {read.tools.map((call, index) => <details key={index} className="payload-section tool-call" open>
+      <summary>Gọi tool: <code>{call.name || '?'}</code></summary><NumberedCode json text={call.args} services={methods} label="tham số tool" /></details>)}
+    {!read.answer && !read.tools.length && !read.thinking && !read.error &&
+      <NumberedCode json text={pretty(parseJson(response.body) ?? response.body)} services={methods} label="response" />}
+  </>;
+}
+
+export function ViewSwitch({ label, options, value, onChange }) {
+  return <div className="mini-toggle" role="group" aria-label={label}>
+    {options.map(mode => <button key={mode} type="button" aria-pressed={value === mode}
+      onClick={() => onChange(mode)}>{mode}</button>)}
+  </div>;
+}
+
+function PayloadSection({ title, count, controls, children }) {
+  const [open, setOpen] = useState(true);
+  return <section className="io-section" aria-label={title}>
+    <div className="io-head">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Icon name={open ? 'down' : 'next'} size={16} />{title}
+        {count != null && <span className="io-count">{count}</span>}
+      </button>
+      {controls}
+    </div>
+    {open && <div className="io-content">{children}</div>}
+  </section>;
+}
+
+// Giữ thứ tự và cả những header trùng tên.
+function HttpHeaders({ headers }) {
+  return <PayloadSection title="Headers" count={headers.length}>
+    {headers.length ? <table className="grid headers"><tbody>{headers.map(([name, value], i) =>
+      <tr key={i}><th scope="row" className="mono">{name}</th><td className="mono">{value}</td></tr>)}</tbody></table>
+      : <p className="muted">Không có header được ghi.</p>}
+  </PayloadSection>;
+}
+
+function HttpBody({ side, t, view, onChange, parsed, methods, onPick }) {
+  const request = side === 'request';
+  const message = t[side] || {};
+  const { body, body_note } = message;
+  const note = request ? requestNote(body_note) || (!body && 'Request không có body.') : responseState(t);
+  const truncated = request ? message.body_truncated : message.truncated;
+  const json = view === 'JSON';
+  const asText = json && parsed === undefined;
+  const controls = body && <ViewSwitch label="Cách xem Body" options={['Plain', 'JSON', 'Pretty']} value={view} onChange={onChange} />;
+  return <PayloadSection title="Body" controls={controls}>
+    {note && <p className={body_note === 'unsent' ? 'warn-text' : 'muted'}>{note}</p>}
+    {truncated && <p className="warn-text">Body dài, chỉ lưu phần đầu.</p>}
+    {body && asText && <p className="muted small">Không đọc được JSON. Body được giữ dưới dạng chuỗi.</p>}
+    {body && view !== 'Pretty' && <NumberedCode json={json} text={json ? JSON.stringify(asText ? body : parsed, null, 2) : body}
+      services={methods} onPick={request ? onPick : null} label={`body ${side}`} />}
+    {body && view === 'Pretty' && request && <PrettyRequest t={t} methods={methods} onPick={onPick} />}
+    {view === 'Pretty' && !request && !note && <PrettyResponse response={message} methods={methods} />}
+  </PayloadSection>;
+}
+
+export function HttpMessage({ side, t, view, onChange, methods, onPick }) {
   const copy = useCopy();
-  const views = {
-    summary: () => detailSummary(trace, copy),
-    request: () => <RequestView key={trace.id} t={trace} />,
-    response: () => <ResponseView key={trace.id} t={trace} />,
-    tools: () => detailTools(trace),
-    chat: () => detailChat(trace),
-    headers: () => detailHeaders(trace)
-  };
-  return <>{Children.toArray(views[tab]())}</>;
+  const request = side === 'request';
+  const label = request ? 'Request' : 'Response';
+  const message = request ? { method: t.method, url: t.path, ...t.request } : t.response;
+  const { headers = [], body, ...meta } = message || {};
+  const firstLine = request ? [meta.method, meta.url].filter(Boolean).join(' ') : meta.status_line || t.status;
+  const info = request ? [t.model, t.input_tokens != null && tokenText(t.input_tokens)]
+    : [meta.content_type, meta.size != null && `${num(meta.size)} byte`, t.output_tokens != null && tokenText(t.output_tokens)];
+  let parsed;
+  if (view === 'JSON' && body) {
+    if (meta.content_type?.startsWith('text/event-stream')) {
+      const events = parseSse(body);
+      if (events.length) parsed = events;
+    } else parsed = parseJson(body);
+  }
+
+  function copyMessage() {
+    if (view === 'JSON') return copy(pretty({ ...meta, headers, body: parsed === undefined ? body : parsed }), label);
+    const head = [firstLine, ...headers.map(([name, value]) => `${name}: ${value}`)].join('\n');
+    return copy(body == null ? head : `${head}\n\n${body}`, label);
+  }
+
+  return <section className="exchange" aria-label={label}>
+    {message && <div className="io-line">
+      <strong className="mono">{firstLine}</strong>
+      <span className="io-meta">{info.filter(Boolean).join(' · ')}</span>
+      <FixedButton className="ghost icon" aria-label={`Sao chép ${label}`} onClick={copyMessage}
+        title={`Sao chép toàn bộ ${label} (${view === 'JSON' ? 'JSON' : 'Plain'})`}><Icon name="copy" size={16} /></FixedButton>
+    </div>}
+    <HttpHeaders headers={headers} />
+    <HttpBody side={side} t={t} view={view} onChange={onChange} parsed={parsed} methods={methods} onPick={onPick} />
+  </section>;
 }
+
+export function AttributesView({ span }) {
+  if (!span) return <p className="muted">Chưa chọn span.</p>;
+  const attrs = Object.entries(span.attributes || {});
+  return <>
+    <h4>Span · {span.name}</h4>
+    {kv([['Trạng thái', statusText(span)], ['Bắt đầu', `+${duration(span.start_ms || 0)}`], ['Thời lượng', duration(span.duration_ms)],
+      ['Lỗi', span.error ? <span className="block-text">{span.error}</span> : undefined],
+      ...attrs.map(([key, value]) => [key, <span className="mono">{typeof value === 'string' ? value : pretty(value)}</span>])])}
+  </>;
+}
+
+// Events: SSE events của response (mỗi event thu gọn được) và lỗi của span.
+export function EventsView({ t, span }) {
+  const read = readResponse(t.response);
+  const events = read.kind === 'sse' ? read.events : [];
+  return <>
+    {span?.error && <p className="error" role="alert">{span.error}</p>}
+    {events.length ? <div className="events">{events.map((event, i) => <details key={i} className="event-item">
+      <summary className="mono">{`${i + 1}. ${event.event}`}</summary><NumberedCode json text={pretty(event.data)} label="event" /></details>)}</div>
+      : <p className="muted">Không có event.</p>}
+  </>;
+}
+
+// Tab Che dữ liệu: kết quả chung, từng nhãn (mở ra giá trị), Policy và Chi tiết.
+const FINDING_ACTIONS = { masked: ['Che', 'mask'], allowed: ['Cho qua', 'pass'], blocked: ['Chặn', 'block'] };
+const EXACT_MATCH = { dictionary: 'Khớp bản ghi trong từ điển (không có điểm)', regex: 'Khớp mẫu regex (không có điểm)' };
+const FINDING_SOURCES = { text: 'chữ của body', ocr: 'ảnh (OCR)', vlm: 'ảnh (VLM)' };
+
+// Một giá trị phát hiện: tiêu đề (nhãn, placeholder, phương pháp, điểm NER), mở ra xem rule, xử lý, vị trí.
+function entityItem(f, body, onPickBody, key) {
+  const [actionLabel, actionClass] = FINDING_ACTIONS[f.action] || [f.action, 'warn'];
+  const hasScore = f.score !== undefined && f.score !== null;
+  const ph = f.placeholder;
+  const service = f.service || f.method;
+  // Mark nằm trong <summary>: chặn sự kiện để bấm không đóng / mở chi tiết.
+  const pickBody = event => {
+    event.preventDefault();
+    event.stopPropagation();
+    onPickBody(ph);
+  };
+  const phMark = () => <mark className={`ph ph-${service} ph-link`} data-ph={ph} title="Bấm để xem trong body" tabIndex={0} role="button"
+    onClick={pickBody} onKeyDown={onActivateKey(pickBody)}>{ph}</mark>;
+  return <details key={key} className="entity" data-ph={ph || ''}>
+    <summary><span className="entity-label">{f.label}</span>{ph ? phMark() : <span className={`badge ${actionClass}`}>{actionLabel}</span>}{serviceChip(service)}
+      {hasScore ? <span className="score">{`Điểm: ${Number(f.score).toFixed(2)}`}</span> : null}{f.count > 1 ? <span className="keys">{`× ${num(f.count)}`}</span> : null}</summary>
+    {kv([['Nhãn', f.label], ['Placeholder', ph ? phMark() : '— (cho qua, giữ nguyên giá trị)'],
+      ['Service', <span>{serviceChip(service)}{f.rule && f.rule !== f.method ? [' ', <code key="rule">{f.rule}</code>] : null}</span>],
+      ['Tìm thấy ở', (f.sources || []).map(s => FINDING_SOURCES[s] || s).join(', ') || null],
+      ['Xử lý', <span className={`badge ${actionClass}`}>{actionLabel}</span>],
+      ['Độ tin cậy', hasScore ? <span className="score">{Number(f.score).toFixed(2)}</span> : EXACT_MATCH[f.method] || null],
+      ['Bản ghi', f.record ? <code>{f.record}</code> : undefined], ['Số lần', num(f.count)], ['Vị trí', positions(f, body)]])}
+  </details>;
+}
+
 function positions(f, body) {
   const fields = f.fields || [];
   if (!fields.length) return null;
-  return <div className={"positions"}>{fields.map((path, _index11) => {
-      const text = f.placeholder && body !== undefined ? fieldText(body, path) : undefined;
-      const ranges = [];
-      if (text !== undefined) {
-        for (let at = text.indexOf(f.placeholder); at >= 0 && ranges.length < 10; at = text.indexOf(f.placeholder, at + 1)) {
-          ranges.push(`ký tự ${num(at + 1)}–${num(at + f.placeholder.length)}`);
-        }
+  return <div className="positions">{fields.map((path, i) => {
+    const text = f.placeholder && body !== undefined ? fieldText(body, path) : undefined;
+    const ranges = [];
+    if (text !== undefined) {
+      for (let at = text.indexOf(f.placeholder); at >= 0 && ranges.length < 10; at = text.indexOf(f.placeholder, at + 1)) {
+        ranges.push(`ký tự ${num(at + 1)}–${num(at + f.placeholder.length)}`);
       }
-      return <div key={_index11}><code>{path}</code>{ranges.length ? ` · ${ranges.join(", ")}` : ""}</div>;
-    })}</div>;
+    }
+    return <div key={i}><code>{path}</code>{ranges.length ? ` · ${ranges.join(', ')}` : ''}</div>;
+  })}</div>;
+}
+
+// Kết quả chung của request: đã lọc / bị chặn / qua, kèm số lượng.
+// Một badge kết quả (kèm HTTP status), dòng số trung tính và "Chặn bởi" chỉ khi request bị chặn.
+export function ResultCard({ t }) {
+  const key = t.result || (t.action === 'rejected' ? 'blocked' : 'passed');
+  const item = RESULT[key] || { label: key, icon: '' };
+  const blocked = t.blocked || [];
+  return <div className="box result-card"><h4>Kết quả chung</h4>
+    <div className="chips"><span className={`badge r-${key}`}>{`${item.icon} ${item.label}${t.status != null ? ` · HTTP ${t.status}` : ''}`}</span></div>
+    <p className="result-counts">{`Đã che ${num(t.masked || 0)} · Cho qua ${num(t.allowed || 0)} · Chặn ${num(blocked.length)}`}</p>
+    {key === 'blocked' && t.blocked_by && <p className="result-by">Chặn bởi: <span className="block-text">{BLOCKED_BY[t.blocked_by] || t.blocked_by}</span></p>}
+  </div>;
+}
+
+// Chi tiết của trace: nhận dạng, token, thời gian, ứng dụng (IP chỉ admin).
+export function DetailsCard({ t, isAdmin }) {
+  const copy = useCopy();
+  const [host, path] = hostPath(t.path);
+  return <div className="box details-card"><h4>Chi tiết</h4>
+    {kv([
+      ['Trace ID', <span className="trace-id-line"><code>{t.id}</code>
+        <FixedButton className="ghost icon" aria-label="Sao chép Trace ID" title="Sao chép Trace ID" onClick={() => copy(t.id, 'Trace ID')}><Icon name="copy" size={16} /></FixedButton></span>],
+      ['Token', `vào ${num(t.input_tokens)} · ra ${num(t.output_tokens)}${t.cache_read_tokens != null ? ` · cache đọc ${num(t.cache_read_tokens)}` : ''}`],
+      ['Thời lượng', duration(t.duration_ms)],
+      ['HTTP', t.status != null ? `HTTP ${t.status}` : 'không có HTTP status'],
+      ['Thời điểm', localTime(t.ts)],
+      ['Ứng dụng', appName(t.client_app)],
+      ['IP máy', isAdmin ? (t.client_addr || null) : undefined],
+      ['Model', t.model || null],
+      ['Đích', `${t.method || ''} ${host}${path}`.trim()],
+    ])}
+  </div>;
+}
+
+function labelGroups(findings) {
+  const map = new Map();
+  for (const f of findings) {
+    if (!map.has(f.label)) map.set(f.label, { label: f.label, count: 0, services: new Set(), items: [] });
+    const group = map.get(f.label);
+    group.count += f.count || 0;
+    group.services.add(f.service || f.method);
+    group.items.push(f);
+  }
+  return [...map.values()];
+}
+
+export function MaskingColumn({ t, onJump, isAdmin }) {
+  const ref = useRef(null);
+  const findings = t.findings || [];
+  const spans = t.spans || [];
+  const maskSpan = spans.find(s => s.name === 'mask');
+  const parser = maskSpan?.attributes?.parser ?? null;
+  const pass = !maskSpan && !findings.length && passNote(t.request?.body_note);
+  const mode = maskSpan ? 'Che trước khi gửi provider' : t.action === 'rejected' ? 'Chặn, không gửi provider'
+    : pass ? 'Không quét (endpoint pass)' : 'Không che (cho qua)';
+  const total = findings.reduce((sum, f) => sum + (f.count || 0), 0);
+  const openAll = () => ref.current?.querySelectorAll('details').forEach(node => { node.open = true; });
+  return <section className="mask-col td-mask" aria-label="Che dữ liệu" ref={ref}>
+    <div className="td-col-head">
+      <h3>Che dữ liệu</h3>
+      <span className="badge mask">{num(total)}</span>
+      <span className="spacer" />
+      <button type="button" className="link-btn" onClick={openAll}>Mở tất cả</button>
+    </div>
+    <ResultCard t={t} />
+    {pass ? <p className="muted">Không quét: endpoint pass gửi nguyên văn và không lưu body, nên không có giá trị nào được che.</p>
+      : findings.length ? labelGroups(findings).map(group => <details key={group.label} className="label-group">
+        <summary><span className="entity-label">{group.label}</span>{[...group.services].map(s => serviceChip(s))}<span className="keys">{`× ${num(group.count)}`}</span></summary>
+        <div className="label-items">{group.items.map((f, i) => entityItem(f, t.body, onJump, i))}</div>
+      </details>) : <p className="muted">Không phát hiện giá trị nào.</p>}
+    <div className="box"><h4>Policy</h4>{kv([
+      ['Endpoint', t.endpoint ? <code>{t.endpoint}</code> : 'không khớp dòng nào'],
+      ['Rule', t.policy ? `r${t.policy.version}${t.policy.endpoints_revision != null ? ` · bảng endpoint lần ${t.policy.endpoints_revision}` : ''}` : (t.policy_version ? `r${t.policy_version}` : null)],
+      ['Parser', parser ? <code>{parser}</code> : null],
+      ['Chế độ', mode],
+      ['Chặn bởi', t.blocked_by ? <span className="block-text">{BLOCKED_BY[t.blocked_by] || t.blocked_by}</span> : undefined],
+      ['Tệp chưa quét', t.unscanned_files ? num(t.unscanned_files) : undefined],
+    ])}</div>
+    <DetailsCard t={t} isAdmin={isAdmin} />
+  </section>;
 }

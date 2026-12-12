@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { action, press } from './actions.js';
+import { action, fakeWrites, press } from './actions.js';
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => { window.cspViolations = []; document.addEventListener('securitypolicyviolation', (e) => window.cspViolations.push(e.violatedDirective)); });
@@ -13,19 +13,21 @@ async function login(page, role = 'admin') {
   await page.getByLabel('Tên đăng nhập').fill(role);
   await page.getByLabel('Mật khẩu').fill('test-password');
   await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Endpoint config' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Endpoint', exact: true, level: 2 })).toBeVisible();
 }
 async function nav(page, name) {
   const link = page.getByRole('navigation', { name: 'Điều hướng chính' }).getByRole('button', { name, exact: true });
   if (page.viewportSize().width < 900) await page.getByRole('button', { name: 'Mở điều hướng', exact: true }).click();
   await link.click();
 }
+// Chi tiết trace nằm trong Drawer trên mọi kích thước màn hình.
+const panel = (page) => page.getByRole('dialog', { name: 'Chi tiết trace', exact: true });
 async function choose(page, label, option) {
   await page.getByRole('combobox', { name: label, exact: true }).click();
   await page.getByRole('option', { name: option, exact: true }).click();
 }
 
-test('đăng nhập, sửa / lưu endpoint và kích thước nút ổn định', async ({ page }, testInfo) => {
+test('đăng nhập, sửa endpoint áp dụng ngay, tạo version và kích thước nút ổn định', async ({ page }, testInfo) => {
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto('/');
@@ -37,166 +39,301 @@ test('đăng nhập, sửa / lưu endpoint và kích thước nút ổn định'
   await loginButton.click();
   const during = await page.getByRole('button', { name: 'Đang đăng nhập…' }).boundingBox();
   expect(during.width).toBe(before.width); expect(during.height).toBe(before.height);
-  await expect(page.getByRole('heading', { name: 'Endpoint config' })).toBeVisible();
-  const hosts = page.getByRole('table', { name: 'Host được kiểm tra HTTPS' });
-  const endpoints = page.getByRole('table', { name: 'Quy tắc endpoint' });
+  await expect(page.getByRole('heading', { name: 'Endpoint', exact: true, level: 2 })).toBeVisible();
+  const hosts = page.getByRole('treegrid', { name: 'Endpoint', exact: true });
+  const endpoints = page.getByRole('treegrid', { name: 'Endpoint', exact: true });
   await hosts.getByText('api.example.test', { exact: true }).dblclick();
-  await endpoints.getByText('messages', { exact: true }).dblclick();
+  await endpoints.getByText('/v1/messages', { exact: true }).dblclick();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(hosts.getByRole('textbox')).toHaveCount(0);
   await expect(endpoints.getByRole('textbox')).toHaveCount(0);
-  await action(page, 'Thao tác host 1', 'Sửa host 1');
+  // Không còn Huỷ / Lưu: Áp dụng trong popup là ghi luôn.
+  const posts = await fakeWrites(page, '**/api/endpoints', 350);
+  await expect(page.getByRole('button', { name: /^(Huỷ|Lưu) bảng endpoint$/ })).toHaveCount(0);
+  await expect(page.getByLabel('Ghi chú thay đổi')).toHaveCount(0);
+  await expect(page.locator('#dirty')).toHaveCount(0);
+  await action(page, 'Thao tác endpoint 1', 'Sửa endpoint 1');
   const dialog = page.getByRole('dialog');
-  const host = dialog.getByRole('textbox', { name: 'Host', exact: true });
+  const host = dialog.getByRole('textbox', { name: 'Endpoint', exact: true });
   await host.fill('new.example.test');
   await expect(host).toBeFocused();
-  await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
+  const apply = dialog.getByRole('button', { name: 'Áp dụng', exact: true });
+  const size = await apply.boundingBox();
+  await apply.click();
+  const saving = await apply.boundingBox();
+  expect(saving.width).toBe(size.width); expect(saving.height).toBe(size.height);
+  await expect(page.getByRole('alert')).toContainText('Đã sửa endpoint new.example.test');
+  await expect(dialog).toHaveCount(0);
   await expect(endpoints).toContainText('new.example.test');
-  await expect(page.locator('#dirty')).toBeVisible();
-  await action(page, 'Thao tác bản nháp endpoint', 'Huỷ thay đổi');
-  await expect(hosts).toContainText('api.example.test');
-  await action(page, 'Thao tác endpoint 1', 'Sửa endpoint 1');
-  await choose(page, 'Hành động endpoint', 'Cho qua');
-  await expect(dialog.getByRole('combobox', { name: 'Parser endpoint', exact: true })).toBeDisabled();
-  await choose(page, 'Hành động endpoint', 'Che');
-  await expect(dialog.getByRole('combobox', { name: 'Parser endpoint', exact: true })).toBeEnabled();
+  expect(posts).toHaveLength(1);
+  expect(posts[0].endpoints.hosts[0].host).toBe('new.example.test');
+  expect(posts[0].endpoints.endpoints[0].host).toBe('new.example.test');  // sub-endpoint theo host mới
+  expect(posts[0].revision).toBe(1);
+  await action(page, 'Thao tác sub-endpoint 1', 'Sửa sub-endpoint 1');
+  await page.getByRole('combobox', { name: 'Hành động', exact: true }).click();
+  await expect(page.getByRole('option')).toHaveText(['Cho qua', 'Chặn', 'Che PII']);
+  await page.getByRole('option', { name: 'Chặn', exact: true }).click();
+  await choose(page, 'Hành động', 'Che PII');
+  // Che PII có ô chọn Parser; bảng cũ được chuyển: /v1/messages gán sẵn anthropic_messages.
+  await expect(dialog.getByRole('combobox', { name: 'Parser', exact: true })).toContainText('anthropic_messages');
   await dialog.getByLabel('Ghi chú', { exact: true }).fill('test React');
   await page.screenshot({ path: testInfo.outputPath('endpoint-editor.png'), animations: 'disabled' });
   await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
-  await page.route('**/api/endpoints', async (route) => {
-    if (route.request().method() === 'POST') await new Promise((resolve) => setTimeout(resolve, 350));
-    await route.continue();
-  });
-  const save = page.getByRole('button', { name: 'Thao tác bản nháp endpoint', exact: true });
-  const size = await save.boundingBox();
-  await action(page, 'Thao tác bản nháp endpoint', 'Lưu và kích hoạt');
-  const saving = await page.getByRole('button', { name: 'Thao tác bản nháp endpoint', exact: true }).boundingBox();
-  expect(saving.width).toBe(size.width); expect(saving.height).toBe(size.height);
-  await expect(page.locator('#dirty')).toBeHidden();
+  await expect(page.getByRole('alert')).toContainText('Đã sửa sub-endpoint');
+  expect(posts).toHaveLength(2);
+  expect(posts[1].revision).toBe(101);  // dùng lần sửa server vừa trả
+  expect(posts[1].endpoints.endpoints[0]).toMatchObject({ note: 'test React', action: 'mask', parsers: ['anthropic_messages'] });
+  expect(posts[1].endpoints.parsers.map(p => p.id)).toEqual(['openai_chat', 'openai_responses', 'anthropic_messages']);
   await page.locator('.table-scroll').evaluateAll((nodes) => nodes.forEach((node) => { node.scrollLeft = 0; }));
   await page.screenshot({ path: testInfo.outputPath('endpoints.png'), fullPage: true, animations: 'disabled' });
-  await expect(page.getByRole('alert')).toContainText('Đã tạo');
-  await page.getByLabel('URL thử').fill('https://api.example.test/v1/messages');
-  await page.getByRole('button', { name: 'Thử', exact: true }).click();
-  await expect(page.locator('.check-result')).toContainText('Che');
-  await nav(page, 'Version');
+  await expect(page.getByRole('heading', { name: 'Thử với bảng đang soạn' })).toHaveCount(0);
+  await expect(page.getByLabel('URL thử')).toHaveCount(0);
+  // Version tạo lúc nào cũng được, kể cả khi không có thay đổi.
+  await nav(page, 'PII');
+  await page.getByRole('tab', { name: 'Version', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Version policy' })).toBeVisible();
+  const panel = page.getByRole('region', { name: 'Tạo version', exact: true });
+  for (const note of ['chốt bản hiện tại', 'chốt lần nữa']) {
+    await panel.getByLabel('Ghi chú version', { exact: true }).fill(note);
+    await press(page, 'Tạo version');
+    await expect(page.getByRole('alert')).toContainText('Đã tạo v');
+    await expect(page.getByRole('table', { name: 'Version policy' }).locator('tbody tr').first()).toContainText(note);
+  }
+  await expect(page.getByRole('table', { name: 'Lịch sử version' }).locator('tbody tr').first()).toContainText('Tạo version');
+  await page.screenshot({ path: testInfo.outputPath('versions.png'), fullPage: true, animations: 'disabled' });
   expect(errors).toEqual([]);
   expect(await page.evaluate(() => window.cspViolations)).toEqual([]);
 });
 
-test('thêm, huỷ và xoá host / endpoint bằng nút', async ({ page }) => {
+test('một bảng: thêm, huỷ, xoá, đóng / mở endpoint và sub-endpoint', async ({ page }) => {
   await page.route('**/api/endpoints', async route => {
     const response = await route.fetch();
     const data = await response.json();
-    delete data.endpoints.hosts[0].unknown;
     delete data.endpoints.endpoints[0].method;
     await route.fulfill({ response, json: data });
   });
+  const posts = await fakeWrites(page, '**/api/endpoints');
   await login(page);
-  const hosts = page.getByRole('table', { name: 'Host được kiểm tra HTTPS' });
-  const endpoints = page.getByRole('table', { name: 'Quy tắc endpoint' });
+  await expect(page.getByRole('treegrid')).toHaveCount(1);  // Endpoint chỉ còn một bảng (treetable)
+  await expect(page.locator('#tab-endpoints').getByRole('table')).toHaveCount(1);  // bảng còn lại là card Parser
+  await expect(page.getByRole('table', { name: 'Parser', exact: true })).toBeVisible();
+  const table = page.getByRole('treegrid', { name: 'Endpoint', exact: true });
+  const rows = table.locator('tbody tr');
   const dialog = page.getByRole('dialog');
-  await expect(endpoints).toContainText('Mọi method');
-  await action(page, 'Thao tác endpoint 1', 'Sửa endpoint 1');
-  await expect(dialog.getByRole('combobox', { name: 'Method endpoint', exact: true })).toContainText('Mọi method');
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText('api.example.test');
+  await expect(rows.nth(0)).toContainText('Cho qua');  // version cũ có "unknown": block, không còn tác dụng
+  await expect(rows.nth(1)).toHaveClass(/ep-sub/);
+  // Dòng cha đậm màu hơn dòng sub-endpoint.
+  const bg = (row) => row.locator('td').first().evaluate(n => getComputedStyle(n).backgroundColor);
+  expect(await bg(rows.nth(0))).toBe('rgb(232, 238, 246)');
+  expect(await bg(rows.nth(0))).not.toBe(await bg(rows.nth(1)));
+  await expect(rows.nth(1).locator('.method-chip')).toHaveText('ALL');
+  await expect(table.getByText('Tắt', { exact: true })).toHaveCount(0);  // sub-endpoint không còn trạng thái
+  await expect(rows.nth(0).locator('.method-chip.m-all')).toHaveText('ALL');
+  await expect(table.getByRole('columnheader')).toHaveText(['Endpoint', 'Method', 'Hành động', 'Parser', 'Ghi chú', 'Thao tác']);
+  await action(page, 'Thao tác sub-endpoint 1', 'Sửa sub-endpoint 1');
+  await expect(dialog.getByRole('combobox', { name: 'Method', exact: true })).toContainText('ALL');
   await dialog.getByRole('button', { name: 'Huỷ', exact: true }).click();
-  await action(page, 'Thao tác host 1', 'Sửa host 1');
-  await expect(dialog.getByRole('combobox', { name: 'Request có body không khớp endpoint', exact: true })).toContainText('Chặn');
-  await dialog.getByRole('button', { name: 'Huỷ', exact: true }).click();
-  await press(page, 'Thêm host');
-  await dialog.getByRole('textbox', { name: 'Host', exact: true }).fill('cancel.example.test');
-  await dialog.getByRole('button', { name: 'Huỷ', exact: true }).click();
-  await expect(hosts.locator('tbody tr')).toHaveCount(1);
-  await expect(page.locator('#dirty')).toBeHidden();
-  await press(page, 'Thêm host');
-  await dialog.getByRole('textbox', { name: 'Host', exact: true }).fill('NEW.example.test');
-  await choose(page, 'Request có body không khớp endpoint', 'Cho qua');
-  await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
-  await expect(hosts.locator('tbody tr').nth(1)).toContainText('new.example.test');
-  await expect(hosts.locator('tbody tr').nth(1)).toContainText('Cho qua');
   await press(page, 'Thêm endpoint');
-  await dialog.getByRole('textbox', { name: 'ID endpoint', exact: true }).fill('new-endpoint');
-  await choose(page, 'Host endpoint', 'new.example.test');
-  await dialog.getByRole('textbox', { name: 'Path (regex)', exact: true }).fill('/new');
-  await dialog.getByLabel('Bật endpoint', { exact: true }).uncheck();
+  await dialog.getByRole('textbox', { name: 'Endpoint', exact: true }).fill('cancel.example.test');
+  await dialog.getByRole('button', { name: 'Huỷ', exact: true }).click();
+  await expect(rows).toHaveCount(2);
+  expect(posts).toHaveLength(0);  // Huỷ trong popup không gửi gì
+  // Endpoint cha chặn, sub-endpoint cho qua.
+  await press(page, 'Thêm endpoint');
+  await dialog.getByRole('textbox', { name: 'Endpoint', exact: true }).fill('NEW.example.test');
+  await expect(dialog.getByRole('combobox', { name: 'Hành động', exact: true })).toContainText('Cho qua');
+  await expect(dialog.getByRole('combobox', { name: 'Method', exact: true })).toContainText('ALL');
+  await expect(dialog.getByRole('combobox', { name: 'Method', exact: true })).toHaveAttribute('aria-disabled', 'true');
+  await expect(dialog.getByRole('textbox')).toHaveCount(2);  // Endpoint, Ghi chú
+  await choose(page, 'Hành động', 'Chặn');
   await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
-  await expect(endpoints.locator('tbody tr').nth(1)).toContainText('new-endpoint');
-  await expect(endpoints.locator('tbody tr').nth(1).locator('.badge.off')).toHaveText('Tắt');
-  await action(page, 'Thao tác endpoint 2', 'Sửa endpoint 2');
-  await dialog.getByRole('textbox', { name: 'ID endpoint', exact: true }).fill('cancelled-edit');
+  await expect(rows.nth(2)).toContainText('new.example.test');
+  await expect(rows.nth(2)).toContainText('Chặn');
+  await action(page, 'Thao tác endpoint 2', 'Thêm sub-endpoint cho endpoint 2');
+  // Popup có đúng các trường như cột của bảng: Endpoint (path), Method, Hành động, Ghi chú.
+  await expect(dialog.getByRole('textbox')).toHaveCount(2);
+  await expect(dialog.getByRole('textbox', { name: 'Ghi chú', exact: true })).toBeVisible();
+  await expect(dialog.getByRole('combobox')).toHaveCount(2);
+  for (const name of ['Method', 'Hành động']) await expect(dialog.getByRole('combobox', { name, exact: true })).toBeVisible();
+  await dialog.getByRole('textbox', { name: 'Path', exact: true }).fill('/open/.*');
+  await choose(page, 'Hành động', 'Cho qua');
+  await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(3)).toHaveClass(/ep-sub/);
+  await expect(rows.nth(3)).toContainText('/open/.*');
+  await expect(rows.nth(3).locator('.method-chip.m-post')).toHaveText('POST');  // mỗi method một màu riêng
+  expect(await rows.nth(3).locator('.method-chip').evaluate(n => getComputedStyle(n).backgroundColor))
+    .not.toBe(await rows.nth(0).locator('.method-chip').evaluate(n => getComputedStyle(n).backgroundColor));
+  await expect(rows.nth(2)).not.toContainText('sub-endpoint');  // không ghi số sub-endpoint
+  await expect(rows.nth(1).locator('td').nth(3)).toHaveText('anthropic_messages');  // parser ở cột riêng
+  await expect(rows.nth(1).locator('td').nth(2)).toHaveText('Che PII');
+  await expect(rows.nth(3).locator('td').nth(3)).toHaveText('');  // Cho qua: không có parser
+  // Đóng / mở endpoint cha: sub-endpoint ẩn rồi hiện lại, nút giữ nguyên kích thước.
+  const toggle = table.getByRole('button', { name: 'Mở / đóng sub-endpoint của new.example.test', exact: true });
+  const size = await toggle.boundingBox();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(rows.nth(2)).toHaveAttribute('aria-level', '1');
+  await expect(rows.nth(3)).toHaveAttribute('aria-level', '2');
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(rows.nth(2)).toHaveAttribute('aria-expanded', 'false');
+  await expect(rows).toHaveCount(3);
+  await expect(table).not.toContainText('/open/.*');
+  expect(await toggle.boundingBox()).toEqual(size);
+  await table.getByRole('button', { name: 'Mở / đóng sub-endpoint của api.example.test', exact: true }).click();
+  await expect(rows).toHaveCount(2);
+  await table.getByRole('button', { name: 'Mở / đóng sub-endpoint của api.example.test', exact: true }).click();
+  await toggle.click();
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(3)).toContainText('/open/.*');
+  await action(page, 'Thao tác sub-endpoint 2', 'Sửa sub-endpoint 2');
+  await dialog.getByRole('textbox', { name: 'Path', exact: true }).fill('/cancelled-edit');
   await page.keyboard.press('Escape');
-  await expect(endpoints.locator('tbody tr').nth(1)).toContainText('new-endpoint');
+  await expect(rows.nth(3)).toContainText('/open/.*');
+  await action(page, 'Thao tác sub-endpoint 2', 'Sửa sub-endpoint 2');
+  await expect(dialog.getByRole('checkbox')).toHaveCount(0);  // popup không còn trường trạng thái
+  await expect(dialog.getByRole('textbox', { name: 'Path (regex)', exact: true })).toHaveCount(0);
+  await dialog.getByRole('button', { name: 'Huỷ', exact: true }).click();
+  await toggle.click();
+  await action(page, 'Thao tác endpoint 2', 'Thêm sub-endpoint cho endpoint 2');
+  await dialog.getByRole('textbox', { name: 'Path', exact: true }).fill('/second');
+  await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');  // tự mở để thấy dòng mới
+  await expect(rows).toHaveCount(5);
+  page.once('dialog', d => d.accept());
+  await action(page, 'Thao tác sub-endpoint 3', 'Xoá sub-endpoint 3');
+  await expect(rows).toHaveCount(4);
   page.once('dialog', d => d.dismiss());
-  await action(page, 'Thao tác host 2', 'Xoá host 2');
-  await expect(hosts.locator('tbody tr')).toHaveCount(2);
+  await action(page, 'Thao tác endpoint 2', 'Xoá endpoint 2');
+  await expect(rows).toHaveCount(4);
   page.once('dialog', async d => {
-    expect(d.message()).toContain('1 endpoint');
+    expect(d.message()).toContain('1 sub-endpoint');
     await d.accept();
   });
-  await action(page, 'Thao tác host 2', 'Xoá host 2');
-  await expect(hosts.locator('tbody tr')).toHaveCount(1);
-  await expect(endpoints.locator('tbody tr')).toHaveCount(1);
+  await action(page, 'Thao tác endpoint 2', 'Xoá endpoint 2');
+  await expect(rows).toHaveCount(2);
   page.once('dialog', d => d.dismiss());
-  await action(page, 'Thao tác endpoint 1', 'Xoá endpoint 1');
-  await expect(endpoints).toContainText('messages');
+  await action(page, 'Thao tác sub-endpoint 1', 'Xoá sub-endpoint 1');
+  await expect(table).toContainText('messages');
+  page.once('dialog', d => d.accept());
+  await action(page, 'Thao tác sub-endpoint 1', 'Xoá sub-endpoint 1');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText('api.example.test');
   page.once('dialog', d => d.accept());
   await action(page, 'Thao tác endpoint 1', 'Xoá endpoint 1');
-  await expect(endpoints).toContainText('Chưa có quy tắc endpoint');
-  page.once('dialog', d => d.accept());
-  await action(page, 'Thao tác host 1', 'Xoá host 1');
-  await expect(page.getByRole('button', { name: 'Thêm endpoint', exact: true })).toBeDisabled();
-  await action(page, 'Thao tác bản nháp endpoint', 'Huỷ thay đổi');
-  await expect(hosts).toContainText('api.example.test');
-  await expect(endpoints).toContainText('messages');
+  await expect(table).toContainText('Chưa có endpoint');
+  // Mỗi Áp dụng / Xoá (đã xác nhận) là một lần ghi; Huỷ / Esc / bỏ xác nhận không gửi gì.
+  expect(posts).toHaveLength(7);
+  expect(posts.at(-1).endpoints).toMatchObject({ hosts: [], endpoints: [] });  // parser giữ nguyên
+  expect(posts.map(post => post.revision)).toEqual([1, 101, 102, 103, 104, 105, 106]);
 });
 
-test('API History tạo đúng bản nháp khi chưa từng mở Endpoint config', async ({ page }) => {
-  await page.route('**/api/seen', (route) => route.fulfill({ json: { rows: [{ host: 'api.example.test', method: 'POST', path: '/new/{id}', suggest_path: '/new/[^/]+', count: 1, blocked: 1, last_status: 403, now: { decision: 'unknown-block', label: 'Chưa cấu hình' }, body_keys: ['messages'] }] } }));
+test('sub-endpoint đã tắt bị bỏ ở lần sửa tiếp theo và báo cho admin', async ({ page }) => {
+  await page.route('**/api/endpoints', async route => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch();
+    const data = await response.json();
+    data.endpoints.endpoints.push({ id: 'old-off', host: 'api.example.test', method: 'GET', path: '/old', action: 'block', enabled: false });
+    await route.fulfill({ response, json: data });
+  });
+  await login(page);
+  await expect(page.getByRole('alert')).toContainText('1 sub-endpoint đã tắt');
+  const table = page.getByRole('treegrid', { name: 'Endpoint', exact: true });
+  await expect(table).not.toContainText('old-off');
+  await expect(table.locator('tbody tr')).toHaveCount(2);
+  await expect(page.locator('#dirty')).toHaveCount(0);
+});
+
+test('link #seen cũ mở Endpoint › Đã gặp, thêm API mở sẵn popup Chặn ở Cấu hình', async ({ page }) => {
+  await page.route('**/api/seen', (route) => route.fulfill({ json: { rows: [{ host: 'api.example.test', method: 'POST', path: '/new/{id}', suggest_path: '/new/[^/]+', count: 1, blocked: 0, last_status: 200, now: { decision: 'default', endpoint: null, label: 'Cho qua (mặc định, không quét)' }, body_keys: ['messages'] }] } }));
   await page.goto('/#seen');
   await page.getByLabel('Tên đăng nhập').fill('admin');
   await page.getByLabel('Mật khẩu').fill('test-password');
   await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'API History', exact: true })).toBeVisible();
-  await expect(page.getByRole('navigation', { name: 'Điều hướng chính' }).getByRole('button', { name: 'API History', exact: true })).toHaveAttribute('aria-current', 'page');
-  await press(page, 'Cấu hình API 1');
-  await expect(page.getByRole('table', { name: 'Quy tắc endpoint' })).toContainText('/new/[^/]+');
-  await expect(page.locator('#dirty')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Endpoint', exact: true, level: 2 })).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Đã gặp', exact: true })).toHaveAttribute('aria-selected', 'true');
+  const navigation = page.getByRole('navigation', { name: 'Điều hướng chính' });
+  await expect(navigation.getByRole('button', { name: 'Endpoint', exact: true })).toHaveAttribute('aria-current', 'page');
+  await expect(navigation.getByRole('button', { name: 'API History', exact: true })).toHaveCount(0);
+  await expect(page).toHaveURL(/#endpoints\/seen$/);
+  await page.getByRole('tab', { name: 'Cấu hình', exact: true }).click();
+  await expect(page).toHaveURL(/#endpoints$/);
+  const posts = await fakeWrites(page, '**/api/endpoints');
+  await page.getByRole('tab', { name: 'Đã gặp', exact: true }).click();
+  await press(page, 'Thêm API 1 vào bảng Endpoint');
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('textbox', { name: 'Path', exact: true })).toHaveValue('/new/[^/]+');
+  await expect(dialog.getByRole('combobox', { name: 'Hành động', exact: true })).toContainText('Chặn');
+  expect(posts).toHaveLength(0);  // chưa ghi cho tới khi bấm Áp dụng
+  await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
+  const endpoints = page.getByRole('treegrid', { name: 'Endpoint', exact: true });
+  await expect(endpoints).toContainText('/new/[^/]+');
+  await expect(endpoints.locator('tbody tr').last()).toContainText('Chặn');
+  expect(posts).toHaveLength(1);
 });
 
-test('API History lọc tất cả hoặc chỉ API chưa có trong Endpoint config', async ({ page }) => {
+test('Endpoint › Đã gặp lọc tất cả hoặc chỉ API chưa có trong bảng Endpoint', async ({ page }) => {
   await page.route('**/api/seen', (route) => route.fulfill({ json: { rows: [
     { host: 'api.example.test', method: 'POST', path: '/v1/messages', suggest_path: '/v1/messages', count: 2, blocked: 0, last_status: 200, now: { decision: 'mask', endpoint: 'messages', label: 'Che' }, body_keys: ['messages'] },
     { host: 'api.example.test', method: 'GET', path: '/v1/models', suggest_path: '/v1/models', count: 1, blocked: 0, last_status: 200, now: { decision: 'nobody', endpoint: null, label: 'Cho qua (không có body)' }, body_keys: [] },
-    { host: 'api.example.test', method: 'POST', path: '/new', suggest_path: '/new', count: 1, blocked: 1, last_status: 403, now: { decision: 'unknown-block', endpoint: null, label: 'Chưa cấu hình' }, body_keys: ['x'] }
+    { host: 'api.example.test', method: 'POST', path: '/new', suggest_path: '/new', count: 1, blocked: 1, last_status: 403, now: { decision: 'default', endpoint: null, label: 'Cho qua (mặc định, không quét)' }, body_keys: ['x'] }
   ] } }));
   await login(page);
-  await nav(page, 'API History');
-  const rows = page.getByRole('table', { name: 'API History', exact: true }).locator('tbody tr');
-  await expect(page.getByRole('combobox', { name: 'Lọc API History', exact: true })).toContainText('Chưa có trong Endpoint config');
+  await page.getByRole('tab', { name: 'Đã gặp', exact: true }).click();
+  const rows = page.getByRole('table', { name: 'Endpoint đã gặp', exact: true }).locator('tbody tr');
+  await expect(page.getByRole('combobox', { name: 'Lọc endpoint', exact: true })).toContainText('Chưa có trong bảng Endpoint');
   await expect(rows).toHaveCount(2);
   await expect(rows.first()).toContainText('/v1/models');
   await expect(rows.last()).toContainText('/new');
-  await choose(page, 'Lọc API History', 'Tất cả endpoint');
+  await expect(rows.last()).toHaveClass(/needs/);  // cho qua mà không quét
+  await choose(page, 'Lọc endpoint', 'Tất cả endpoint');
   await expect(rows).toHaveCount(3);
   await expect(rows.first()).toContainText('/v1/messages');
 });
 
+test('Endpoint › Đã gặp liệt kê traffic không giải mã và thêm host vào bảng Endpoint', async ({ page }) => {
+  const at = '2026-12-11T00:00:00+00:00';
+  await page.route('**/api/seen', (route) => route.fulfill({ json: { rows: [], hosts: [
+    { kind: 'tunnel', host: 'gemini.example.test', port: 443, method: '', path: '', client_addr: '192.168.64.4', client_app: 'browser', count: 3, first_seen: at, last_seen: at },
+    { kind: 'http', host: 'plain.example.test', port: 80, method: 'GET', path: '/u/{id}', client_addr: '192.168.64.4', client_app: 'curl', count: 1, first_seen: at, last_seen: at }
+  ] } }));
+  await login(page);
+  await page.getByRole('tab', { name: 'Đã gặp', exact: true }).click();
+  const table = page.getByRole('table', { name: 'Traffic không giải mã', exact: true });
+  const rows = table.locator('tbody tr');
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toContainText('HTTPS (tunnel)');
+  await expect(rows.first()).toContainText('192.168.64.4');
+  await expect(rows.last()).toContainText('/u/{id}');
+  await choose(page, 'Lọc loại traffic', 'HTTP');
+  await expect(rows).toHaveCount(1);
+  await choose(page, 'Lọc loại traffic', 'Mọi loại');
+  const posts = await fakeWrites(page, '**/api/endpoints');
+  await press(page, 'Thêm host gemini.example.test');
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('textbox', { name: 'Endpoint', exact: true })).toHaveValue('gemini.example.test');
+  await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
+  await expect(page.getByRole('treegrid', { name: 'Endpoint', exact: true })).toContainText('gemini.example.test');
+  expect(posts.map(post => post.endpoints.hosts.at(-1).host)).toEqual(['gemini.example.test']);
+});
+
 test('dropdown thao tác hỗ trợ bàn phím, đóng ngoài menu, chỉ có sửa / xoá', async ({ page }, testInfo) => {
   await login(page);
-  const row = page.locator('table.endpoint-grid tbody tr').first();
+  const row = page.locator('table.endpoint-grid tbody tr.ep-sub').first();
   await expect(row.getByRole('button')).toHaveCount(1);
-  const trigger = row.getByRole('button', { name: 'Thao tác endpoint 1', exact: true, includeHidden: true });
+  const trigger = row.getByRole('button', { name: 'Thao tác sub-endpoint 1', exact: true, includeHidden: true });
   await expect(trigger).toHaveAttribute('aria-expanded', 'false');
   await trigger.focus();
   await page.keyboard.press('Enter');
-  const menu = page.getByRole('menu', { name: 'Thao tác endpoint 1', exact: true });
+  const menu = page.getByRole('menu', { name: 'Thao tác sub-endpoint 1', exact: true });
   await expect(menu).toBeVisible();
   await expect(trigger).toHaveAttribute('aria-expanded', 'true');
-  await expect(menu.getByRole('menuitem', { name: 'Sửa endpoint 1', exact: true })).toBeFocused();
+  await expect(menu.getByRole('menuitem', { name: 'Sửa sub-endpoint 1', exact: true })).toBeFocused();
   await expect(menu.getByRole('menuitem')).toHaveCount(2);
   await page.keyboard.press('ArrowDown');
-  await expect(menu.getByRole('menuitem', { name: 'Xoá endpoint 1', exact: true })).toBeFocused();
+  await expect(menu.getByRole('menuitem', { name: 'Xoá sub-endpoint 1', exact: true })).toBeFocused();
   await page.screenshot({ path: testInfo.outputPath('actions-desktop.png'), animations: 'disabled' });
   await page.keyboard.press('Escape');
   await expect(menu).toHaveCount(0);
@@ -211,13 +348,14 @@ test('dropdown thao tác hỗ trợ bàn phím, đóng ngoài menu, chỉ có s�
   expect(await menu.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath('actions-mobile.png'), animations: 'disabled' });
   await page.keyboard.press('Escape');
-  await action(page, 'Thao tác endpoint 1', 'Sửa endpoint 1');
-  await expect(page.getByRole('dialog').getByRole('textbox', { name: 'ID endpoint', exact: true })).toBeFocused();
+  await action(page, 'Thao tác sub-endpoint 1', 'Sửa sub-endpoint 1');
+  await expect(page.getByRole('dialog').getByRole('textbox', { name: 'Path', exact: true })).toBeFocused();
 });
 
 test('dropdown version và trace giữ kích hoạt, xuất file và quyền truy cập', async ({ page }) => {
   await login(page);
-  await nav(page, 'Version');
+  await nav(page, 'PII');
+  await page.getByRole('tab', { name: 'Version', exact: true }).click();
   page.once('dialog', dialog => dialog.dismiss());
   await press(page, 'Kích hoạt version 2');
   await expect(page.getByRole('button', { name: 'Kích hoạt version 2', exact: true })).toBeVisible();
@@ -226,88 +364,280 @@ test('dropdown version và trace giữ kích hoạt, xuất file và quyền tru
   await expect(page.getByRole('alert')).toContainText('Đã kích hoạt v2');
   await nav(page, 'Traces');
   const exported = page.waitForEvent('download');
-  await action(page, 'Thao tác traces', 'Xuất JSONL');
+  await press(page, 'Xuất trace JSONL');
   expect((await exported).suggestedFilename()).toMatch(/\.jsonl$/);
-  await page.locator('#tab-traces tbody tr').first().click();
+  await page.locator('#tab-traces tbody tr.r-row-filtered').first().click();
   const detail = page.waitForEvent('download');
-  await action(page, 'Thao tác chi tiết trace', 'Tải trace JSON');
+  await page.getByRole('button', { name: 'Thao tác với trace', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Tải trace JSON', exact: true }).click();
   expect((await detail).suggestedFilename()).toMatch(/^trace-.*\.json$/);
-  await expect(page.getByRole('dialog')).toBeVisible();
+  await expect(panel(page)).toBeVisible();
 });
 
-test('Traces, Drawer, Monitoring, logout và quyền viewer', async ({ page }, testInfo) => {
+test('Traces, panel chi tiết 2 cột, Monitoring, logout và quyền viewer', async ({ page }, testInfo) => {
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await login(page);
   await nav(page, 'Traces');
-  const row = page.locator('#tab-traces tbody tr').first();
+  const row = page.locator('#tab-traces tbody tr.r-row-filtered').first();
   await expect(row).toBeVisible();
+  await expect(page.locator('#tab-traces thead th')).toHaveText(['Đích', 'Kết quả', 'Trace ID', 'Input', 'Thời điểm', 'Loại', 'Token', 'Thời lượng']);
+  await expect(page.locator('#tab-traces tbody tr.r-row-filtered').first().locator('.c-id')).toHaveText(/^\.\.[0-9a-f]{6}$/);
+  // Nút nhãn không bị cắt "…" trong khung cố định (trước khi panel phủ danh sách).
+  const fits = (locator) => locator.evaluate((node) => node.scrollWidth <= node.clientWidth);
+  const exportLabel = page.getByRole('button', { name: 'Xuất trace JSONL', exact: true }).locator('.button-label');
+  await expect(exportLabel).toHaveText('Xuất JSONL');
+  expect(await fits(exportLabel)).toBe(true);
   await row.click();
-  const drawer = page.getByRole('dialog');
+  const drawer = panel(page);
   await expect(drawer).toBeVisible();
-  await expect(drawer.locator('.drawer-body')).toContainText('Các bước xử lý');
-  await drawer.getByRole('tab', { name: 'Request', exact: true }).click();
-  await expect(drawer.locator('.turn-text').first()).toContainText('<img src=x onerror=alert(1)>');
+  await expect(drawer.locator('.td-cols > *')).toHaveCount(2);
+  await expect(drawer.getByRole('tab', { name: 'Request' })).toHaveAttribute('aria-selected', 'true');
+  await expect(drawer.getByRole('region', { name: 'Spans', exact: true })).toBeVisible();
+  const center = drawer.getByRole('region', { name: 'Chi tiết span', exact: true });
+  await expect(center.getByRole('tab')).toHaveText(['Request', 'Response', 'Attributes', 'Events', 'Chat', 'Che dữ liệu', 'Tóm tắt']);
+  await expect(center.locator('.turn-text').first()).toContainText('<img src=x onerror=alert(1)>');
   await expect(drawer.locator('img')).toHaveCount(0);
-  await drawer.getByRole('button', { name: 'Thô', exact: true }).click();
-  await expect(drawer.getByRole('button', { name: 'Thô', exact: true })).toHaveAttribute('aria-pressed', 'true');
-  await drawer.locator('pre mark').first().click();
-  await expect(drawer.locator('.entity').first()).toHaveAttribute('open', '');
+  // Bấm placeholder mở đúng phát hiện trong tab Che dữ liệu, bấm lần nữa quay về nội dung.
+  await center.locator('.turn-text mark').first().click();
+  const masking = drawer.getByRole('region', { name: 'Che dữ liệu', exact: true });
+  await expect(masking.locator('.entity').first()).toHaveAttribute('open', '');
+  await masking.locator('.entity mark').first().click();
+  await expect(center.locator('mark.ph.pulse').first()).toBeVisible();
+  const request = center.getByRole('region', { name: 'Request', exact: true });
+  await center.getByRole('button', { name: 'JSON', exact: true }).click();
+  await expect(request.locator('pre').first()).toContainText('messages');
+  await center.getByRole('button', { name: 'Pretty', exact: true }).click();
   await page.screenshot({ path: testInfo.outputPath('trace-request.png'), animations: 'disabled' });
-  for (const tab of ['Phản hồi', 'Tool', 'Hội thoại', 'Header']) {
-    await drawer.getByRole('tab', { name: tab, exact: true }).click();
-    await expect(drawer.locator('.drawer-body')).not.toBeEmpty();
-  }
+  await drawer.getByRole('tab', { name: 'Che dữ liệu' }).click();
+  await expect(masking).toContainText('Kết quả chung');
+  await drawer.getByRole('tab', { name: 'Tóm tắt', exact: true }).click();
+  await expect(drawer.locator('.td-summary')).toContainText('Kết quả chung');
+  await drawer.getByRole('tab', { name: 'Request' }).click();
   await drawer.getByRole('button', { name: 'Đóng', exact: true }).click();
   await expect(drawer).toHaveCount(0);
   await row.click();
-  await expect(page.getByRole('dialog')).toBeVisible();
+  await expect(panel(page)).toBeVisible();
   await page.keyboard.press('Escape');
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(panel(page)).toHaveCount(0);
   await expect(row).toBeFocused();
   await nav(page, 'Monitoring');
   await expect(page.locator('#monitor-panel .kpis')).toBeVisible();
   await expect(page.locator('#monitor-panel svg').first()).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('monitoring.png'), fullPage: true, animations: 'disabled' });
   const monitoring = page.locator('#tab-monitoring');
-  for (const tab of ['Version', 'Hiệu năng', 'Luồng', 'Phát hiện']) {
-    await monitoring.getByRole('tab', { name: tab, exact: true }).click();
-    await expect(page.locator('#monitor-panel')).not.toBeEmpty();
-  }
-  await monitoring.getByRole('tab', { name: 'Version', exact: true }).click();
-  await page.getByLabel('Chọn version 1 để so sánh').check();
-  await page.getByLabel('Chọn version 2 để so sánh').check();
-  await page.getByRole('button', { name: 'So sánh', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'So sánh số liệu' })).toBeVisible();
+  await expect(monitoring.getByRole('tab')).toHaveText(['Tổng quan', 'Dịch vụ']);
+  await monitoring.getByRole('tab', { name: 'Dịch vụ', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Service Proxy' })).toBeVisible();
   await monitoring.getByRole('tab', { name: 'Tổng quan', exact: true }).click();
-  await page.locator('#monitor-panel button.kpi').first().click();
+  await page.locator('#monitor-panel button.kpi', { hasText: 'Đã che rồi gửi' }).click();
   await expect(page.locator('#tab-traces')).toBeVisible();
   await page.getByRole('button', { name: 'Đăng xuất', exact: true }).click();
   await page.getByLabel('Tên đăng nhập').fill('viewer');
   await page.getByLabel('Mật khẩu').fill('test-password');
   await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Thao tác bản nháp endpoint', exact: true })).toHaveCount(0);
-  await expect(page.locator('#tab-endpoints').getByRole('button', { name: /^(Thao tác|Thêm|Sửa|Xoá)/ })).toHaveCount(0);
-  await expect(page.getByRole('table', { name: 'Quy tắc endpoint' }).getByRole('textbox')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Thêm endpoint', exact: true })).toHaveCount(0);
+  await expect(page.locator('#tab-endpoints').getByRole('button', { name: /^(Thao tác|Thêm|Sửa|Xoá|Huỷ|Lưu)/ })).toHaveCount(0);
+  await expect(page.getByRole('treegrid', { name: 'Endpoint', exact: true }).getByRole('textbox')).toHaveCount(0);
   await nav(page, 'Traces');
   await expect(page.locator('#tab-traces tbody tr').first()).toBeVisible();
+  await expect(page.locator('#tab-traces thead th', { hasText: 'Input' })).toHaveCount(0);  // viewer không có cột Input
   await expect(page.getByRole('button', { name: 'Tải lại', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: /Thao tác traces|Xuất JSONL/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Xuất trace JSONL', exact: true })).toHaveCount(0);
   await expect(page.getByText('10.9.8.7', { exact: true })).toHaveCount(0);
-  await page.locator('#tab-traces tbody tr').first().click();
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.locator('#tab-traces tbody tr.r-row-filtered').first().click();  // viewer: chỉ danh sách
+  await expect(panel(page)).toHaveCount(0);
+  await nav(page, 'Monitoring');  // viewer xem được Dịch vụ nhưng không có nút restart
+  await page.locator('#tab-monitoring').getByRole('tab', { name: 'Dịch vụ', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Service Proxy' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Restart /i })).toHaveCount(0);
   expect(errors).toEqual([]);
+});
+
+test('Monitoring: hai tab, hash cũ về Tổng quan, 5 KPI, vạch kích hoạt và bảng theo bản sửa', async ({ page }, testInfo) => {
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await login(page);
+  await nav(page, 'Monitoring');
+  const monitoring = page.locator('#tab-monitoring');
+  await expect(monitoring.getByRole('tab')).toHaveText(['Tổng quan', 'Dịch vụ']);
+  await expect(page.getByRole('combobox', { name: 'Khoảng thời gian', exact: true })).toContainText('7 ngày');
+  await expect(page.locator('#monitor-panel .kpi')).toHaveCount(5);
+  await expect(page.locator('#monitor-panel .kpi-label')).toHaveText(['Request đã ghi nhận', 'Đã che rồi gửi', 'Bị chặn', 'Lỗi / huỷ', 'p95 tổng']);
+  // Hai biểu đồ thời gian (kết quả, p95) đều có vạch "r2" của lần kích hoạt trong fixture; biểu đồ chặn là thanh ngang.
+  await expect(page.locator('#monitor-panel svg.plot').filter({ has: page.locator('.vmark-label', { hasText: 'r2' }) })).toHaveCount(2);
+  await expect(page.locator('#monitor-panel .hbar')).toHaveCount(1);
+  // Bảng theo bản sửa: mọi bản sửa trong khoảng, rN giảm dần, dòng đang lọc được đánh dấu.
+  const table = page.getByRole('table', { name: 'Theo bản sửa', exact: true });
+  await expect(table.locator('thead th')).toHaveText(['Bản sửa', 'Giờ có request', 'Request', '% đã che rồi gửi', '% bị chặn', 'p95 tổng']);
+  await expect(table.locator('tbody tr')).toHaveCount(2);
+  await expect(table.locator('tbody tr').nth(0).locator('td').first()).toHaveText('r2');
+  await expect(table.locator('tbody tr').nth(1).locator('td').first()).toHaveText('r1');
+  await expect(table.locator('tbody tr').nth(0).locator('td').nth(2)).toHaveText('2');
+  await expect(table.locator('tbody tr').nth(1).locator('td').nth(2)).toHaveText('52');
+  await choose(page, 'Bản sửa', 'r1');
+  await expect(table.locator('tbody tr.selected').first().locator('td').first()).toHaveText('r1');
+  await expect(table.locator('tbody tr')).toHaveCount(2);  // lọc một bản sửa vẫn giữ mọi bản sửa trong khoảng
+  await page.screenshot({ path: testInfo.outputPath('monitoring-overview.png'), fullPage: true, animations: 'disabled' });
+  // Hash cũ của hai tab đã bỏ về Tổng quan; #monitoring/services giữ nguyên.
+  for (const old of ['#monitoring/versions', '#monitoring/latency']) {
+    await page.goto(`/${old}`);
+    await expect(page).toHaveURL(/#monitoring\/overview$/);
+    await expect(monitoring.getByRole('tab', { name: 'Tổng quan', exact: true })).toHaveAttribute('aria-selected', 'true');
+  }
+  await page.goto('/#monitoring/services');
+  await expect(page).toHaveURL(/#monitoring\/services$/);
+  await expect(page.getByRole('region', { name: 'Service Proxy' })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('Monitoring › drill-down: 90 ngày mở Traces đúng cửa sổ, Tất cả giữ cửa sổ mở, rỗng thì nói rõ', async ({ page }) => {
+  await login(page);
+  const activity = [];
+  page.on('request', (request) => { if (request.url().includes('/api/activity')) activity.push(new URL(request.url())); });
+  await nav(page, 'Monitoring');
+  await choose(page, 'Khoảng thời gian', '90 ngày');
+  await expect(page.getByRole('combobox', { name: 'Khoảng thời gian', exact: true })).toContainText('90 ngày');
+  await page.locator('#monitor-panel button.kpi', { hasText: 'Bị chặn' }).click();
+  await expect(page.getByRole('combobox', { name: 'Thời gian', exact: true })).toContainText('Tự chọn');
+  await expect.poll(() => activity.filter(u => u.searchParams.get('result') === 'blocked').length).toBeGreaterThan(0);
+  const blocked = activity.filter(u => u.searchParams.get('result') === 'blocked').pop();
+  expect(blocked.searchParams.get('type')).toBe('decrypted');
+  expect(blocked.searchParams.has('range')).toBe(false);
+  const span = Date.parse(blocked.searchParams.get('to')) - Date.parse(blocked.searchParams.get('from'));
+  expect(span).toBeGreaterThanOrEqual(90 * 86400000);  // đúng 90 ngày (làm tròn đầu giờ), không thành Tất cả
+  expect(span).toBeLessThan(90 * 86400000 + 3600000);
+  // Tất cả: cửa sổ mở (range=all, không có from / to).
+  await nav(page, 'Monitoring');
+  await choose(page, 'Khoảng thời gian', 'Tất cả');
+  await page.locator('#monitor-panel button.kpi', { hasText: 'Bị chặn' }).click();
+  await expect.poll(() => activity.filter(u => u.searchParams.get('range') === 'all').length).toBeGreaterThan(0);
+  const all = activity.filter(u => u.searchParams.get('result') === 'blocked').pop();
+  expect(all.searchParams.get('range')).toBe('all');
+  expect(all.searchParams.has('from') || all.searchParams.has('to')).toBe(false);
+  // Lỗi / huỷ không có trace trong fixture: danh sách rỗng, nói rõ là hết thời gian lưu.
+  await nav(page, 'Monitoring');
+  await page.locator('#monitor-panel button.kpi', { hasText: 'Lỗi / huỷ' }).click();
+  await expect(page.locator('#tab-traces .empty')).toHaveText('Không còn trace chi tiết khớp trong thời gian lưu.');
+});
+
+test('Traces: Loại Không giải mã bỏ bộ lọc chỉ dành cho trace, không gửi result', async ({ page }) => {
+  await login(page);
+  await nav(page, 'Traces');
+  await choose(page, 'Kết quả', 'Bị chặn');
+  await expect(page.getByRole('combobox', { name: 'Loại', exact: true })).toContainText('Đã giải mã');
+  const response = page.waitForResponse((r) => r.url().includes('/api/activity') && r.url().includes('type=undecrypted'));
+  await choose(page, 'Loại', 'Không giải mã');
+  const sent = await response;
+  expect(sent.status()).toBe(200);
+  expect(new URL(sent.url()).searchParams.has('result')).toBe(false);
+  await expect(page.getByRole('combobox', { name: 'Kết quả', exact: true })).toContainText('Mọi kết quả');
+  await expect(page.locator('#tab-traces tbody tr')).toHaveCount(3);
+});
+
+test('Traces là một danh sách hỗn hợp: trace, tunnel, HTTP, CONNECT bị từ chối và bộ lọc', async ({ page }) => {
+  await login(page);
+  const monitoring = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/monitoring') monitoring.push(request.url());
+  });
+  await nav(page, 'Traces');
+  const body = page.locator('#tab-traces tbody');
+  await expect(page.locator('#tab-traces [role=tab]')).toHaveCount(0);  // không còn tab Request / Traffic
+  await expect(page.locator('#tab-traces thead th')).toHaveText(['Đích', 'Kết quả', 'Trace ID', 'Input', 'Thời điểm', 'Loại', 'Token', 'Thời lượng']);
+  // Ở 1440 px cột Đích đủ rộng cho host:port.
+  const target = await body.locator('tr.kind-tunnel td.c-target').evaluate(el => el.getBoundingClientRect().width);
+  expect(target).toBeGreaterThanOrEqual(180);
+  await expect(page.locator('#tab-traces .req-card, #tab-traces svg[role="img"]')).toHaveCount(0);
+  expect(monitoring).toEqual([]);
+  await expect(body).toContainText('Tunnel · 12 kết nối');
+  await expect(body).toContainText('HTTP · 1 request');
+  await expect(body).toContainText('CONNECT bị từ chối · 2 lần');
+  await expect(body).toContainText('<img src=x onerror=alert(1)>');  // payload hiện chữ
+  await expect(page.locator('#tab-traces table img')).toHaveCount(0);
+  await expect(page.getByRole('combobox', { name: 'Loại', exact: true })).toContainText('Tất cả');
+  await expect(page.getByRole('combobox', { name: 'Thời gian', exact: true })).toContainText('24 giờ');
+  await choose(page, 'Loại', 'Không giải mã');
+  await expect(body.locator('tr')).toHaveCount(3);
+  await choose(page, 'Loại', 'Đã giải mã');
+  await expect(body.locator('tr.kind-tunnel, tr.kind-http, tr.kind-refused')).toHaveCount(0);
+  await choose(page, 'Loại', 'Tất cả');
+  await choose(page, 'Kết quả', 'Bị chặn');  // bộ lọc chỉ có ở trace: Loại chuyển sang Đã giải mã
+  await expect(page.getByRole('combobox', { name: 'Loại', exact: true })).toContainText('Đã giải mã');
+  await expect(body.locator('tr')).toHaveCount(1);
+  await page.getByRole('button', { name: 'Bỏ lọc', exact: true }).click();
+  await expect(page.getByRole('combobox', { name: 'Kết quả', exact: true })).toContainText('Mọi kết quả');
+  await expect(page.getByRole('combobox', { name: 'Loại', exact: true })).toContainText('Tất cả');
+});
+
+test('panel dòng gộp: Thông tin kết nối là tab Tóm tắt duy nhất, Trước / Sau theo thứ tự dòng', async ({ page }) => {
+  await login(page);
+  await nav(page, 'Traces');
+  await page.locator('#tab-traces tbody tr.kind-tunnel').click();
+  const info = panel(page);
+  await expect(info.getByRole('region', { name: 'Thông tin kết nối', exact: true })).toContainText('outside.example');
+  await expect(info.getByRole('region', { name: 'Thông tin kết nối', exact: true })).toContainText('10.9.8.7');
+  await expect(info.getByRole('tab')).toHaveText(['Tóm tắt']);
+  await expect(info.getByRole('button', { name: 'Trước', exact: true })).toBeDisabled();  // dòng đầu của danh sách
+  await info.getByRole('button', { name: 'Sau', exact: true }).click();
+  await expect(info).toContainText('HTTP');
+  await expect(info).toContainText('GET');
+  await expect(info.locator('img')).toHaveCount(0);
+  await expect(info.getByRole('button', { name: 'Trước', exact: true })).toBeEnabled();
+  await page.keyboard.press('Escape');
+  await expect(info).toHaveCount(0);
+});
+
+test('hash Traces: #traces/<id> mở chi tiết (admin), viewer về danh sách không gọi chi tiết, link cũ chuyển hướng', async ({ page }) => {
+  await page.goto('/#traces/000000000002');
+  await page.getByLabel('Tên đăng nhập').fill('admin');
+  await page.getByLabel('Mật khẩu').fill('test-password');
+  await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click();
+  await expect(panel(page)).toBeVisible();
+  await expect(page).toHaveURL(/#traces\/000000000002$/);
+  await page.goto('/#traces/requests');
+  await expect(page).toHaveURL(/#traces$/);
+  await expect(panel(page)).toHaveCount(0);
+  await page.goto('/#traces/traffic');
+  await expect(page).toHaveURL(/#endpoints\/seen$/);
+  await expect(page.getByRole('tab', { name: 'Đã gặp', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await page.goto('/#seen');
+  await expect(page).toHaveURL(/#endpoints\/seen$/);
+  await page.getByRole('button', { name: 'Đăng xuất', exact: true }).click();
+
+  const requested = [];
+  page.on('request', (request) => { if (/\/api\/traces\/[0-9a-f]{12}$/.test(request.url())) requested.push(request.url()); });
+  await page.goto('/#traces/000000000002');
+  await page.getByLabel('Tên đăng nhập').fill('viewer');
+  await page.getByLabel('Mật khẩu').fill('test-password');
+  await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click();
+  await expect(page.locator('#tab-traces tbody tr').first()).toBeVisible();
+  await expect(page).toHaveURL(/#traces$/);
+  await expect(panel(page)).toHaveCount(0);
+  expect(requested).toEqual([]);
+});
+
+test('Tải thêm nối tiếp theo cursor, không lặp dòng', async ({ page }) => {
+  await login(page);
+  await nav(page, 'Traces');
+  const rows = page.locator('#tab-traces tbody tr');
+  await expect(rows).toHaveCount(50);
+  await press(page, 'Tải thêm');
+  await expect(rows).toHaveCount(57);  // 4 trace + 50 trace qua nguyên văn + 3 dòng gộp
+  const keys = await rows.evaluateAll(nodes => nodes.map(node => node.dataset.rowkey));
+  expect(new Set(keys).size).toBe(keys.length);
+  await expect(page.getByRole('button', { name: 'Tải thêm', exact: true })).toHaveCount(0);
 });
 
 test('mobile và giảm chuyển động giữ nút trong khung', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await login(page);
-  await expect(page.getByRole('button', { name: 'Thao tác bản nháp endpoint', exact: true })).toHaveCSS('width', '160px');
+  await expect(page.getByRole('button', { name: 'Thêm endpoint', exact: true })).toHaveCSS('width', '160px');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  await action(page, 'Thao tác endpoint 1', 'Sửa endpoint 1');
+  await action(page, 'Thao tác sub-endpoint 1', 'Sửa sub-endpoint 1');
   const editor = page.getByRole('dialog');
-  await expect(editor.getByRole('textbox', { name: 'ID endpoint', exact: true })).toHaveValue('messages');
+  await expect(editor.getByRole('textbox', { name: 'Path', exact: true })).toHaveValue('/v1/messages');
   expect(await editor.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
   await editor.getByRole('button', { name: 'Áp dụng', exact: true }).scrollIntoViewIfNeeded();
   await expect(editor.getByRole('button', { name: 'Áp dụng', exact: true })).toBeInViewport();
@@ -315,6 +645,7 @@ test('mobile và giảm chuyển động giữ nút trong khung', async ({ page 
   await editor.getByRole('button', { name: 'Huỷ', exact: true }).click();
   await nav(page, 'Traces');
   await expect(page.getByRole('navigation', { name: 'Điều hướng chính' })).toHaveCount(0);
+  await expect(page.locator('#tab-traces tbody tr').first()).toBeInViewport();
   await page.screenshot({ path: testInfo.outputPath('material-mobile.png'), animations: 'disabled', fullPage: true });
   await page.locator('#tab-traces tbody tr').first().click();
   const drawer = page.getByRole('dialog');
@@ -324,13 +655,13 @@ test('mobile và giảm chuyển động giữ nút trong khung', async ({ page 
   await expect(drawer).toHaveCount(0);
 });
 
-test('transition Drawer, đổi bộ lọc nhanh và nhãn nút dài', async ({ page }) => {
+test('chi tiết trace, bộ lọc nhanh và nhãn nút dài giữ kích thước', async ({ page }) => {
   await login(page);
   await nav(page, 'Traces');
   const rows = page.locator('#tab-traces tbody tr');
   await expect(rows.first()).toBeVisible();
   let delayed;
-  await page.route('**/api/traces?*', async (route) => {
+  await page.route('**/api/activity?*', async (route) => {
     if (new URL(route.request().url()).searchParams.get('result') === 'blocked') {
       const response = await route.fetch();
       delayed = new Promise((resolve) => setTimeout(resolve, 400)).then(() => route.fulfill({ response }));
@@ -339,20 +670,19 @@ test('transition Drawer, đổi bộ lọc nhanh và nhãn nút dài', async ({ 
   });
   await choose(page, 'Kết quả', 'Bị chặn');
   await expect.poll(() => !!delayed).toBe(true);
-  await choose(page, 'Kết quả', 'Đã lọc');
+  await choose(page, 'Kết quả', 'Đã lọc');  // trả về muộn không được ghi đè kết quả mới
   await delayed;
-  await expect(rows).toHaveCount(2);
+  await expect(rows).toHaveCount(2);  // trace 1 và 3 được che rồi gửi
   await expect(rows.first()).toHaveClass(/r-row-filtered/);
   await rows.first().click();
-  const drawer = page.getByRole('dialog');
-  await expect(drawer).toBeVisible();
-  await expect(drawer).toHaveCSS('transition-duration', '0.28s');
-  const next = drawer.getByRole('button', { name: 'Trước', exact: true });
+  const detail = panel(page);
+  await expect(detail).toBeVisible();
+  const next = detail.getByRole('button', { name: 'Sau', exact: true });
   const before = await next.boundingBox();
   await next.hover();
   expect((await next.boundingBox()).width).toBe(before.width);
-  await drawer.getByRole('button', { name: 'Đóng', exact: true }).click();
-  await expect(drawer).toHaveCount(0);
+  await detail.getByRole('button', { name: 'Đóng', exact: true }).click();
+  await expect(detail).toHaveCount(0);
   expect(await page.locator('button.btn, button.MuiTab-root').evaluateAll((buttons) => buttons.every((button) => {
     const before = button.getBoundingClientRect();
     const label = button.querySelector('.button-label') || button;
@@ -366,29 +696,29 @@ test('bộ lọc Traces và Monitoring chỉ giữ các lựa chọn chính', as
   await login(page);
   await nav(page, 'Traces');
   const traces = page.locator('#tab-traces');
-  await expect(traces.getByRole('combobox')).toHaveCount(2);
-  await expect(traces.getByLabel('Tìm trace')).toBeVisible();
-  await expect(traces.getByLabel('Khoảng thời gian', { exact: true })).toBeVisible();
-  await expect(traces.getByLabel('Kết quả', { exact: true })).toBeVisible();
+  await expect(traces.getByRole('combobox')).toHaveCount(3);  // Thời gian, Loại, Kết quả
+  await expect(traces.getByLabel('Tìm kiếm', { exact: true })).toBeVisible();
+  await expect(traces.getByRole('combobox', { name: 'Thời gian', exact: true })).toBeVisible();
+  await expect(traces.getByRole('combobox', { name: 'Loại', exact: true })).toBeVisible();
+  await expect(traces.getByRole('combobox', { name: 'Kết quả', exact: true })).toBeVisible();
   await nav(page, 'Monitoring');
   const monitoring = page.locator('#tab-monitoring');
   await expect(monitoring.getByRole('combobox')).toHaveCount(2);
-  await monitoring.getByRole('tab', { name: 'Phát hiện', exact: true }).click();
-  await monitoring.getByRole('button', { name: 'Xem trace', exact: true }).first().click();
-  const service = traces.getByRole('button', { name: 'Bỏ lọc Service: Từ điển', exact: true });
-  await expect(service).toBeVisible();
-  await service.click();
-  await expect(service).toHaveCount(0);
+  await monitoring.locator('button.kpi', { hasText: 'Đã che rồi gửi' }).click();  // KPI kết quả: mở Traces kèm bộ lọc
+  await expect(traces.getByRole('combobox', { name: 'Kết quả', exact: true })).toContainText('Đã lọc');
+  await expect(traces.getByRole('combobox', { name: 'Loại', exact: true })).toContainText('Đã giải mã');
   await traces.getByRole('button', { name: 'Bỏ lọc', exact: true }).click();
+  await expect(traces.getByRole('combobox', { name: 'Kết quả', exact: true })).toContainText('Mọi kết quả');
   await expect(traces.locator('.active-filters')).toHaveCount(0);
 });
 
 test('chi tiết trace không còn tab so sánh request trước', async ({ page }) => {
   await login(page);
   await nav(page, 'Traces');
-  await page.locator('#tab-traces tbody tr').first().click();
-  await expect(page.getByRole('dialog')).toBeVisible();
-  await expect(page.getByRole('dialog').getByRole('tab', { name: 'So sánh', exact: true })).toHaveCount(0);
+  await page.locator('#tab-traces tbody tr.r-row-filtered').first().click();
+  await expect(panel(page)).toBeVisible();
+  await expect(panel(page).getByRole('tab', { name: 'So sánh', exact: true })).toHaveCount(0);
+  await expect(panel(page).getByRole('tab', { name: 'Tóm tắt' })).toBeVisible();
 });
 
 test('dashboard Material có sidebar và menu chọn bằng bàn phím', async ({ page }, testInfo) => {
@@ -397,10 +727,10 @@ test('dashboard Material có sidebar và menu chọn bằng bàn phím', async (
   await expect(sidebar).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
   expect(await page.evaluate(() => document.fonts.check('14px \"Roboto Variable\"'))).toBe(true);
-  await expect(sidebar.getByRole('button', { name: 'Endpoint config', exact: true })).toHaveAttribute('aria-current', 'page');
+  await expect(sidebar.getByRole('button', { name: 'Endpoint', exact: true })).toHaveAttribute('aria-current', 'page');
   await expect(sidebar.locator('a[href]')).toHaveCount(0);
   await expect(page.locator('.topbar')).toHaveCSS('backdrop-filter', 'none');
-  await expect(page.getByRole('button', { name: 'Thao tác bản nháp endpoint', exact: true })).toHaveCSS('background-image', 'none');
+  await expect(page.getByRole('button', { name: 'Thêm endpoint', exact: true })).toHaveCSS('background-image', 'none');
   await sidebar.getByRole('button', { name: 'Traces', exact: true }).click();
   const result = page.getByRole('combobox', { name: 'Kết quả', exact: true });
   await expect(page.locator('#tab-traces select')).toHaveCount(0);
@@ -420,4 +750,78 @@ test('đăng nhập dùng bố cục Material trên desktop và mobile', async (
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await expect(page.getByRole('button', { name: 'Đăng nhập', exact: true })).toBeVisible();
+});
+
+test('card Parser: thêm, sửa, gán cho sub-endpoint, không xoá được parser đang dùng', async ({ page }, testInfo) => {
+  const posts = await fakeWrites(page, '**/api/endpoints');
+  await login(page);
+  const parsers = page.getByRole('table', { name: 'Parser', exact: true });
+  const dialog = page.getByRole('dialog');
+  await expect(parsers.locator('th')).toHaveText(['STT', 'ID', 'Tên', 'Prompt', 'Bỏ qua', 'Dùng ở', 'Thao tác']);
+  await expect(parsers.locator('tbody tr')).toHaveCount(3);
+  const claude = parsers.getByRole('row').filter({ hasText: 'anthropic_messages' });
+  await expect(claude).toContainText('messages[role=user].content[type=text|image]');
+  await expect(claude).toContainText('POST /v1/messages');  // Dùng ở
+  // Parser đang dùng: không xoá, báo các dòng đang dùng.
+  await action(page, 'Thao tác parser 3', 'Xoá parser 3');
+  await expect(page.getByRole('alert')).toContainText('đang được dùng ở POST /v1/messages');
+  expect(posts).toHaveLength(0);
+  // Thêm parser mới; ID trùng bị từ chối trước khi gửi.
+  await press(page, 'Thêm parser');
+  await dialog.getByRole('textbox', { name: 'ID', exact: true }).fill('openai_chat');
+  await dialog.getByRole('textbox', { name: 'Prompt', exact: true }).fill('a');
+  await expect(dialog).toContainText('Đã có parser openai_chat.');
+  await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
+  await expect(dialog).toBeVisible();
+  expect(posts).toHaveLength(0);
+  await dialog.getByRole('textbox', { name: 'ID', exact: true }).fill('ChatGPT_Web');
+  await expect(dialog.getByRole('textbox', { name: 'ID', exact: true })).toHaveValue('chatgpt_web');
+  await dialog.getByRole('textbox', { name: 'Tên', exact: true }).fill('ChatGPT web');
+  await dialog.getByRole('textbox', { name: 'Bắt buộc có', exact: true }).fill('messages\n');
+  await dialog.getByRole('textbox', { name: 'Prompt', exact: true }).fill(' messages[].content.parts[] \n\n');
+  await dialog.getByRole('textbox', { name: 'Bỏ qua phần bắt đầu bằng', exact: true }).fill('<ctx>');
+  await page.screenshot({ path: testInfo.outputPath('parser-editor.png'), animations: 'disabled' });
+  await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Đã thêm parser chatgpt_web');
+  expect(posts[0].endpoints.parsers.at(-1)).toEqual({ id: 'chatgpt_web', name: 'ChatGPT web', requires: ['messages'],
+    prompts: ['messages[].content.parts[]'], skip_prefixes: ['<ctx>'] });
+  await expect(parsers.locator('tbody tr')).toHaveCount(4);
+  // Sửa: ID không đổi được.
+  await action(page, 'Thao tác parser 4', 'Sửa parser 4');
+  await expect(dialog.getByRole('textbox', { name: 'ID', exact: true })).toBeDisabled();
+  await dialog.getByRole('textbox', { name: 'Bỏ qua phần bắt đầu bằng', exact: true }).fill('');
+  await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Đã sửa parser chatgpt_web');
+  expect(posts[1].endpoints.parsers.at(-1)).not.toHaveProperty('skip_prefixes');
+  // Gán thêm parser cho sub-endpoint Che PII: gộp nhiều parser trên một dòng.
+  await action(page, 'Thao tác sub-endpoint 1', 'Sửa sub-endpoint 1');
+  await dialog.getByRole('combobox', { name: 'Parser', exact: true }).click();
+  await page.getByRole('listbox').getByRole('option', { name: /chatgpt_web/ }).click();
+  await page.keyboard.press('Escape');
+  await expect(dialog.getByRole('combobox', { name: 'Parser', exact: true }).locator('.chip')).toHaveText(['anthropic_messages', 'chatgpt_web']);
+  await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Đã sửa sub-endpoint');
+  expect(posts[2].endpoints.endpoints[0].parsers).toEqual(['anthropic_messages', 'chatgpt_web']);
+  await expect(page.getByRole('treegrid', { name: 'Endpoint', exact: true }).locator('tbody tr').nth(1).locator('.chip'))
+    .toHaveText(['anthropic_messages', 'chatgpt_web']);
+  // Đổi sang Cho qua: bỏ parser của dòng.
+  await action(page, 'Thao tác sub-endpoint 1', 'Sửa sub-endpoint 1');
+  await choose(page, 'Hành động', 'Cho qua');
+  await expect(dialog.getByRole('combobox', { name: 'Parser', exact: true })).toHaveCount(0);
+  await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Đã sửa sub-endpoint');
+  expect(posts[3].endpoints.endpoints[0]).not.toHaveProperty('parsers');
+  // Không còn dòng nào dùng: xoá được.
+  page.once('dialog', d => d.accept());
+  await action(page, 'Thao tác parser 3', 'Xoá parser 3');
+  await expect(page.getByRole('alert')).toContainText('Đã xoá parser anthropic_messages');
+  await page.screenshot({ path: testInfo.outputPath('parsers.png'), fullPage: true, animations: 'disabled' });
+});
+
+test('viewer xem card Parser, không sửa được', async ({ page }) => {
+  await login(page, 'viewer');
+  const parsers = page.getByRole('table', { name: 'Parser', exact: true });
+  await expect(parsers.locator('tbody tr')).toHaveCount(3);
+  await expect(parsers.locator('th')).toHaveText(['STT', 'ID', 'Tên', 'Prompt', 'Bỏ qua', 'Dùng ở']);
+  await expect(page.getByRole('button', { name: 'Thêm parser', exact: true })).toHaveCount(0);
 });

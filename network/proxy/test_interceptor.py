@@ -38,7 +38,7 @@ from proxy.rules_loader import POLICY_FILE, RULES_DIR
 from proxy.seen import SeenRecorder
 
 ENDPOINTS = {
-    "hosts": [{"host": "localhost", "unknown": "block"}],
+    "hosts": [{"host": "localhost", "unknown": "block"}],  # "unknown" cũ: không còn tác dụng, mặc định cho qua
     "endpoints": [
         {"id": "messages", "app": "test", "host": "localhost", "method": "POST", "path": "/v1/messages",
          "action": "mask", "parser": "anthropic_messages"},
@@ -48,6 +48,14 @@ ENDPOINTS = {
          "action": "pass"},
         {"id": "upload", "app": "test", "host": "localhost", "method": "POST", "path": "/upload",
          "action": "block"},
+        {"id": "ws-mask", "app": "test", "host": "localhost", "method": "GET", "path": "/ws",
+         "action": "mask", "parser": "anthropic_messages"},
+        {"id": "ws-pass", "app": "test", "host": "localhost", "method": "GET", "path": "/ws-pass",
+         "action": "pass"},
+        {"id": "web", "app": "test", "host": "localhost", "method": "POST", "path": "/web/send",
+         "action": "mask"},  # không parser: quét mọi chuỗi
+        {"id": "responses", "app": "test", "host": "localhost", "method": "POST", "path": "/v1/responses",
+         "action": "mask"},  # bảng cũ chưa có "parsers": upgrade() gán openai_responses theo path
     ],
 }
 SECRET = "Bearer user-oauth-token-123"
@@ -85,6 +93,13 @@ class Upstream(BaseHTTPRequestHandler):
         if self.headers.get("content-encoding") == "gzip":
             raw = gzip.decompress(raw)
         self.requests.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, raw))
+        if self.headers.get("upgrade", "").lower() == "websocket":  # handshake: 101 rồi đóng (không có khung)
+            self.send_response(101)
+            self.send_header("upgrade", "websocket")
+            self.send_header("connection", "Upgrade")
+            self.end_headers()
+            self.close_connection = True
+            return
         sse = b'"stream": true' in raw or b'"stream":true' in raw
         data = SSE if sse else json.dumps({"ok": True, "usage": {"input_tokens": 3, "output_tokens": 2}}).encode()
         self.send_response(200)
@@ -145,6 +160,7 @@ class InterceptorTest(unittest.TestCase):
         cls.upstream_port = upstream.server_port
 
         cls.recorder = SeenRecorder(cls.policy, every=3600)
+        cls.hosts = traces.HostRecorder(root / "traces.db", every=3600)
         service = inspector.make_server(inspector.Inspector(cls.recorder), "127.0.0.1", 0)
         threading.Thread(target=service.serve_forever, daemon=True).start()
         resources.callback(service.server_close)
@@ -161,7 +177,7 @@ class InterceptorTest(unittest.TestCase):
             from mitmproxy.tools.dump import DumpMaster
             master = DumpMaster(options.Options(listen_host="127.0.0.1", listen_port=cls.port,
                                                 confdir=str(cls.confdir)), with_termlog=False, with_dumper=False)
-            master.addons.add(interceptor.Interceptor(cls.client, max_body=64 * 1024))
+            master.addons.add(interceptor.Interceptor(cls.client, max_body=64 * 1024, recorder=cls.hosts))
             master.options.update(ssl_insecure=True, http3=False)  # upstream giả tự ký
             holder["master"] = master
             started.set()
@@ -268,6 +284,35 @@ class InterceptorTest(unittest.TestCase):
         self.assertNotIn("Sao Mai", detail)
         self.assertNotIn("Smith Cafe", detail)  # body của request bị chặn che cả keyword pass
 
+    def test_key_rules_mask_values_and_block(self):
+        """Rule theo khoá (keys.json mẫu, đã nạp khi bootstrap): upstream nhận giá trị đã che; rule block chặn."""
+        status, _, _ = self.call("POST", "/v1/messages", {"model": "x", "messages": [
+            {"role": "user", "content": "Tra cứu khách"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "crm",
+                                               "input": {"cmnd": "123456789", "ghi_chu": "khách VIP"}}]}]})
+        self.assertEqual(status, 200)
+        sent = json.loads(Upstream.requests[-1][3])["messages"][1]["content"][0]
+        self.assertEqual((sent["name"], sent["input"]), ("crm", {"cmnd": "[NATIONAL_ID_1]", "ghi_chu": "khách VIP"}))
+        row = self.traces()[-1]
+        self.assertIn(",key,", row["services"])
+        self.assertNotIn("123456789", json.dumps(dict(row), ensure_ascii=False))
+        before = self.policy.current()
+        content = json.loads(json.dumps(before.content))
+        for rule in content["keys"]["rules"]:
+            if rule["rule"] == "key_secret":
+                rule["enabled"] = True
+        version, _ = self.policy.create(content, "test", activate=True)
+        self.addCleanup(self.policy.activate, before.version, "test")
+        sent = len(Upstream.requests)
+        status, body, _ = self.call("POST", "/v1/messages", {"model": "x", "messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_2", "name": "login",
+                                               "input": {"user": "an", "password": "hunter2"}}]}]})
+        self.assertEqual((status, len(Upstream.requests)), (403, sent))
+        self.assertIn("key_secret", body.decode())
+        row = self.traces()[-1]
+        self.assertEqual((row["blocked_by"], row["policy_version"]), ("key", version))
+        self.assertNotIn("hunter2", json.dumps(dict(row), ensure_ascii=False))
+
     def last_blocked_by(self):
         return self.traces()[-1]["blocked_by"]
 
@@ -302,12 +347,75 @@ class InterceptorTest(unittest.TestCase):
         self.assertEqual(headers["content-encoding"], "gzip")
         self.assertIn("[CUSTOMER_NAME_1]", json.loads(raw)["messages"][0]["content"])
 
-    def test_unknown_endpoint_with_body_is_blocked(self):
-        status, body, _ = self.call("POST", "/v1/unknown", {"messages": "Nguyễn Văn An"})
-        self.assertEqual(status, 403)
-        self.assertIn("chưa được cấu hình", json.loads(body)["error"]["message"])
-        self.assertEqual(Upstream.requests, [])
-        self.assertEqual(self.last_blocked_by(), "endpoint")
+    def test_mask_without_parser_scans_every_text_field_but_keeps_technical_keys(self):
+        body = {"model": "Nguyễn Văn An", "conversation_id": "Nguyễn Văn An", "prompt_text": "Khách Nguyễn Văn An",
+                "nested": {"note": ["gọi Nguyễn Văn An"], "item_id": "Nguyễn Văn An"},
+                "messages": [{"type": "thinking", "thinking": "Nguyễn Văn An", "signature": "sig"}]}
+        status, _, _ = self.call("POST", "/web/send", body)
+        self.assertEqual(status, 200)
+        sent = json.loads(Upstream.requests[-1][3])
+        self.assertNotIn("Nguyễn Văn An", sent["prompt_text"])
+        self.assertNotIn("Nguyễn Văn An", sent["nested"]["note"][0])
+        # Cấu hình request, khoá *_id và block thinking có chữ ký giữ nguyên.
+        self.assertEqual((sent["model"], sent["conversation_id"], sent["nested"]["item_id"]), ("Nguyễn Văn An",) * 3)
+        self.assertEqual(sent["messages"], body["messages"])
+        self.assertEqual(self.traces()[-1]["endpoint"], "web")
+
+    def test_responses_ner_runs_only_on_user_prompt(self):
+        from proxy.test_names import FakeNer
+        detector_module = __import__("proxy.detector", fromlist=["NER"])
+        fake = FakeNer()
+        self.addCleanup(fake.close)
+        fake.spans = {"Tanaka Ichiro": ("PERSON_NAME", 0.9), "Sato": ("PERSON_NAME", 0.9)}
+        body = {"model": "x", "instructions": "Liên hệ Sato", "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Báo giá cho Tanaka Ichiro"}]},
+            {"type": "function_call_output", "call_id": "c1", "output": "owner: Tanaka Ichiro, Sato"}]}
+        with patch.object(detector_module, "NER", detector_module.NerClient(fake.url, timeout=5)):
+            status, _, _ = self.call("POST", "/v1/responses", body)
+        self.assertEqual(status, 200)
+        self.assertEqual(fake.texts, ["Báo giá cho Tanaka Ichiro"])
+        sent = json.loads(Upstream.requests[-1][3])
+        self.assertEqual(sent["input"][0]["content"][0]["text"], "Báo giá cho [PERSON_NAME_1]")
+        self.assertEqual(sent["input"][1]["output"], "owner: [PERSON_NAME_1], Sato")
+        self.assertEqual(sent["instructions"], "Liên hệ Sato")
+        row = self.traces()[-1]
+        self.assertNotIn("Tanaka", json.dumps(dict(row), ensure_ascii=False))
+        mask = next(span for span in json.loads(row["detail"])["spans"] if span["name"] == "mask")
+        self.assertEqual((mask["attributes"]["parser"], mask["attributes"]["prompt_parts"]), ("openai_responses", 1))
+
+    def test_claude_messages_ner_runs_only_on_user_prompt(self):
+        # Parser anthropic_messages (gán theo path khi chuyển bảng cũ): bỏ system, tool_result, <system-reminder>.
+        from proxy.test_names import FakeNer
+        detector_module = __import__("proxy.detector", fromlist=["NER"])
+        fake = FakeNer()
+        self.addCleanup(fake.close)
+        fake.spans = {"Tanaka Ichiro": ("PERSON_NAME", 0.9), "Sato": ("PERSON_NAME", 0.9)}
+        body = {"model": "claude", "max_tokens": 10, "system": "Liên hệ Sato", "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "<system-reminder>Sato</system-reminder>"},
+                                         {"type": "text", "text": "Báo giá cho Tanaka Ichiro"}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                                          "content": "owner: Tanaka Ichiro, Sato"}]}]}
+        with patch.object(detector_module, "NER", detector_module.NerClient(fake.url, timeout=5)):
+            status, _, _ = self.call("POST", "/v1/messages", body)
+        self.assertEqual(status, 200)
+        self.assertEqual(fake.texts, ["Báo giá cho Tanaka Ichiro"])
+        sent = json.loads(Upstream.requests[-1][3])
+        self.assertEqual(sent["messages"][0]["content"][1]["text"], "Báo giá cho [PERSON_NAME_1]")
+        self.assertEqual(sent["messages"][2]["content"][0]["content"], "owner: [PERSON_NAME_1], Sato")
+        self.assertEqual((sent["system"], sent["messages"][0]["content"][0]["text"]),
+                         ("Liên hệ Sato", "<system-reminder>Sato</system-reminder>"))
+        mask = next(span for span in json.loads(self.traces()[-1]["detail"])["spans"] if span["name"] == "mask")
+        self.assertEqual((mask["attributes"]["parser"], mask["attributes"]["prompt_parts"]), ("anthropic_messages", 1))
+
+    def test_unknown_endpoint_passes_verbatim_without_storing_body(self):
+        # Endpoint config chỉ chứa endpoint đặc biệt: không khớp dòng nào thì cho qua nguyên văn, không quét.
+        status, _, _ = self.call("POST", "/v1/unknown", {"messages": "Nguyễn Văn An"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(Upstream.requests[-1][3]), {"messages": "Nguyễn Văn An"})
+        trace = self.traces()[-1]
+        self.assertEqual((trace["path"], trace["endpoint"], trace["blocked_by"]), ("localhost/v1/unknown", None, ""))
+        self.assertNotIn("Nguyễn Văn An", json.dumps(dict(trace), ensure_ascii=False))  # không lưu body
 
     def test_block_and_pass_actions(self):
         status, _, _ = self.call("POST", "/upload", {"file": "x"})
@@ -337,7 +445,7 @@ class InterceptorTest(unittest.TestCase):
         self.assertEqual(Upstream.requests, [])
         self.assertEqual(self.last_blocked_by(), "format")
 
-    def test_websocket_upgrade_needs_pass_endpoint(self):
+    def test_websocket_on_mask_endpoint_is_blocked(self):
         status, _, _ = self.call("GET", "/ws", headers={"upgrade": "websocket", "connection": "Upgrade",
                                                        "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
                                                        "sec-websocket-version": "13"})
@@ -406,10 +514,135 @@ class InterceptorTest(unittest.TestCase):
         self.recorder.flush()
         seen = {(row["method"], row["path"]): row for row in self.policy.seen()}
         unknown = seen[("POST", "/v1/unknown/{id}")]
-        self.assertEqual((unknown["action"], unknown["blocked"], unknown["endpoint_id"]), ("unknown", 1, None))
+        self.assertEqual((unknown["action"], unknown["blocked"], unknown["endpoint_id"]), ("unknown", 0, None))
         self.assertEqual(seen[("POST", "/v1/messages")]["endpoint_id"], "messages")
         self.assertEqual(seen[("POST", "/v1/messages")]["body_keys"], ["messages", "model"])
         self.assertNotIn("Nguyễn Văn An", json.dumps(self.policy.seen(), ensure_ascii=False, default=str))
+
+
+    # --- ghi đủ trace (docs/design/2026-12-12-traces-monitoring-redesign.md mục 3) -----------------------------
+    def traces_for(self, path):
+        time.sleep(0.2)  # trace và metrics được ghi ở luồng khác, cùng transaction
+        with sqlite3.connect(self.root / "traces.db") as con:
+            con.row_factory = sqlite3.Row
+            return con.execute("SELECT * FROM traces WHERE path = ? ORDER BY seq", (path,)).fetchall()
+
+    def metric_requests(self):
+        with sqlite3.connect(self.root / "traces.db") as con:
+            return con.execute("SELECT COALESCE(SUM(requests), 0) FROM metrics").fetchone()[0]
+
+    def test_empty_get_is_traced_once_on_default_host_and_on_matched_rule(self):
+        before = self.metric_requests()
+        status, _, _ = self.call("GET", "/empty-default")
+        self.assertEqual(status, 200)
+        rows = self.traces_for("localhost/empty-default")
+        self.assertEqual(len(rows), 1)
+        detail = json.loads(rows[0]["detail"])
+        self.assertEqual((rows[0]["action"], rows[0]["endpoint"], rows[0]["blocked_by"]), ("forwarded", None, ""))
+        self.assertEqual(detail["request"]["body_note"], "Request không có body.")
+        self.assertIsNone(detail["request"]["body"])
+        ws_before = len(self.traces_for("localhost/ws"))
+        status, _, _ = self.call("GET", "/ws")  # rule mask khớp, không có body: vẫn là một trace
+        self.assertEqual(status, 200)
+        rows = self.traces_for("localhost/ws")[ws_before:]
+        self.assertEqual((len(rows), rows[0]["endpoint"], rows[0]["action"]), (1, "ws-mask", "forwarded"))
+        self.assertEqual(self.metric_requests() - before, 2)  # mỗi request một lần trong metrics
+
+    def test_websocket_handshake_on_pass_is_traced_and_mask_is_still_blocked(self):
+        before = self.metric_requests()
+        handshake = {"upgrade": "websocket", "connection": "Upgrade", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+                     "sec-websocket-version": "13", "authorization": SECRET}
+        con = self.connect()
+        con.request("GET", "/ws-pass", headers=handshake)
+        response = con.getresponse()
+        self.assertEqual(response.status, 101)  # handshake đi tới upstream
+        con.close()
+        rows = self.traces_for("localhost/ws-pass")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["action"], rows[0]["blocked_by"], rows[0]["endpoint"]), ("forwarded", "", "ws-pass"))
+        self.assertEqual(json.loads(rows[0]["detail"])["request"]["body_note"], "Handshake WebSocket, không lưu nội dung.")
+        ws_before = len(self.traces_for("localhost/ws"))
+        status, _, _ = self.call("GET", "/ws", headers={k: v for k, v in handshake.items() if k != "authorization"})
+        self.assertEqual(status, 403)
+        ws = self.traces_for("localhost/ws")
+        self.assertEqual((len(ws) - ws_before, ws[-1]["blocked_by"]), (1, "endpoint"))
+        self.assertEqual(self.metric_requests() - before, 2)
+
+    def test_pass_stores_no_body_in_either_direction(self):
+        before, traces_before = self.metric_requests(), len(self.traces_for("localhost/telemetry"))
+        status, body, _ = self.call("POST", "/telemetry", {"event": "Nguyễn Văn An"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": True, "usage": {"input_tokens": 3, "output_tokens": 2}})
+        rows = self.traces_for("localhost/telemetry")[traces_before:]  # test khác cũng gọi /telemetry
+        self.assertEqual(len(rows), 1)
+        detail = json.loads(rows[0]["detail"])
+        self.assertIsNone(detail["request"]["body"])
+        self.assertEqual(detail["response"]["body"], "")
+        self.assertNotIn("Nguyễn Văn An", rows[0]["detail"])
+        self.assertEqual(self.metric_requests() - before, 1)
+
+    def test_sensitive_headers_are_masked_in_trace_only(self):
+        before = self.metric_requests()
+        status, _, _ = self.call("POST", "/v1/messages", {"model": "x", "messages": [
+            {"role": "user", "content": "Xin chào"}]},
+            headers={"x-custom-token": "tok-123", "x-session-id": "sess-456", "x-trace-label": "nhan"})
+        self.assertEqual(status, 200)
+        sent = Upstream.requests[-1][2]
+        self.assertEqual((sent["x-custom-token"], sent["x-session-id"], sent["authorization"]),
+                         ("tok-123", "sess-456", SECRET))  # upstream nhận đúng giá trị gốc
+        row = self.traces()[-1]
+        headers = {name.lower(): value for name, value in json.loads(row["detail"])["request"]["headers"]}
+        self.assertEqual((headers["x-custom-token"], headers["x-session-id"], headers["authorization"]),
+                         ("***", "***", "Bearer ***"))
+        self.assertEqual(headers["x-trace-label"], "nhan")
+        self.assertNotIn("tok-123", row["detail"])
+        self.assertNotIn("sess-456", row["detail"])
+        self.assertNotIn("user-oauth-token-123", row["detail"])
+        self.assertEqual(self.metric_requests() - before, 1)
+
+    def host_rows(self):
+        time.sleep(0.3)  # ghi sau khi kết nối / request xong
+        self.hosts.flush()
+        return traces.hosts(self.root / "traces.db")
+
+    def test_undecrypted_traffic_is_recorded_without_body_or_query(self):
+        self.host_rows()
+        traces.clear_hosts(self.root / "traces.db")
+        context = ssl.create_default_context(cafile=str(self.upstream_cert))
+        con = http.client.HTTPSConnection("127.0.0.1", self.port, timeout=10, context=context)
+        self.addCleanup(con.close)
+        con.set_tunnel("127.0.0.1", self.upstream_port, headers={"User-Agent": "Mozilla/5.0"})
+        con.request("POST", "/bi-mat?token=abc", '{"x":"Nguyễn Văn An"}'.encode(), {"content-type": "application/json"})
+        self.assertEqual(con.getresponse().status, 200)
+        plain = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(plain.close)
+        plain.request("GET", f"http://127.0.0.1:{free_port()}/users/12345/profile?token=bimat",
+                      headers={"User-Agent": "curl/8.7"})
+        plain.getresponse().read()  # upstream không có: 502, nhưng proxy đã thấy request
+        self.call("POST", "/v1/messages", {"model": "x", "messages": []})  # host giải mã: không vào hosts_seen
+        rows = {row["kind"]: row for row in self.host_rows()}
+        self.assertEqual(set(rows), {"tunnel", "http"})
+        tunnel = rows["tunnel"]
+        self.assertEqual((tunnel["host"], tunnel["port"], tunnel["method"], tunnel["path"], tunnel["client_addr"],
+                          tunnel["client_app"], tunnel["count"]),
+                         ("127.0.0.1", self.upstream_port, "", "", "127.0.0.1", "browser", 1))
+        plain_row = rows["http"]
+        self.assertEqual((plain_row["method"], plain_row["path"], plain_row["client_app"], plain_row["client_addr"]),
+                         ("GET", "/users/{id}/profile", "curl", "127.0.0.1"))
+        dump = json.dumps(self.host_rows(), ensure_ascii=False)
+        for secret in ("bimat", "abc", "bi-mat", "Nguyễn"):
+            self.assertNotIn(secret, dump)
+
+    def test_refused_connect_is_recorded(self):
+        self.host_rows()
+        traces.clear_hosts(self.root / "traces.db")
+        with patch.object(self.client, "url", f"http://127.0.0.1:{free_port()}"):
+            con = self.connect()
+            with self.assertRaises(OSError):
+                con.request("GET", "/")
+        rows = self.host_rows()
+        self.assertEqual([(r["kind"], r["host"], r["port"]) for r in rows], [("refused", "localhost",
+                                                                              self.upstream_port)])
 
 
 class ListenAddressTest(unittest.TestCase):

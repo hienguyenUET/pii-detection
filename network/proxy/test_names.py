@@ -25,7 +25,7 @@ class FakeNer:
     """Service NER giả: trả span cho các chuỗi trong `spans` {chữ: (nhãn, điểm)}, ghi lại số lần được gọi."""
 
     def __init__(self):
-        self.spans, self.calls, self.status = {}, 0, 200
+        self.spans, self.calls, self.status, self.texts = {}, 0, 200, []
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -35,6 +35,7 @@ class FakeNer:
             def do_POST(self):
                 fake.calls += 1
                 texts = json.loads(self.rfile.read(int(self.headers["content-length"])))["texts"]
+                fake.texts += texts
                 found = [[{"start": i, "end": i + len(word), "label": label, "score": score}
                           for word, (label, score) in fake.spans.items()
                           for i in [text.find(word)] if i >= 0] for text in texts]
@@ -243,6 +244,68 @@ class NerTest(Base):
         detector.NER = NerClient("http://127.0.0.1:9", timeout=1)
         with self.assertRaises(Exception):
             self.mask("太郎に送って")
+
+
+class PromptScopeTest(Base):
+    """Có parser prompt: NER chỉ chạy trên phần người dùng gõ, giá trị tìm được che lại ở phần khác."""
+
+    def setUp(self):
+        self.fake = FakeNer()
+        detector.NER = NerClient(self.fake.url, timeout=5)
+
+    def tearDown(self):
+        detector.NER = NerClient(None)
+        self.fake.close()
+
+    BODY = {"model": "x", "instructions": "Liên hệ Sato khi cần.", "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": "<environment_context>Sato</environment_context>"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "Gửi báo giá cho Tanaka Ichiro ở Shibuya 2-1"}]},
+        {"type": "function_call_output", "call_id": "c1",
+         "output": "owner: Tanaka Ichiro\naddr: Shibuya 2-1\nnote: Sato, Nguyen Van Binh, KH001 an@example.com"},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "Đã gửi cho tanaka ichiro"}]}]}
+
+    def run_mask(self, prompts):
+        self.fake.spans = {"Tanaka Ichiro": ("PERSON_NAME", 0.9), "Shibuya 2-1": ("ADDRESS", 0.9),
+                           "Sato": ("PERSON_NAME", 0.9)}
+        s = self.det.session()
+        return s.mask_fields(self.BODY, ("instructions", "input"), prompts), s
+
+    def test_ner_only_on_prompt_and_learned_values_masked_elsewhere(self):
+        out, s = self.run_mask(frozenset({"input[1].content[0]"}))
+        self.assertEqual(self.fake.texts, ["Gửi báo giá cho Tanaka Ichiro ở Shibuya 2-1"])  # chỉ prompt tới NER
+        self.assertEqual(out["input"][1]["content"][0]["text"], "Gửi báo giá cho [PERSON_NAME_1] ở [ADDRESS_1]")
+        # Ngoài prompt: giá trị NER đã che trong prompt được che lại với cùng placeholder; rule dự phòng luôn che
+        # (Nguyen Van Binh); dictionary / regex vẫn chạy. "Sato" chỉ NER mới thấy, nằm ngoài prompt: giữ nguyên.
+        self.assertEqual(out["input"][2]["output"],
+                         "owner: [PERSON_NAME_1]\naddr: [ADDRESS_1]\nnote: Sato, [PERSON_NAME_2], "
+                         "[CUSTOMER_ID_1] [EMAIL_1]")
+        self.assertEqual(out["instructions"], "Liên hệ Sato khi cần.")
+        self.assertEqual(out["input"][0], self.BODY["input"][0])
+        # So khớp phân biệt hoa thường: chữ thường không phải cách viết tên đã gặp.
+        self.assertEqual(out["input"][3]["content"][0]["text"], "Đã gửi cho tanaka ichiro")
+        prompt = [(f["method"], f["rule"]) for f in s.findings if f["placeholder"] == "[PERSON_NAME_1]"]
+        self.assertEqual(prompt, [("ner", "fake-ner"), ("ner", "prompt")])
+        self.assertEqual(s.name_stats["masked_without_ner"], 1)
+        self.assertEqual(self.BODY["input"][2]["output"].count("Tanaka"), 1)  # body gốc không bị sửa
+
+    def test_without_prompts_ner_scans_everything(self):
+        out, _ = self.run_mask(None)
+        self.assertEqual(len(self.fake.texts), 5)
+        self.assertEqual(out["instructions"], "Liên hệ [PERSON_NAME_1] khi cần.")
+
+    def test_images_reuse_learned_values(self):
+        _, s = self.run_mask(frozenset({"input[1].content[0]"}))
+        calls = len(self.fake.texts)
+        image = s.fork(ner=False)
+        self.assertEqual(image.scan_text("Tanaka Ichiro / Shibuya 2-1", "ocr"), "[PERSON_NAME_1] / [ADDRESS_1]")
+        self.assertEqual(len(self.fake.texts), calls)  # chữ của ảnh không gọi NER
+
+    def test_short_single_word_names_are_not_learned(self):
+        self.fake.spans = {"Lan": ("PERSON_NAME", 0.9)}
+        body = {"input": [{"role": "user", "content": "Gửi Lan"}, {"type": "function_call_output", "output": "Lan"}]}
+        out = self.det.session().mask_fields(body, ("input",), frozenset({"input[0].content"}))
+        self.assertEqual(out["input"][0]["content"], "Gửi [PERSON_NAME_1]")
+        self.assertEqual(out["input"][1]["output"], "Lan")
 
 
 if __name__ == "__main__":

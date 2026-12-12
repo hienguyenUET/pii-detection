@@ -1,56 +1,118 @@
-import { useState } from 'react';
-import { FixedButton } from './ui.jsx';
-import { duration, pretty } from './traceData.js';
+import { useLayoutEffect, useRef, useState } from 'react';
+import { Icon } from './icons.jsx';
+import { duration, num } from './traceData.js';
+import { statusText, ViewSwitch } from './TraceViews.jsx';
 
-const statusText = span => span.status === 'error' ? '⛔ Lỗi / bị chặn' : span.status === 'ok' ? '✓ Thành công' : span.status || 'Không rõ';
+// Icon theo loại span; span detector (từ điển, regex, rule tên, NER, khoá JSON, OCR, VLM) giữ màu service.
+const SPAN_ICON = { proxy: 'link', inspect: 'link', mask: 'shield', upstream: 'upstream', provider: 'upstream',
+  dictionary: 'lens', regex: 'lens', names: 'lens', ner: 'lens', key: 'lens', ocr: 'image', vlm: 'image' };
+const DETECTORS = new Set(['dictionary', 'regex', 'names', 'ner', 'key', 'ocr', 'vlm']);
 
-export default function TraceSteps({ spans = [], total }) {
-  const [view, setView] = useState('step');
-  const [selected, setSelected] = useState(0);
-  const parents = [];
-  const steps = spans.map((span, index) => {
-    while (parents.length && (spans[parents.at(-1)].depth || 0) >= (span.depth || 0)) parents.pop();
-    const step = { span, parent: parents.at(-1), depth: parents.length };
-    parents.push(index);
-    return step;
+// Proxy ghi cha trước con. Dựng nhánh trước khi lọc để không nối nhầm các bước.
+function stepsOf(spans) {
+  const roots = [], stack = [];
+  spans.forEach((span, i) => {
+    const step = { span, i, children: [] };
+    while (stack.length && (stack.at(-1).span.depth || 0) >= (span.depth || 0)) stack.pop();
+    (stack.at(-1)?.children ?? roots).push(step);
+    stack.push(step);
   });
-  const end = Math.max(total || 0, ...spans.map(s => (s.start_ms || 0) + (s.duration_ms || 0)), 0.1);
-  const current = spans[selected];
-  const graphWidth = (Math.max(0, ...steps.map(s => s.depth)) + 1) * 204;
-  return <section className="trace-steps panel" aria-label="Các bước xử lý">
-    <div className="panel-head"><h3>Các bước xử lý</h3><span className="muted small">{spans.length} span · {duration(total)}</span><span className="spacer" />
-      <div className="row" role="group" aria-label="Cách xem các bước">
-        {['graph', 'step'].map(mode => <FixedButton key={mode} aria-pressed={view === mode} onClick={() => setView(mode)}>{mode === 'graph' ? 'Graph' : 'Step'}</FixedButton>)}
-      </div>
+  return roots;
+}
+
+function filterSteps(steps, needle) {
+  if (!needle) return steps;
+  return steps.flatMap(step => {
+    const children = filterSteps(step.children, needle);
+    return children.length || String(step.span.name || '').toLowerCase().includes(needle) ? [{ ...step, children }] : [];
+  });
+}
+
+function StepIcon({ name }) {
+  return <span className={`span-kind${DETECTORS.has(name) ? ` s-${name}` : ''}`} aria-hidden="true">
+    <Icon name={SPAN_ICON[name] || 'trace'} size={15} />
+  </span>;
+}
+
+export default function TraceSteps({ spans = [], selected, onSelect, findings = [], search }) {
+  const [view, setView] = useState('Flow');
+  const current = useRef(null);
+  useLayoutEffect(() => {
+    current.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [view, selected, search]);
+  const counts = {};
+  for (const f of findings) {
+    const key = f.service || f.method;
+    counts[key] = (counts[key] || 0) + (f.count || 0);
+  }
+  const steps = filterSteps(stepsOf(spans), search.trim().toLowerCase());
+  function renderSteps(nodes) {
+    return nodes.map(({ span, i, children }) => <li key={i}>
+      <button type="button" ref={selected === i ? current : null} className={`span-row${span.status === 'error' ? ' error' : ''}${span.depth ? '' : ' root'}`}
+        aria-pressed={selected === i} title={`${span.name} · ${statusText(span)}`} onClick={() => onSelect(i)}>
+        <StepIcon name={span.name} />
+        <span className="span-name">{span.name}</span>
+        {counts[span.name] ? <span className="span-count" title="Số giá trị phát hiện của span này">{num(counts[span.name])}</span> : null}
+        <span className="span-ms">{duration(span.duration_ms)}</span>
+      </button>
+      {children.length > 0 && <ol>{renderSteps(children)}</ol>}
+    </li>);
+  }
+  return <section className="td-spans" aria-label="Spans">
+    <div className="span-heading">
+      <h3>Bước xử lý</h3>
+      {spans.length > 0 && <ViewSwitch label="Cách xem bước xử lý" options={['Flow', 'Graph']} value={view} onChange={setView} />}
     </div>
-    <div className="panel-body">
-      {!spans.length ? <p className="muted">Trace này chưa lưu các bước xử lý.</p> : <>
-        <p className="muted small">{view === 'graph' ? 'Đường nối thể hiện bước cha → bước con; số thứ tự theo trace đã ghi.' : 'Các bước theo thứ tự trace đã ghi; thanh thời gian tính từ lúc bắt đầu request.'} Bấm một bước để xem chi tiết.</p>
-        <div className="trace-steps-scroll">
-          <div className={view === 'graph' ? 'span-graph' : 'spans'} style={view === 'graph' ? { width: graphWidth, height: steps.length * 82 } : undefined}>
-            {view === 'graph' && <svg width={graphWidth} height={steps.length * 82} aria-hidden="true">
-              {steps.map((step, index) => step.parent === undefined ? null : <path key={index} d={`M${steps[step.parent].depth * 204 + 188} ${step.parent * 82 + 36} H${step.depth * 204 - 8} V${index * 82 + 36} H${step.depth * 204 + 8}`} />)}
-            </svg>}
-            {steps.map(({ span, depth }, index) => {
-              const left = Math.max(0, (span.start_ms || 0) / end * 100);
-              return <button key={index} type="button" className={`${view === 'graph' ? 'span-node' : 'span-row'} ${span.status === 'error' ? 'error' : ''}`}
-                style={view === 'graph' ? { left: depth * 204 + 8, top: index * 82 + 4 } : undefined}
-                aria-pressed={selected === index} aria-controls="trace-step-detail" title={`${span.name} · ${statusText(span)}`} onClick={() => setSelected(index)}>
-                <span className="span-name" style={view === 'step' ? { paddingLeft: depth * 14 } : undefined}>{index + 1}. {span.name}</span>
-                {view === 'step' && <span className="span-track" aria-hidden="true"><i style={{ left: `${left}%`, width: `${Math.max(0, Math.min(Math.max((span.duration_ms || 0) / end * 100, 0.6), 100 - left))}%` }} /></span>}
-                <span className="span-ms">{duration(span.duration_ms)}</span>
-                <span className="span-status">{statusText(span)}</span>
-              </button>;
-            })}
-          </div>
-        </div>
-        {current && <section id="trace-step-detail" className="span-info box" aria-label="Chi tiết bước">
-          <h4>{selected + 1}. {current.name}</h4>
-          <dl className="kv"><dt>Trạng thái</dt><dd>{statusText(current)}</dd><dt>Bắt đầu</dt><dd>+{duration(current.start_ms || 0)}</dd><dt>Thời gian</dt><dd>{duration(current.duration_ms)}</dd></dl>
-          {current.error && <p className="error">{current.error}</p>}
-          <h4>Thuộc tính</h4><pre className="code">{pretty(current.attributes || {})}</pre>
-        </section>}
-      </>}
+    {!spans.length ? <p className="muted">Trace này chưa lưu các bước xử lý.</p>
+      : !steps.length ? <p className="muted">Không có bước phù hợp.</p>
+        : view === 'Graph' ? <SpanGraph steps={steps} selected={selected} onSelect={onSelect} />
+          : <ol className="span-list" aria-label="Flow">{renderSteps(steps)}</ol>}
+  </section>;
+}
+
+// Mỗi lá chiếm một cột. Bước cha nằm giữa các nhánh con.
+function SpanGraph({ steps, selected, onSelect }) {
+  const [zoom, setZoom] = useState(1);
+  const current = useRef(null);
+  const nodes = [], edges = [];
+  let columns = 0, levels = 0;
+  function place(step, level) {
+    const node = { ...step, y: level * 92 + 12 };
+    nodes.push(node);
+    levels = Math.max(levels, level + 1);
+    const children = step.children.map(child => place(child, level + 1));
+    node.x = children.length ? (children[0].x + children.at(-1).x) / 2 : columns++ * 134 + 67;
+    for (const child of children) edges.push({ node, child });
+    node.active = selected === step.i || children.some(child => child.active);
+    return node;
+  }
+  steps.forEach(step => place(step, 0));
+  useLayoutEffect(() => {
+    current.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [selected, zoom, steps]);
+
+  return <section className="span-graph" aria-label="Sơ đồ bước xử lý">
+    <div className="graph-canvas">
+      <svg viewBox={`0 0 ${columns * 134} ${levels * 92 - 30}`} width={`${zoom * 100}%`} height={`${zoom * 100}%`}
+        style={{ maxWidth: columns * 160 * zoom }}>
+        {edges.map(({ node, child }) => <g key={child.i} className={child.active ? 'active' : ''} aria-hidden="true">
+          <path fill="none" stroke="currentColor" strokeWidth="1.5"
+            d={`M${node.x} ${node.y + 38} C${node.x} ${node.y + 65} ${child.x} ${node.y + 65} ${child.x} ${child.y - 6}`} />
+          <path fill="currentColor" d={`M${child.x} ${child.y} l-4 -8 h8 Z`} />
+        </g>)}
+        {nodes.map(({ span, i, x, y, active }) => <foreignObject key={i} x={x - 59} y={y} width="118" height="38">
+          <button type="button" ref={selected === i ? current : null} aria-pressed={selected === i} onClick={() => onSelect(i)}
+            className={`graph-node${active ? ' active' : ''}${span.status === 'error' ? ' error' : ''}`}
+            title={`${span.name} · ${duration(span.duration_ms)} · ${statusText(span)}`}>
+            <StepIcon name={span.name} /><span className="span-name">{span.name}</span>
+          </button>
+        </foreignObject>)}
+      </svg>
+    </div>
+    <div className="graph-controls">
+      <button type="button" aria-label="Vừa khung" title="Vừa khung" onClick={() => setZoom(1)}><Icon name="fit" size={16} /></button>
+      <button type="button" aria-label="Phóng to" title="Phóng to" disabled={zoom >= 3} onClick={() => setZoom(zoom + 0.5)}><Icon name="add" size={16} /></button>
+      <button type="button" aria-label="Thu nhỏ" title="Thu nhỏ" disabled={zoom <= 1} onClick={() => setZoom(zoom - 0.5)}><Icon name="minus" size={16} /></button>
     </div>
   </section>;
 }

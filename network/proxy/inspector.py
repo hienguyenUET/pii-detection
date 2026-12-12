@@ -132,9 +132,9 @@ class Inspector:
     def hosts(self) -> dict:
         snapshot = pipeline.DETECTOR.snapshot()
         if snapshot.endpoints is None:
-            raise ValueError("version policy không có bảng endpoint")
-        return {"version": snapshot.version, "sha256": snapshot.sha256,
-                "hosts": [{"host": h.host, "unknown": h.unknown} for h in snapshot.endpoints.hosts]}
+            raise ValueError("kho policy chưa có bảng endpoint")
+        return {"version": snapshot.version, "sha256": snapshot.sha256, "endpoints_revision": snapshot.endpoints_revision,
+                "hosts": [{"host": h.host} for h in snapshot.endpoints.hosts]}
 
     def health(self) -> tuple[int, dict]:
         detector_module = sys.modules[pipeline.Detector.__module__]
@@ -226,9 +226,10 @@ def load_policy() -> None:
     except (ValueError, OSError, RuntimeError, database.Error) as error:
         sys.exit(f"[inspector] không nạp được bộ từ điển che (data/catalog.json + CSV): {error}")
     if created:
-        print(f"[inspector] đã tạo và kích hoạt policy v{created}", flush=True)
+        print(f"[inspector] đã tạo và kích hoạt bản sửa rule r{created}", flush=True)
     hosts = ", ".join(h.host for h in snapshot.endpoints.hosts) or "(không có)"
-    print(f"[inspector] policy v{snapshot.version} ({snapshot.sha256[:12]}) từ {where}", flush=True)
+    print(f"[inspector] rule r{snapshot.version}, bảng endpoint lần sửa {snapshot.endpoints_revision} "
+          f"({snapshot.sha256[:12]}) từ {where}", flush=True)
     print(f"[inspector] host được giải mã: {hosts}", flush=True)
 
 

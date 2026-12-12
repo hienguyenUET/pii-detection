@@ -10,7 +10,8 @@ Process này ra được internet nên không giữ credential Postgres, không 
 Client đặt HTTP(S) proxy là http://127.0.0.1:8080 và tin CA trong secrets/mitmproxy/ (README). Không cần API key:
 credential của người dùng (OAuth của Claude Code, cookie của web) đi nguyên văn tới provider, chỉ body được che.
 
-- CONNECT / ClientHello tới host KHÔNG có trong bảng endpoint: đi tunnel, proxy không giải mã, không ghi gì.
+- CONNECT / ClientHello tới host KHÔNG có trong bảng endpoint: đi tunnel, proxy không giải mã. Chỉ ghi host, cổng, IP
+  máy, ứng dụng vào traces.db (hosts_seen) cho Traces › Traffic; HTTP thường tới host đó ghi thêm method + path đã chuẩn hoá.
 - Host có trong bảng: giải mã; mỗi request gửi inspector một lần (che / cho qua / chặn theo bảng endpoint).
 - Mọi lỗi (inspector tắt / trả sai, policy, hook của addon) -> chặn. Không hỏi được danh sách host thì từ chối cả
   CONNECT, không giải mã gì.
@@ -20,7 +21,8 @@ Biến môi trường (.env): PROXY_HOST (127.0.0.1; nhiều địa chỉ cách 
 cho VM UTM "Shared Network": địa chỉ chưa có trên máy (VM chưa bật) thì tự nghe khi nó xuất hiện, tự thôi khi nó mất),
 PROXY_PORT (8080), PROXY_CONFDIR (secrets/mitmproxy: CA),
 PROXY_MAX_BODY_BYTES (body request lớn nhất được quét, mặc định 32 MiB; lớn hơn -> chặn), PROXY_INSPECTOR_URL
-(http://127.0.0.1:8092), PROXY_INSPECT_TIMEOUT (300 giây), PROXY_AUDIT_LOG, PROXY_TRACE_DB.
+(http://127.0.0.1:8092), PROXY_INSPECT_TIMEOUT (300 giây), PROXY_AUDIT_LOG, PROXY_TRACE_DB, PROXY_HOSTS_SEEN_KEEP
+(5000 dòng traffic không giải mã trong traces.db).
 """
 import asyncio
 import os
@@ -43,9 +45,11 @@ from mitmproxy.net import encoding  # noqa: E402
 try:  # import từ test (package proxy)
     from . import inspection, traces
     from .inspector_client import InspectorClient, InspectorUnavailable
+    from .seen import normalize_path
 except ImportError:  # chạy trực tiếp: python proxy/interceptor.py
     import inspection  # noqa: E402
     import traces  # noqa: E402
+    from seen import normalize_path  # noqa: E402
     from inspector_client import InspectorClient, InspectorUnavailable  # noqa: E402
 
 HOSTS = [h.strip() for h in os.environ.get("PROXY_HOST", "127.0.0.1").split(",") if h.strip()]
@@ -54,6 +58,7 @@ PORT = int(os.environ.get("PROXY_PORT", "8080"))
 CONFDIR = Path(os.environ.get("PROXY_CONFDIR", ROOT / "secrets" / "mitmproxy"))
 MAX_BODY = int(os.environ.get("PROXY_MAX_BODY_BYTES", str(32 * 1024 * 1024)))
 KEY = "dept"  # flow.metadata[KEY]: Decision của request
+MAX_CONNECT_APPS = 10000  # ứng dụng của CONNECT đang chờ ClientHello (theo id kết nối client)
 
 
 def json_response(status: int, body: bytes) -> http.Response:
@@ -103,22 +108,34 @@ def response_trace(flow: http.HTTPFlow, capture: Capture | None) -> tuple[dict, 
     return head, traces.usage_of(content_type, text, tail_text)
 
 
-def sender(flow: http.HTTPFlow) -> dict:
-    """Máy (IP của kết nối client) và ứng dụng (đoán từ User-Agent) gửi request. Chưa phải danh tính người dùng
-    (giai đoạn 3). Không lỗi được: thiếu thông tin thì để trống."""
+def peer_addr(client) -> str:
+    """IP của kết nối client; không có thì chuỗi rỗng."""
     try:
-        peer = flow.client_conn.peername
+        peer = client.peername
         addr = str(peer[0]) if peer else ""
     except Exception:
         addr = ""
-    if addr.startswith("::ffff:"):  # IPv4 qua socket IPv6
-        addr = addr[7:]
+    return addr[7:] if addr.startswith("::ffff:") else addr  # IPv4 qua socket IPv6
+
+
+def sender(flow: http.HTTPFlow) -> dict:
+    """Máy (IP của kết nối client) và ứng dụng (đoán từ User-Agent) gửi request. Chưa phải danh tính người dùng
+    (giai đoạn 3). Không lỗi được: thiếu thông tin thì để trống."""
+    addr = peer_addr(flow.client_conn)
     return {"client_addr": addr[:64], "client_app": inspection.client_app(flow.request.headers.get("user-agent"))}
 
 
 class Interceptor:
-    def __init__(self, client: InspectorClient | None = None, max_body: int = MAX_BODY):
-        self.client, self.max_body = client or InspectorClient(), max_body
+    def __init__(self, client: InspectorClient | None = None, max_body: int = MAX_BODY,
+                 recorder: traces.HostRecorder | None = None):
+        self.client, self.max_body, self.recorder = client or InspectorClient(), max_body, recorder
+        self._connect_apps: dict[str, str] = {}  # id kết nối client -> ứng dụng theo User-Agent của CONNECT
+
+    def note_host(self, kind: str, host: str | None, port, client, app: str = "", method: str = "",
+                  path: str = "") -> None:
+        """Ghi traffic không giải mã (Traces › Traffic). Không bao giờ ném lỗi."""
+        if self.recorder is not None and host:
+            self.recorder.add(kind, host, port, method, path, peer_addr(client), app)
 
     def declared(self, host: str | None) -> bool | None:
         return self.client.declared(host)
@@ -127,8 +144,14 @@ class Interceptor:
     async def http_connect(self, flow: http.HTTPFlow) -> None:
         """CONNECT: kho policy lỗi -> từ chối (không biết host nào phải giải mã, không cho đi tunnel)."""
         try:
+            app = inspection.client_app(flow.request.headers.get("user-agent"))
             if await asyncio.to_thread(self.declared, flow.request.host) is None:
                 flow.response = http.Response.make(503, b"Proxy: khong kiem tra duoc policy, ket noi bi chan\n")
+                self.note_host("refused", flow.request.host, flow.request.port, flow.client_conn, app)
+            elif self.recorder is not None:
+                if len(self._connect_apps) >= MAX_CONNECT_APPS:  # kết nối không có ClientHello (không phải TLS)
+                    self._connect_apps.clear()
+                self._connect_apps[flow.client_conn.id] = app
         except Exception:
             flow.response = http.Response.make(503, b"Proxy: loi, ket noi bi chan\n")
 
@@ -143,6 +166,14 @@ class Interceptor:
             data.ignore_connection = bool(results) and all(r is False for r in results)
         except Exception:
             data.ignore_connection = False
+            return
+        try:
+            client = data.context.client
+            app = self._connect_apps.pop(client.id, "")
+            if data.ignore_connection:
+                self.note_host("tunnel", hosts[0], address[1] if address else 443, client, app)
+        except Exception as error:  # chỉ là thống kê: không đổi quyết định tunnel
+            print(f"[proxy] không ghi được host đi tunnel: {type(error).__name__}", flush=True)
 
     # --- request ---------------------------------------------------------------------------------------------------
     async def requestheaders(self, flow: http.HTTPFlow) -> None:
@@ -171,8 +202,11 @@ class Interceptor:
                                           or await asyncio.to_thread(self.declared, header) is not False):
             # Host header khác host đang kết nối tới (domain fronting): không đoán, chặn.
             return self.reply_block(flow, 421, f"Host header {header} không khớp kết nối tới {host}", "format")
-        if declared is False:
-            return  # HTTP thường tới host không khai báo: không xem, không ghi, không gửi inspector
+        if declared is False:  # HTTP thường tới host không khai báo: không gửi inspector, chỉ ghi host + path
+            who = sender(flow)
+            self.note_host("http", host, request.port, flow.client_conn, who["client_app"], request.method,
+                           normalize_path(request.path))
+            return
         try:
             raw = request.content or b""  # đã giải nén theo content-encoding
         except ValueError as error:
@@ -323,7 +357,8 @@ async def serve() -> None:
             traces.connect(traces.TRACE_DB).close()
         except Exception as error:
             print(f"[proxy] cảnh báo: không mở được {traces.TRACE_DB}: {type(error).__name__}", flush=True)
-    master.addons.add(Interceptor(client))
+    recorder = traces.HostRecorder().start() if traces.KEEP > 0 and traces.HOSTS_KEEP > 0 else None
+    master.addons.add(Interceptor(client, recorder=recorder))
     master.options.update(termlog_verbosity="warn", http3=False, mode=listen_modes(listening, PORT))
     urls = ", ".join(f"http://{h}:{PORT}" for h in listening)
     print(f"[proxy] mitmproxy nghe tại {urls}  CA: {CONFDIR / 'mitmproxy-ca-cert.pem'}  "
@@ -335,6 +370,8 @@ async def serve() -> None:
     finally:
         if watcher:
             watcher.cancel()
+        if recorder:
+            recorder.stop()
 
 
 def main() -> None:

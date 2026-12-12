@@ -2,9 +2,12 @@
 import copy
 import json
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from proxy import pipeline
 from proxy.endpoints import parse_endpoints
-from proxy.parsers import error_body, fields_for
+from proxy.parsers import error_body, error_style, text_fields
 from proxy.rules_loader import RULES_DIR
 
 BASE = {
@@ -41,19 +44,46 @@ class EndpointsTest(unittest.TestCase):
 
     def test_hosts_and_wildcards(self):
         parsed = parse_endpoints(BASE)
-        self.assertEqual(parsed.host("app.example.com").unknown, "pass")
-        self.assertEqual(parsed.host("api.anthropic.com").unknown, "block")  # mặc định
+        self.assertEqual(parsed.host("app.example.com").host, "*.example.com")
+        self.assertEqual(parsed.host("api.anthropic.com").host, "api.anthropic.com")
+        # "unknown": "pass" cũ được đọc rồi bỏ qua; host không ghi action thì cho qua.
+        self.assertEqual(parsed.host("app.example.com")[1:3], ("pass", None))
         self.assertIsNone(parsed.host("example.com"))  # *.example.com không gồm chính example.com
         self.assertIsNone(parsed.host("evil-anthropic.com"))
+
+    def test_sub_endpoint_wins_over_host_action(self):
+        # Host (endpoint cha) chặn, sub-endpoint cho qua: request khớp sub-endpoint vẫn được cho qua.
+        parsed = parse_endpoints(config(
+            hosts=[{"host": "blocked.example", "action": "block"},
+                   {"host": "masked.example", "action": "mask", "parser": "anthropic_messages"},
+                   {"host": "open.example"}],
+            endpoints=[{"id": "ok", "host": "blocked.example", "method": "POST", "path": "/allowed/.*",
+                        "action": "pass"},
+                       {"id": "no", "host": "open.example", "path": "/secret", "action": "block"}]))
+        self.assertEqual(parsed.match("blocked.example", "POST", "/allowed/x").id, "ok")
+        host_rule = parsed.match("blocked.example", "GET", "/other")
+        self.assertEqual((host_rule.action, host_rule.sub, host_rule.id), ("block", False, "blocked.example"))
+        self.assertEqual(parsed.match("blocked.example", "GET", "/allowed/x").action, "block")  # sai method
+        masked = parsed.match("masked.example", "POST", "/v1/messages")
+        self.assertEqual((masked.action, masked.parser, masked.sub), ("mask", "anthropic_messages", False))
+        self.assertIsNone(parsed.match("open.example", "POST", "/v1/x"))  # host cho qua (mặc định)
+        self.assertEqual(parsed.match("open.example", "GET", "/secret").id, "no")
+
+    def test_mask_needs_no_parser(self):
+        parsed = parse_endpoints(config(hosts=[{"host": "web.example", "action": "mask"}],
+                                        endpoints=[{"id": "x", "host": "web.example", "path": "/", "action": "mask"}]))
+        self.assertEqual((parsed.match("web.example", "POST", "/").parser,
+                          parsed.match("web.example", "POST", "/other").action), (None, "mask"))
 
     def test_invalid_configs_are_rejected(self):
         bad = [
             config(hosts=[{"host": "bad host"}]),
             config(hosts=[{"host": "a.com"}, {"host": "A.com"}]),
             config(hosts=[{"host": "a.com", "unknown": "maybe"}]),
+            config(hosts=[{"host": "a.com", "action": "pass", "parser": "anthropic_messages"}]),
+            config(hosts=[{"host": "a.com", "action": "maybe"}]),
             config(endpoints=[{"id": "x", "host": "other.com", "path": "/", "action": "pass"}]),
             config(endpoints=[{"id": "x", "host": "api.anthropic.com", "path": "(", "action": "pass"}]),
-            config(endpoints=[{"id": "x", "host": "api.anthropic.com", "path": "/", "action": "mask"}]),
             config(endpoints=[{"id": "x", "host": "api.anthropic.com", "path": "/", "action": "mask",
                                "parser": "không_có"}]),
             config(endpoints=[{"id": "x", "host": "api.anthropic.com", "path": "/", "action": "pass",
@@ -71,20 +101,52 @@ class EndpointsTest(unittest.TestCase):
 
 
 class ParsersTest(unittest.TestCase):
-    def test_fields_by_path(self):
-        self.assertEqual(fields_for("anthropic_messages", "/v1/messages", {}), ("system", "messages"))
-        self.assertEqual(fields_for("openai_api", "/v1/chat/completions", {}), ("messages",))
-        self.assertEqual(fields_for("openai_api", "/backend-api/codex/responses", {}),
-                         ("instructions", "input", "prompt"))
-        with self.assertRaises(ValueError):
-            fields_for("openai_api", "/v1/embeddings", {})
-        with self.assertRaises(ValueError):
-            fields_for("không_có", "/", {})
+    def test_text_fields_skip_request_config(self):
+        # Không còn parser: quét mọi khoá top-level trừ cấu hình request và khoá *_id.
+        anthropic = {"model": "x", "max_tokens": 1, "system": "s", "messages": [], "tools": [], "metadata": {},
+                     "thinking": {}, "stream": True}
+        self.assertEqual(text_fields(anthropic), ("system", "messages"))
+        responses = {"model": "x", "instructions": "i", "input": [], "prompt_cache_key": "k", "store": False,
+                     "include": [], "reasoning": {}, "text": {}}
+        self.assertEqual(text_fields(responses), ("instructions", "input"))
+        web = {"action": "next", "messages": [], "conversation_id": "c", "parent_message_id": "p",
+               "websocketRequestId": "w", "prompt_text": "Nguyễn Văn An"}
+        self.assertEqual(text_fields(web), ("action", "messages", "prompt_text"))
 
     def test_error_styles(self):
+        self.assertEqual(error_style("openai_api", "api.anthropic.com"), "openai")  # parser cũ thắng host
+        self.assertEqual(error_style(None, "api.anthropic.com"), "anthropic")
+        self.assertEqual(error_style(None, "claude.ai"), "anthropic")
+        self.assertEqual(error_style(None, "chatgpt.com"), "openai")
+        self.assertEqual(error_style(None, "evil-openai.com"), "plain")
         self.assertEqual(error_body("anthropic", "permission_error", "x")["error"]["type"], "permission_error")
         self.assertIsNone(error_body("openai", "permission_error", "x")["error"]["code"])
         self.assertEqual(error_body("plain", "k", "m"), {"error": {"type": "k", "message": "m"}})
+
+
+class IndependentActionsTest(unittest.TestCase):
+    """Hành động của endpoint cha và sub-endpoint độc lập: cha chặn thì sub-endpoint cho qua vẫn qua, và ngược lại."""
+
+    def decide(self, table: dict, host: str, method: str, path: str):
+        snapshot = SimpleNamespace(version=1, sha256="ab" * 32, endpoints=parse_endpoints(table),
+                                   endpoints_revision=1)
+        with patch.object(pipeline, "DETECTOR", SimpleNamespace(snapshot=lambda: snapshot)):
+            return pipeline.inspect(host, method, path, {}, b'{"x": "y"}')
+
+    def test_parent_block_child_pass(self):
+        table = {"hosts": [{"host": "ai.example", "action": "block"}], "endpoints": [
+            {"id": "ok", "host": "ai.example", "method": "POST", "path": "/allowed", "action": "pass"}]}
+        child = self.decide(table, "ai.example", "POST", "/allowed")
+        self.assertEqual((child.action, child.endpoint, child.rule_action), ("forward", "ok", "pass"))
+        parent = self.decide(table, "ai.example", "POST", "/other")
+        self.assertEqual((parent.action, parent.blocked_by), ("block", "endpoint"))
+
+    def test_parent_pass_child_block(self):
+        table = {"hosts": [{"host": "ai.example"}], "endpoints": [
+            {"id": "no", "host": "ai.example", "method": "*", "path": "/secret/.*", "action": "block"}]}
+        child = self.decide(table, "ai.example", "GET", "/secret/x")
+        self.assertEqual((child.action, child.endpoint, child.blocked_by), ("block", "no", "endpoint"))
+        self.assertEqual(self.decide(table, "ai.example", "POST", "/public").action, "forward")
 
 
 if __name__ == "__main__":

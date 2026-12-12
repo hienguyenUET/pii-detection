@@ -43,7 +43,7 @@ def post(port: int, path: str, body: bytes, headers=None) -> tuple[int, dict]:
 
 class InspectorApiTest(unittest.TestCase):
     def setUp(self):
-        snapshot = SimpleNamespace(version=7, sha256="ab" * 32, endpoints=ENDPOINTS)
+        snapshot = SimpleNamespace(version=7, sha256="ab" * 32, endpoints=ENDPOINTS, endpoints_revision=3)
         patcher = patch.object(pipeline, "DETECTOR", SimpleNamespace(snapshot=lambda: snapshot))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -242,7 +242,7 @@ class InspectorClientTest(unittest.TestCase):
 
         def answer():
             calls.append(1)
-            return {"version": 1, "hosts": [{"host": "api.anthropic.com", "unknown": "block"}]}
+            return {"version": 1, "hosts": [{"host": "api.anthropic.com"}]}
         FakeInspector.answer = answer
         self.assertTrue(self.client.declared("api.anthropic.com"))
         self.assertFalse(self.client.declared("google.com"))

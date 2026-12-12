@@ -7,12 +7,14 @@ và Monitoring › Service: uptime / downtime, restart service (docs/design/2026
     cd network && uv run admin/server.py                              # http://127.0.0.1:8070
     cd network && uv run admin/users.py add <tên> --role admin       # tạo tài khoản (hỏi mật khẩu)
 
-Đăng nhập bằng accounts.users (role dept_admin). Bảng endpoint là một phần của version policy (schema policy, cùng
-chuỗi kết nối với proxy): mỗi lần lưu là một version mới, người sửa ghi vào author; proxy nhận version kích hoạt trong
-vòng vài giây. Role viewer chỉ xem; admin được lưu, kích hoạt, xoá danh sách đã gặp.
+Đăng nhập bằng accounts.users (role dept_admin). Schema policy dùng chung chuỗi kết nối với proxy
+(docs/design/2026-12-11-live-rules-endpoint-config.md): sửa bảng endpoint là ghi ngay (không thuộc version); mỗi thao
+tác sửa rule PII tạo một bản sửa và kích hoạt ngay; version là bản chụp rule hiện có, tạo lúc nào cũng được. Người sửa
+ghi vào author; proxy nhận thay đổi trong vài giây. Role viewer chỉ xem; admin được sửa, tạo / kích hoạt version, xoá
+danh sách đã gặp.
 
 Không chạm dữ liệu chưa che: endpoint đã gặp chỉ có host, method, path đã chuẩn hoá và tên khoá của body; trace chỉ có
-body đã che (đọc traces.db CHỈ ĐỌC, PROXY_TRACE_DB). Trace có phản hồi của provider và giá trị policy cho gửi nguyên
+body đã che (đọc traces.db CHỈ ĐỌC, PROXY_TRACE_DB; thao tác ghi duy nhất là admin xoá bảng hosts_seen ở Traces › Traffic). Trace có phản hồi của provider và giá trị policy cho gửi nguyên
 văn, nên viewer chỉ xem số liệu + danh sách (không câu hỏi xem trước, không tìm trong nội dung, không thấy IP của
 máy gửi); chi tiết và xuất chỉ admin. Monitoring chỉ có số liệu (bảng metrics, không có IP): mọi tài khoản xem được.
 Chạy riêng với proxy: `uv run admin` (admin/dev.py, tự tải lại khi sửa code; đặt ADMIN_DEV_RELOAD=1 để mở GET
@@ -46,11 +48,12 @@ from admin import logs as service_logs  # noqa: E402
 from admin import monitoring as version_params  # noqa: E402
 from admin.services import ServiceError, Services  # noqa: E402
 from admin.accounts import Accounts  # noqa: E402
-from proxy import database, parsers, traces  # noqa: E402
-from proxy.endpoints import ACTIONS, METHODS, UNKNOWN, parse_endpoints  # noqa: E402
+from proxy import database, traces  # noqa: E402
+from proxy.endpoints import ACTIONS, METHODS, parse_endpoints  # noqa: E402
 from proxy.policy_store import Conflict, PolicyStore  # noqa: E402
 from proxy.seen import path_regex  # noqa: E402
 from proxy.rules_loader import DETECTION_DEFAULTS  # noqa: E402
+from proxy import keyrules  # noqa: E402
 
 HOST = os.environ.get("ADMIN_HOST", "127.0.0.1")
 PORT = int(os.environ.get("ADMIN_PORT", "8070"))
@@ -69,6 +72,8 @@ HEADERS = {
 
 TRACE_FILTERS = ("q", "deep", "action", "method", "label", "model", "outcome", "range", "from", "to", "cursor", "limit",
                  "host", "endpoint", "path", "provider", "result", "service", "version", "app", "client", "blocked_by")
+ACTIVITY_FILTERS = ("type", "range", "from", "to", "q", "result", "version", "blocked_by", "endpoint", "app",
+                    "limit", "cursor")  # GET /api/activity
 ADMIN_ONLY_FILTERS = ("client",)  # lọc theo IP của máy: viewer không thấy IP nên không lọc được
 MONITOR_FILTERS = ("range", "from", "to", "version", "endpoint", "app", "model", "result", "blocked_by")
 TRACE_ID = re.compile(r"[0-9a-f]{12}")
@@ -107,19 +112,18 @@ class LoginThrottle:
 
 
 def describe_rule(endpoints, host: str, method: str, path: str, has_body: bool = True) -> dict:
-    """Proxy sẽ làm gì với request này theo bảng endpoint (dùng chung cho "Đã gặp" và "Thử")."""
+    """Proxy sẽ làm gì với request này theo bảng endpoint (cột "Hiện tại" của Traces › Traffic)."""
     declared = endpoints.host(host)
     if declared is None:
         return {"decision": "tunnel", "endpoint": None, "label": "Không giải mã (tunnel)"}
     rule = endpoints.match(host, method, path)
     if rule is not None:
-        labels = {"mask": f"Che ({rule.parser})", "pass": "Cho qua, không quét", "block": "Chặn"}
-        return {"decision": rule.action, "endpoint": rule.id, "label": labels[rule.action]}
+        labels = {"mask": "Che PII", "pass": "Cho qua, không quét", "block": "Chặn"}
+        label = labels[rule.action] + ("" if rule.sub else " (theo host)")
+        return {"decision": rule.action, "endpoint": rule.id, "label": label}
     if not has_body:
         return {"decision": "nobody", "endpoint": None, "label": "Cho qua (không có body)"}
-    if declared.unknown == "pass":
-        return {"decision": "unknown-pass", "endpoint": None, "label": "Chưa cấu hình: host cho qua"}
-    return {"decision": "unknown-block", "endpoint": None, "label": "Chưa cấu hình: bị chặn"}
+    return {"decision": "default", "endpoint": None, "label": "Cho qua (theo host, không quét)"}
 
 
 class Admin:
@@ -171,6 +175,14 @@ class Admin:
         parsed = parse_qs(query, keep_blank_values=False)
         return {key: values[-1][:500] for key, values in parsed.items() if key in TRACE_FILTERS}
 
+    def activity(self, user: dict, query: str) -> dict:
+        """Danh sách hợp nhất trace + traffic không giải mã (docs/design/2026-12-12-traces-monitoring-redesign.md).
+        Admin và viewer đều xem; viewer không có client_addr. Cursor dài nên cắt ở mức riêng."""
+        full = user["role"] == "admin"
+        params = {key: values[-1][:traces.ACTIVITY_CURSOR_MAX]
+                  for key, values in parse_qs(query, keep_blank_values=False).items() if key in ACTIVITY_FILTERS}
+        return self.read_traces(lambda: traces.activity(params, self.trace_db(), full=full))
+
     def traces(self, user: dict, query: str) -> dict:
         full = user["role"] == "admin"
         params = self.trace_params(query)
@@ -217,7 +229,7 @@ class Admin:
         except (database.Error, RuntimeError) as error:
             print(f"[admin] không đọc được version policy cho Monitoring: {type(error).__name__}", flush=True)
             return None
-        return {"versions": [{k: v.get(k) for k in ("version", "created_at", "author", "note", "active")}
+        return {"versions": [{k: v.get(k) for k in ("version", "created_at", "author", "note", "active", "tags")}
                              for v in versions],
                 "activations": [{"at": e["at"], "version": e["version"], "author": e["author"]}
                                 for e in events if e["action"] == "activate"]}
@@ -246,11 +258,13 @@ class Admin:
             data = {"versions": [{"version": v, "totals": None} for v in versions], "window": None, "empty": True}
         contents, meta = {}, {}
         try:
+            tags = {v["version"]: v["tags"] for v in self.policy.versions()}
             for version in versions:
                 found = self.policy.get(version)
                 if found is not None:
-                    contents[version] = found["content"]
+                    contents[version] = {k: v for k, v in found["content"].items() if k != "endpoints"}
                     meta[version] = {k: found.get(k) for k in ("created_at", "author", "note", "active", "sha256")}
+                    meta[version]["tags"] = tags.get(version, [])
         except (database.Error, RuntimeError) as error:
             print(f"[admin] không đọc được version policy để so sánh: {type(error).__name__}", flush=True)
             contents = None
@@ -284,80 +298,80 @@ class Admin:
             raise HttpError(503, "kho policy chưa có version nào (chạy proxy một lần để nạp)")
         return current
 
+    # Tab PII gửi một phần rule mỗi lần (POST /api/rules); "detection" (tab NER / OCR) nằm trong phần policy.
+    RULE_PARTS = ("dictionary", "regex", "names", "keys", "detection")
+
     def endpoints(self) -> dict:
-        current = self.active()
-        return {"version": current["version"], "sha256": current["sha256"],
-                "activated_at": current.get("activated_at"), "activated_by": current.get("activated_by"),
-                "endpoints": current["content"].get("endpoints") or {"hosts": [], "endpoints": []},
-                "parsers": parsers.describe(), "actions": list(ACTIONS), "methods": list(METHODS),
-                "unknown": list(UNKNOWN)}
+        """Bảng endpoint proxy đang dùng (không thuộc version)."""
+        try:
+            table = self.policy.endpoints()
+        except ValueError as error:
+            raise HttpError(503, f"kho policy: {error}") from None
+        return {"endpoints": table["content"], "revision": table["revision"], "updated_at": table["updated_at"],
+                "updated_by": table["updated_by"], "actions": list(ACTIONS), "methods": list(METHODS)}
+
+    @staticmethod
+    def number(data: dict, key: str, what: str) -> int:
+        value = data.get(key)
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise HttpError(400, f"thiếu {key} ({what})")
+        return value
 
     def save_endpoints(self, user: dict, data: dict) -> dict:
+        """Ghi cả bảng endpoint, proxy dùng ngay."""
         value = data.get("endpoints")
         try:
             parse_endpoints(value)
         except ValueError as error:
             raise HttpError(400, f"Bảng endpoint không hợp lệ: {error}") from None
-        note = str(data.get("note") or "").strip()[:300] or "sửa bảng endpoint qua Admin UI"
-        base = data.get("base_version")
-        if not isinstance(base, int) or isinstance(base, bool):
-            raise HttpError(400, "thiếu base_version (version đang sửa)")
+        revision = self.number(data, "revision", "lần sửa bảng endpoint đang xem")
+        note = str(data.get("note") or "").strip()[:300]
         try:
-            version, created = self.policy.save_section("endpoints", value, user["username"], note, base,
-                                                        activate=data.get("activate") is True)
+            revision = self.policy.save_endpoints(value, user["username"], revision, note)
         except Conflict as error:
-            raise HttpError(409, f"Đã có người kích hoạt version khác ({error}). Tải lại rồi sửa tiếp.") from None
+            raise HttpError(409, f"Bảng endpoint vừa được người khác sửa ({error}). Đã tải lại, sửa lại nếu cần.") from None
         except ValueError as error:
             raise HttpError(400, str(error)) from None
-        return {"version": version, "created": created, "activated": data.get("activate") is True}
+        return {"revision": revision}
 
     def rules(self) -> dict:
         current = self.active()
         content = current["content"]
-        return {"version": current["version"], "rules": {key: content[key] for key in
-                ("regex", "dictionary", "names")},
-                "detection": {**DETECTION_DEFAULTS, **content["policy"].get("detection", {})}}
+        # keys: bản sửa cũ chưa có phần này = chưa có rule theo khoá. key_meta: danh sách khoá kỹ thuật cho ô Thử (chạy
+        # trong trình duyệt, cùng danh sách với inspector).
+        return {"revision": current["version"], "rules": {key: content[key] for key in ("regex", "dictionary", "names")}
+                | {"keys": content.get("keys") or {"rules": []}},
+                "detection": {**DETECTION_DEFAULTS, **content["policy"].get("detection", {})},
+                "key_meta": keyrules.meta()}
 
-    def save_rules(self, user: dict, data: dict) -> dict:
-        values, base = data.get("rules"), data.get("base_version")
-        if not isinstance(values, dict) or set(values) != {"regex", "dictionary", "names"}:
-            raise HttpError(400, "rules phải gồm regex, dictionary, names")
-        if not isinstance(base, int) or isinstance(base, bool):
-            raise HttpError(400, "thiếu base_version (version đang sửa)")
-        if not isinstance(data.get("detection"), dict):
-            raise HttpError(400, "thiếu ngưỡng detection")
+    def save_rule(self, user: dict, data: dict) -> dict:
+        """Một thao tác sửa rule = một bản sửa mới, kích hoạt ngay."""
+        section, value = data.get("section"), data.get("value")
+        if section not in self.RULE_PARTS:
+            raise HttpError(400, f"section phải là một trong {', '.join(self.RULE_PARTS)}")
+        base = self.number(data, "revision", "bản sửa rule đang xem")
         current = self.active()
         if current["version"] != base:
-            raise HttpError(409, "Đã có người kích hoạt version khác. Tải lại rồi sửa tiếp.")
-        policy = {**current["content"]["policy"], "detection": data["detection"]}
-        note = str(data.get("note") or "").strip()[:300] or "sửa rule che dữ liệu qua Admin UI"
+            raise HttpError(409, "Rule vừa được người khác sửa. Đã tải lại, sửa lại nếu cần.")
+        if section == "detection":
+            if not isinstance(value, dict):
+                raise HttpError(400, "ngưỡng detection không hợp lệ")
+            section, value = "policy", {**current["content"]["policy"], "detection": value}
+        note = str(data.get("note") or "").strip()[:300] or f"sửa {data['section']} qua Admin UI"
         try:
-            version, created = self.policy.save_sections({**values, "policy": policy}, user["username"], note, base,
-                                                        activate=data.get("activate") is True)
+            revision, _ = self.policy.save_sections({section: value}, user["username"], note, base, activate=True)
         except Conflict as error:
-            raise HttpError(409, f"Đã có người kích hoạt version khác ({error}). Tải lại rồi sửa tiếp.") from None
+            raise HttpError(409, f"Rule vừa được người khác sửa ({error}). Đã tải lại, sửa lại nếu cần.") from None
         except ValueError as error:
             raise HttpError(400, str(error)) from None
-        return {"version": version, "created": created, "activated": data.get("activate") is True}
+        return {"revision": revision}
 
-    def check(self, data: dict) -> dict:
-        """Thử một request với bảng đang soạn (chưa lưu)."""
-        try:
-            endpoints = parse_endpoints(data.get("endpoints"))
-        except ValueError as error:
-            raise HttpError(400, f"Bảng endpoint không hợp lệ: {error}") from None
-        url = str(data.get("url") or "").strip()
-        match = re.fullmatch(r"(?:https?://)?([^/:?#]+)(?::\d+)?(/[^#]*)?", url)
-        if not match:
-            raise HttpError(400, "URL dạng https://host/path")
-        method = str(data.get("method") or "POST").upper()
-        return describe_rule(endpoints, match.group(1).lower(), method, match.group(2) or "/",
-                             data.get("has_body", True) is not False)
-
-    def seen(self) -> dict:
+    def seen(self, full: bool = True) -> dict:
+        """Traces › Traffic (API History cũ): endpoint đã gặp trên host được giải mã (Postgres) và traffic không giải mã (traces.db,
+        hosts_seen; viewer không thấy IP). traces.db chưa có / bản cũ / lỗi thì danh sách host rỗng kèm lý do."""
         current = self.active()
         try:
-            endpoints = parse_endpoints(current["content"].get("endpoints"))
+            endpoints = parse_endpoints(self.policy.endpoints()["content"])
         except ValueError:
             endpoints = None
         rows = []
@@ -371,18 +385,47 @@ class Admin:
             item["now"] = describe_rule(endpoints, row["host"], row["method"], sample, has_body) if endpoints else None
             item["suggest_path"] = path_regex(row["path"])
             rows.append(item)
-        return {"version": current["version"], "rows": rows}
+        hosts, hosts_error = [], None
+        try:
+            hosts = self.read_traces(lambda: traces.hosts(self.trace_db(), full=full))
+        except traces.NoTraces:
+            pass
+        except HttpError as error:
+            hosts_error = str(error)
+        return {"version": current["version"], "rows": rows, "hosts": hosts, "hosts_error": hosts_error}
+
+    def clear_seen(self) -> dict:
+        """Xoá Traces › Traffic: endpoint đã gặp (Postgres) và traffic không giải mã (hosts_seen trong traces.db)."""
+        deleted = self.policy.forget_seen()
+        try:
+            hosts = traces.clear_hosts(self.trace_db())
+        except sqlite3.Error as error:
+            print(f"[admin] không xoá được hosts_seen: {type(error).__name__}", flush=True)
+            raise HttpError(503, f"Đã xoá {deleted} endpoint, nhưng không xoá được danh sách host trong traces.db") from None
+        return {"deleted": deleted, "hosts_deleted": hosts}
 
     def versions(self) -> dict:
-        return {"versions": self.policy.versions(), "events": self.policy.events(30)}
+        """Version (bản chụp rule), bản sửa đang chạy và lịch sử."""
+        current = self.active()
+        tags = self.policy.tags()
+        latest = tags[0]["version"] if tags else None
+        return {"versions": tags, "events": self.policy.events(30), "revision": current["version"],
+                "tagged": any(t["version"] == current["version"] for t in tags), "latest_revision": latest}
 
-    def activate(self, user: dict, version: int, data: dict) -> dict:
-        note = str(data.get("note") or "").strip()[:300] or "kích hoạt qua Admin UI"
+    def create_version(self, user: dict, data: dict) -> dict:
+        note = str(data.get("note") or "").strip()[:300]
         try:
-            self.policy.activate(version, user["username"], note)
+            return {"version": self.policy.tag(user["username"], note)}
         except ValueError as error:
             raise HttpError(400, str(error)) from None
-        return {"version": version, "activated": True}
+
+    def activate(self, user: dict, tag: int, data: dict) -> dict:
+        note = str(data.get("note") or "").strip()[:300]
+        try:
+            revision = self.policy.activate_tag(tag, user["username"], note)
+        except ValueError as error:
+            raise HttpError(400, str(error)) from None
+        return {"version": tag, "revision": revision, "activated": True}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -479,6 +522,8 @@ class Handler(BaseHTTPRequestHandler):
         query = self.path.split("?", 1)[1] if "?" in self.path else ""
         if path == "/api/traces":
             return self.json(200, self.admin.traces(user, query))
+        if path == "/api/activity":
+            return self.json(200, self.admin.activity(user, query))
         if path == "/api/monitoring":
             return self.json(200, self.admin.monitoring(query))
         if path == "/api/logs":
@@ -505,7 +550,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise HttpError(404, "không có trace này")
             return self.json(200, self.admin.trace(match.group(1)))
         routes = {"/api/me": lambda: {"username": user["username"], "role": user["role"]},
-                  "/api/endpoints": self.admin.endpoints, "/api/seen": self.admin.seen,
+                  "/api/endpoints": self.admin.endpoints,
+                  "/api/seen": lambda: self.admin.seen(user["role"] == "admin"),
                   "/api/versions": self.admin.versions}
         if path not in routes:
             raise HttpError(404, f"Không có API {path} (Admin UI có thể đang chạy bản cũ: khởi động lại)")
@@ -517,16 +563,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.login(data)
         if path == "/api/logout":
             return self.json(200, {"ok": True}, self.cookie("", 0))
-        if path == "/api/check":
-            self.need()
-            return self.json(200, self.admin.check(data))
         user = self.need("admin")
         if path == "/api/endpoints":
             return self.json(200, self.admin.save_endpoints(user, data))
         if path == "/api/rules":
-            return self.json(200, self.admin.save_rules(user, data))
+            return self.json(200, self.admin.save_rule(user, data))
+        if path == "/api/versions":
+            return self.json(200, self.admin.create_version(user, data))
         if path == "/api/seen/clear":
-            return self.json(200, {"deleted": self.admin.policy.forget_seen()})
+            return self.json(200, self.admin.clear_seen())
         if match := re.fullmatch(r"/api/services/([a-z]{1,20})/restart", path):
             return self.json(202, self.admin.restart_service(user, match.group(1)))
         if match := re.fullmatch(r"/api/versions/(\d{1,9})/activate", path):

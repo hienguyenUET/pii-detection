@@ -1,0 +1,1052 @@
+{
+ "_comment": [
+  "Ca kiểm thử chung cho rule theo khoá JSON và parser prompt: proxy/test_keys.py (Python, logic thật của inspector) và admin/ui/tests/selector.test.js (bản JS của ô Thử trên Admin UI) cùng đọc file này để hai bản không lệch nhau.",
+  "meta: danh sách khoá kỹ thuật của Python (test_keys kiểm tra còn khớp); Admin UI nhận cùng danh sách qua /api/rules.",
+  "keys[].hits: đường dẫn -> nhãn của các giá trị bị rule theo khoá thay. parsers[].prompts: phần prompt gộp (null = không parser nào dùng được, NER / OCR toàn bộ)."
+ ],
+ "meta": {
+  "reserved": [
+   "arguments",
+   "body",
+   "cachecontrol",
+   "callid",
+   "container",
+   "content",
+   "contents",
+   "contextmanagement",
+   "data",
+   "document",
+   "encryptedcontent",
+   "file",
+   "filedata",
+   "fileid",
+   "fileurl",
+   "frequencypenalty",
+   "function",
+   "id",
+   "image",
+   "imageurl",
+   "include",
+   "index",
+   "input",
+   "instructions",
+   "items",
+   "key",
+   "logprobs",
+   "maxcompletiontokens",
+   "maxoutputtokens",
+   "maxtokens",
+   "mcpservers",
+   "mediatype",
+   "message",
+   "messages",
+   "metadata",
+   "modalities",
+   "model",
+   "n",
+   "name",
+   "output",
+   "paralleltoolcalls",
+   "parts",
+   "presencepenalty",
+   "previousresponseid",
+   "prompt",
+   "promptcachekey",
+   "reasoning",
+   "responseformat",
+   "role",
+   "seed",
+   "servicetier",
+   "signature",
+   "source",
+   "status",
+   "stopsequences",
+   "store",
+   "stream",
+   "streamoptions",
+   "summary",
+   "system",
+   "temperature",
+   "text",
+   "thinking",
+   "toolcallid",
+   "toolcalls",
+   "toolchoice",
+   "tools",
+   "tooluseid",
+   "topk",
+   "topp",
+   "truncation",
+   "type",
+   "url",
+   "user",
+   "value",
+   "variables"
+  ],
+  "skip_keys": [
+   "cache_control",
+   "call_id",
+   "data",
+   "encrypted_content",
+   "file_data",
+   "file_id",
+   "file_url",
+   "id",
+   "image_url",
+   "media_type",
+   "name",
+   "role",
+   "signature",
+   "tool_call_id",
+   "tool_use_id",
+   "type",
+   "url"
+  ],
+  "skip_types": [
+   "reasoning",
+   "redacted_thinking",
+   "thinking"
+  ],
+  "top_keys": [
+   "container",
+   "context_management",
+   "frequency_penalty",
+   "include",
+   "logprobs",
+   "max_completion_tokens",
+   "max_output_tokens",
+   "max_tokens",
+   "mcp_servers",
+   "metadata",
+   "modalities",
+   "model",
+   "n",
+   "parallel_tool_calls",
+   "presence_penalty",
+   "previous_response_id",
+   "prompt_cache_key",
+   "reasoning",
+   "response_format",
+   "seed",
+   "service_tier",
+   "stop_sequences",
+   "store",
+   "stream",
+   "stream_options",
+   "temperature",
+   "text",
+   "thinking",
+   "tool_choice",
+   "tools",
+   "top_k",
+   "top_p",
+   "truncation",
+   "user"
+  ]
+ },
+ "normalize": [
+  [
+   "Số điện thoại",
+   "sodienthoai"
+  ],
+  [
+   "so_dien_thoai",
+   "sodienthoai"
+  ],
+  [
+   "soDienThoai",
+   "sodienthoai"
+  ],
+  [
+   "SO-DIEN-THOAI",
+   "sodienthoai"
+  ],
+  [
+   "Đơn vị",
+   "donvi"
+  ],
+  [
+   "マイナンバー",
+   "マイナンバー"
+  ],
+  [
+   "ﾏｲﾅﾝﾊﾞｰ",
+   "マイナンバー"
+  ],
+  [
+   "ダ",
+   "ダ"
+  ],
+  [
+   "E-mail",
+   "email"
+  ],
+  [
+   "  ho  ten ",
+   "hoten"
+  ]
+ ],
+ "keys": [
+  {
+   "name": "Một tên khoá khớp ở mọi độ sâu, mọi cách viết; khoá cấu hình top-level (metadata) không quét",
+   "rules": [
+    {
+     "label": "PHONE",
+     "rule": "r_phone",
+     "keys": [
+      "so dien thoai"
+     ]
+    }
+   ],
+   "body": {
+    "metadata": {
+     "so_dien_thoai": "0901 111 111"
+    },
+    "customer": {
+     "soDienThoai": "0902 222 222",
+     "Số điện thoại": "0903 333 333",
+     "contacts": [
+      {
+       "SO-DIEN-THOAI": "0904 444 444"
+      },
+      {
+       "so_dien_thoai_2": "0905 555 555"
+      }
+     ]
+    }
+   },
+   "hits": {
+    "customer.soDienThoai": "PHONE",
+    "customer.Số điện thoại": "PHONE",
+    "customer.contacts[0].SO-DIEN-THOAI": "PHONE"
+   }
+  },
+  {
+   "name": "Chuỗi khoá khớp theo hậu tố; name đứng một mình không bị che",
+   "rules": [
+    {
+     "label": "PERSON_NAME",
+     "rule": "r_name",
+     "keys": [
+      "customer.name"
+     ]
+    }
+   ],
+   "body": {
+    "customer": {
+     "name": "Trần An"
+    },
+    "order": {
+     "customer": {
+      "name": "Lê Bình"
+     }
+    },
+    "items": [
+     {
+      "name": "Bút bi"
+     }
+    ]
+   },
+   "hits": {
+    "customer.name": "PERSON_NAME",
+    "order.customer.name": "PERSON_NAME"
+   }
+  },
+  {
+   "name": "Mảng / object: che mọi giá trị bên trong, giữ null, chuỗi rỗng và khoá kỹ thuật",
+   "rules": [
+    {
+     "label": "PHONE",
+     "rule": "r_phones",
+     "keys": [
+      "phones"
+     ]
+    },
+    {
+     "label": "ADDRESS",
+     "rule": "r_addr",
+     "keys": [
+      "dia chi"
+     ]
+    }
+   ],
+   "body": {
+    "profile": {
+     "phones": [
+      "0901 111 111",
+      "",
+      null,
+      84912345678
+     ],
+     "dia_chi": {
+      "duong": "1 Lê Lợi",
+      "type": "home",
+      "tinh": "Hà Nội"
+     }
+    }
+   },
+   "hits": {
+    "profile.phones[0]": "PHONE",
+    "profile.phones[3]": "PHONE",
+    "profile.dia_chi.duong": "ADDRESS",
+    "profile.dia_chi.tinh": "ADDRESS"
+   }
+  },
+  {
+   "name": "Không đi vào block có chữ ký (thinking); tool_use.input được quét",
+   "rules": [
+    {
+     "label": "NOTE",
+     "rule": "r_note",
+     "keys": [
+      "ghi chu"
+     ]
+    }
+   ],
+   "body": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "x",
+        "ghi_chu": "bí mật"
+       },
+       {
+        "type": "tool_use",
+        "id": "t1",
+        "name": "lookup",
+        "input": {
+         "ghi_chu": "gọi lại sau"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "hits": {
+    "messages[0].content[1].input.ghi_chu": "NOTE"
+   }
+  },
+  {
+   "name": "Khoá *_id khai báo được; khoá kỹ thuật tool_use_id vẫn bỏ qua",
+   "rules": [
+    {
+     "label": "CUSTOMER_ID",
+     "rule": "r_emp",
+     "keys": [
+      "employee_id"
+     ]
+    }
+   ],
+   "body": {
+    "payload": {
+     "employee_id": "E-42",
+     "tool_use_id": "toolu_1"
+    }
+   },
+   "hits": {
+    "payload.employee_id": "CUSTOMER_ID"
+   }
+  },
+  {
+   "name": "Khoá top-level của body; rule tắt không che",
+   "rules": [
+    {
+     "label": "PHONE",
+     "rule": "r_phone",
+     "keys": [
+      "phone"
+     ]
+    },
+    {
+     "label": "EMAIL",
+     "rule": "r_mail",
+     "keys": [
+      "email"
+     ],
+     "enabled": false
+    }
+   ],
+   "body": {
+    "model": "x",
+    "phone": "0901 111 111",
+    "email": "a@b.example"
+   },
+   "hits": {
+    "phone": "PHONE"
+   }
+  },
+  {
+   "name": "Số cũng bị thay; chuỗi khoá dài thắng khoá đơn; khoá khác không đổi",
+   "rules": [
+    {
+     "label": "PHONE",
+     "rule": "r_tel",
+     "keys": [
+      "tel"
+     ]
+    },
+    {
+     "label": "FAX",
+     "rule": "r_fax",
+     "keys": [
+      "fax.tel"
+     ]
+    }
+   ],
+   "body": {
+    "contact": {
+     "tel": 901111111,
+     "verified": true,
+     "fax": {
+      "tel": "024 3333 4444"
+     }
+    }
+   },
+   "hits": {
+    "contact.tel": "PHONE",
+    "contact.fax.tel": "FAX"
+   }
+  },
+  {
+   "name": "name đứng một mình",
+   "rules": [
+    {
+     "label": "XX",
+     "rule": "a",
+     "keys": [
+      "name"
+     ]
+    }
+   ],
+   "error": true
+  },
+  {
+   "name": "chỉ gồm khoá cấu trúc",
+   "rules": [
+    {
+     "label": "XX",
+     "rule": "a",
+     "keys": [
+      "messages.content"
+     ]
+    }
+   ],
+   "error": true
+  },
+  {
+   "name": "cấp rỗng",
+   "rules": [
+    {
+     "label": "XX",
+     "rule": "a",
+     "keys": [
+      "a..b"
+     ]
+    }
+   ],
+   "error": true
+  },
+  {
+   "name": "quá ngắn",
+   "rules": [
+    {
+     "label": "XX",
+     "rule": "a",
+     "keys": [
+      "x"
+     ]
+    }
+   ],
+   "error": true
+  },
+  {
+   "name": "trùng giữa hai rule (sau chuẩn hoá)",
+   "rules": [
+    {
+     "label": "XX",
+     "rule": "a",
+     "keys": [
+      "sdt"
+     ]
+    },
+    {
+     "label": "YY",
+     "rule": "b",
+     "keys": [
+      "SDT"
+     ]
+    }
+   ],
+   "error": true
+  },
+  {
+   "name": "trùng trong một rule",
+   "rules": [
+    {
+     "label": "XX",
+     "rule": "a",
+     "keys": [
+      "email",
+      "e_mail"
+     ]
+    }
+   ],
+   "error": true
+  },
+  {
+   "name": "action pass không có",
+   "rules": [
+    {
+     "label": "XX",
+     "rule": "a",
+     "keys": [
+      "sdt"
+     ],
+     "action": "pass"
+    }
+   ],
+   "error": true
+  }
+ ],
+ "parsers": [
+  {
+   "name": "Claude Code: bỏ system-reminder, tool_result, system",
+   "parsers": [
+    {
+     "id": "anthropic_messages",
+     "name": "Anthropic Messages (Claude Code, SDK)",
+     "requires": [
+      "messages"
+     ],
+     "prompts": [
+      "messages[role=user].content",
+      "messages[role=user].content[type=text|image]"
+     ],
+     "skip_prefixes": [
+      "<system-reminder>",
+      "<command-name>",
+      "<command-message>",
+      "<local-command-stdout>",
+      "<local-command-caveat>"
+     ],
+     "note": "tool_result trong message user không phải prompt; mẫu bỏ qua của Claude Code cần xác nhận bằng traffic thật"
+    }
+   ],
+   "body": {
+    "model": "c",
+    "system": [
+     {
+      "type": "text",
+      "text": "You are Claude Code"
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "<system-reminder>ctx</system-reminder>"
+       },
+       {
+        "type": "text",
+        "text": "Gửi hợp đồng cho Nguyễn Văn An"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "t1",
+        "name": "Read",
+        "input": {}
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "t1",
+        "content": "Khách: Nguyễn Văn An"
+       }
+      ]
+     }
+    ]
+   },
+   "prompts": [
+    "messages[0].content[1]"
+   ],
+   "used": [
+    "anthropic_messages"
+   ]
+  },
+  {
+   "name": "Gán cả ba parser: gộp, openai_chat lấy lại part system-reminder",
+   "parsers": [
+    {
+     "id": "openai_chat",
+     "name": "OpenAI Chat Completions",
+     "requires": [
+      "messages"
+     ],
+     "prompts": [
+      "messages[role=user].content",
+      "messages[role=user].content[type=text|image_url]"
+     ],
+     "note": "Message role user: content dạng chuỗi, part text và ảnh image_url"
+    },
+    {
+     "id": "openai_responses",
+     "name": "OpenAI Responses (Codex, SDK)",
+     "requires": [
+      "input"
+     ],
+     "prompts": [
+      "input",
+      "input[type=message|null][role=user].content",
+      "input[type=message|null][role=user].content[type=input_text|input_image|image_url]",
+      "prompt.variables.*"
+     ],
+     "skip_prefixes": [
+      "<environment_context>",
+      "<user_instructions>",
+      "# AGENTS.md instructions",
+      "<permissions instructions>"
+     ],
+     "note": "Bỏ qua ngữ cảnh Codex tự chèn dưới role user"
+    },
+    {
+     "id": "anthropic_messages",
+     "name": "Anthropic Messages (Claude Code, SDK)",
+     "requires": [
+      "messages"
+     ],
+     "prompts": [
+      "messages[role=user].content",
+      "messages[role=user].content[type=text|image]"
+     ],
+     "skip_prefixes": [
+      "<system-reminder>",
+      "<command-name>",
+      "<command-message>",
+      "<local-command-stdout>",
+      "<local-command-caveat>"
+     ],
+     "note": "tool_result trong message user không phải prompt; mẫu bỏ qua của Claude Code cần xác nhận bằng traffic thật"
+    }
+   ],
+   "body": {
+    "model": "c",
+    "system": [
+     {
+      "type": "text",
+      "text": "You are Claude Code"
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "<system-reminder>ctx</system-reminder>"
+       },
+       {
+        "type": "text",
+        "text": "Gửi hợp đồng cho Nguyễn Văn An"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "t1",
+        "name": "Read",
+        "input": {}
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "t1",
+        "content": "Khách: Nguyễn Văn An"
+       }
+      ]
+     }
+    ]
+   },
+   "prompts": [
+    "messages[0].content[0]",
+    "messages[0].content[1]"
+   ],
+   "used": [
+    "openai_chat",
+    "anthropic_messages"
+   ]
+  },
+  {
+   "name": "Codex Responses: message không có type, ảnh, prompt.variables; bỏ developer và ngữ cảnh",
+   "parsers": [
+    {
+     "id": "openai_responses",
+     "name": "OpenAI Responses (Codex, SDK)",
+     "requires": [
+      "input"
+     ],
+     "prompts": [
+      "input",
+      "input[type=message|null][role=user].content",
+      "input[type=message|null][role=user].content[type=input_text|input_image|image_url]",
+      "prompt.variables.*"
+     ],
+     "skip_prefixes": [
+      "<environment_context>",
+      "<user_instructions>",
+      "# AGENTS.md instructions",
+      "<permissions instructions>"
+     ],
+     "note": "Bỏ qua ngữ cảnh Codex tự chèn dưới role user"
+    }
+   ],
+   "body": {
+    "model": "g",
+    "instructions": "...",
+    "input": [
+     {
+      "type": "message",
+      "role": "developer",
+      "content": [
+       {
+        "type": "input_text",
+        "text": "<permissions instructions>"
+       }
+      ]
+     },
+     {
+      "type": "message",
+      "role": "user",
+      "content": [
+       {
+        "type": "input_text",
+        "text": "<environment_context>cwd</environment_context>"
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "input_text",
+        "text": "Sửa hàm lương"
+       },
+       {
+        "type": "input_image",
+        "image_url": "data:image/png;base64,AAAA"
+       }
+      ]
+     },
+     {
+      "type": "function_call_output",
+      "call_id": "c",
+      "output": "file khách hàng"
+     }
+    ],
+    "prompt": {
+     "id": "p",
+     "variables": {
+      "ten": "An",
+      "so": 3
+     }
+    }
+   },
+   "prompts": [
+    "input[2].content[0]",
+    "input[2].content[1]",
+    "prompt.variables.ten"
+   ],
+   "used": [
+    "openai_responses"
+   ]
+  },
+  {
+   "name": "OpenAI Chat: content dạng chuỗi",
+   "parsers": [
+    {
+     "id": "openai_chat",
+     "name": "OpenAI Chat Completions",
+     "requires": [
+      "messages"
+     ],
+     "prompts": [
+      "messages[role=user].content",
+      "messages[role=user].content[type=text|image_url]"
+     ],
+     "note": "Message role user: content dạng chuỗi, part text và ảnh image_url"
+    }
+   ],
+   "body": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "Tóm tắt hồ sơ"
+     }
+    ]
+   },
+   "prompts": [
+    "messages[1].content"
+   ],
+   "used": [
+    "openai_chat"
+   ]
+  },
+  {
+   "name": "Thiếu khoá bắt buộc: không dùng được, quét toàn bộ",
+   "parsers": [
+    {
+     "id": "openai_chat",
+     "name": "OpenAI Chat Completions",
+     "requires": [
+      "messages"
+     ],
+     "prompts": [
+      "messages[role=user].content",
+      "messages[role=user].content[type=text|image_url]"
+     ],
+     "note": "Message role user: content dạng chuỗi, part text và ảnh image_url"
+    },
+    {
+     "id": "openai_responses",
+     "name": "OpenAI Responses (Codex, SDK)",
+     "requires": [
+      "input"
+     ],
+     "prompts": [
+      "input",
+      "input[type=message|null][role=user].content",
+      "input[type=message|null][role=user].content[type=input_text|input_image|image_url]",
+      "prompt.variables.*"
+     ],
+     "skip_prefixes": [
+      "<environment_context>",
+      "<user_instructions>",
+      "# AGENTS.md instructions",
+      "<permissions instructions>"
+     ],
+     "note": "Bỏ qua ngữ cảnh Codex tự chèn dưới role user"
+    },
+    {
+     "id": "anthropic_messages",
+     "name": "Anthropic Messages (Claude Code, SDK)",
+     "requires": [
+      "messages"
+     ],
+     "prompts": [
+      "messages[role=user].content",
+      "messages[role=user].content[type=text|image]"
+     ],
+     "skip_prefixes": [
+      "<system-reminder>",
+      "<command-name>",
+      "<command-message>",
+      "<local-command-stdout>",
+      "<local-command-caveat>"
+     ],
+     "note": "tool_result trong message user không phải prompt; mẫu bỏ qua của Claude Code cần xác nhận bằng traffic thật"
+    }
+   ],
+   "body": {
+    "prompt": "x"
+   },
+   "prompts": null,
+   "used": []
+  },
+  {
+   "name": "Lệch cấu trúc (messages là object): không dùng được",
+   "parsers": [
+    {
+     "id": "openai_chat",
+     "name": "OpenAI Chat Completions",
+     "requires": [
+      "messages"
+     ],
+     "prompts": [
+      "messages[role=user].content",
+      "messages[role=user].content[type=text|image_url]"
+     ],
+     "note": "Message role user: content dạng chuỗi, part text và ảnh image_url"
+    }
+   ],
+   "body": {
+    "messages": {
+     "role": "user",
+     "content": "x"
+    }
+   },
+   "prompts": null,
+   "used": []
+  },
+  {
+   "name": "* đi qua mảng rồi cần khoá: lệch cấu trúc",
+   "parsers": [
+    {
+     "id": "star",
+     "name": "Star",
+     "prompts": [
+      "data.*.q"
+     ]
+    }
+   ],
+   "body": {
+    "data": {
+     "a": {
+      "q": "x"
+     },
+     "b": [
+      1
+     ]
+    }
+   },
+   "prompts": null,
+   "used": []
+  },
+  {
+   "name": "Mọi phần prompt bị skip_prefixes loại: không dùng được",
+   "parsers": [
+    {
+     "id": "anthropic_messages",
+     "name": "Anthropic Messages (Claude Code, SDK)",
+     "requires": [
+      "messages"
+     ],
+     "prompts": [
+      "messages[role=user].content",
+      "messages[role=user].content[type=text|image]"
+     ],
+     "skip_prefixes": [
+      "<system-reminder>",
+      "<command-name>",
+      "<command-message>",
+      "<local-command-stdout>",
+      "<local-command-caveat>"
+     ],
+     "note": "tool_result trong message user không phải prompt; mẫu bỏ qua của Claude Code cần xác nhận bằng traffic thật"
+    }
+   ],
+   "body": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "<system-reminder>x</system-reminder>"
+       }
+      ]
+     }
+    ]
+   },
+   "prompts": null,
+   "used": []
+  },
+  {
+   "name": "Selector *, [] và bộ lọc null",
+   "parsers": [
+    {
+     "id": "custom",
+     "name": "Custom",
+     "requires": [
+      "data"
+     ],
+     "prompts": [
+      "data.qs.*.q",
+      "data.list[]",
+      "data.items[kind=ask|null].text"
+     ]
+    }
+   ],
+   "body": {
+    "data": {
+     "qs": {
+      "a": {
+       "q": "hỏi 1"
+      },
+      "b": {
+       "q": 2
+      }
+     },
+     "list": [
+      "x",
+      {
+       "text": "y"
+      },
+      3
+     ],
+     "items": [
+      {
+       "kind": "ask",
+       "text": "t1"
+      },
+      {
+       "text": "t2"
+      },
+      {
+       "kind": "note",
+       "text": "t3"
+      }
+     ]
+    }
+   },
+   "prompts": [
+    "data.items[0].text",
+    "data.items[1].text",
+    "data.list[0]",
+    "data.list[1]",
+    "data.qs.a.q"
+   ],
+   "used": [
+    "custom"
+   ]
+  },
+  {
+   "name": "thiếu ]",
+   "selector": "messages[role=user.content",
+   "error": true
+  },
+  {
+   "name": "bộ lọc sai",
+   "selector": "messages[role].content",
+   "error": true
+  },
+  {
+   "name": "chấm cuối",
+   "selector": "messages.",
+   "error": true
+  },
+  {
+   "name": "ký tự lạ",
+   "selector": "messages/content",
+   "error": true
+  },
+  {
+   "name": "rỗng",
+   "selector": " ",
+   "error": true
+  }
+ ]
+}

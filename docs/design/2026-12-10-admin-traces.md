@@ -5,6 +5,8 @@ Trạng thái: **đã duyệt (10/12/2026): làm đủ phạm vi; viewer chỉ x
 Admin UI hiện tại (`network/admin/`). Không khôi phục code React cũ: viết mới bằng HTML/JS thuần như phần còn lại của
 Admin UI.
 
+Cập nhật 12/12/2026: phần giao diện tab Traces (tab con Request / Traffic, chi tiết nhiều tab, cURL) được thay bởi [Thiết kế lại tab Traces và Monitoring](2026-12-12-traces-monitoring-redesign.md).
+
 ## 1. Hiện trạng
 
 - Proxy (addon mitmproxy) ghi mỗi request có body hoặc bị chặn vào `network/logs/traces.db` (SQLite, giữ 2000 request

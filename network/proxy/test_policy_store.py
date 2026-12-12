@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import psycopg
 
-from proxy import database, detector, policy_store
+from proxy import database, detector, parsers, policy_store
 from proxy.detector import Detector
 from proxy.ner.client import NerClient
 from proxy.pg_test import temporary_database
@@ -36,7 +36,8 @@ class PolicyStoreTest(unittest.TestCase):
     def setUp(self):
         # Mỗi test một kho trống: xoá bảng (trigger chỉ chặn UPDATE / DELETE / TRUNCATE từng dòng, không chặn DROP).
         with self.db.connect() as con:
-            con.execute("DROP TABLE IF EXISTS policy.policy_events, policy.policy_state, policy.policy_versions")
+            con.execute("DROP TABLE IF EXISTS policy.policy_draft, policy.policy_tags, policy.endpoint_config, "
+                        "policy.endpoint_revisions, policy.policy_events, policy.policy_state, policy.policy_versions")
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
         self.store = PolicyStore(self.db)
@@ -55,49 +56,71 @@ class PolicyStoreTest(unittest.TestCase):
 
     def test_bootstrap_imports_the_files_once(self):
         self.assertEqual(self.store.bootstrap(), 1)
-        self.assertIsNone(self.store.bootstrap())  # đã có version: không import lại
+        self.assertIsNone(self.store.bootstrap())  # đã có bản sửa: không import lại
         snapshot = self.store.current()
-        self.assertEqual((snapshot.version, len(snapshot.sha256)), (1, 64))
+        self.assertEqual((snapshot.version, snapshot.endpoints_revision, len(snapshot.sha256)), (1, 1, 64))
         self.assertIn("HR", snapshot.policy["departments"])
         self.assertTrue(snapshot.patterns and snapshot.terms is not None)
-        self.assertEqual([(e["action"], e["version"]) for e in self.store.events()], [("activate", 1), ("create", 1)])
+        self.assertEqual([(e["action"], e["version"]) for e in self.store.events()],
+                         [("tag", 1), ("activate", 1), ("create", 1)])
+        self.assertEqual([(t["tag"], t["version"], t["active"]) for t in self.store.tags()], [(1, 1, True)])
+        # Bản sửa chỉ chứa rule; bảng endpoint nằm riêng.
+        self.assertNotIn("endpoints", self.store.get()["content"])
+        self.assertEqual(self.store.endpoints()["content"], policy_store.read_files()["endpoints"])
 
-    def test_bootstrap_adds_missing_sections_to_an_old_active_version(self):
-        # Version tạo trước khi có bảng endpoint (proxy API key): không qua create() vì nay thiếu phần là sai.
-        self.store.ensure_schema()
+    def test_old_store_keeps_its_endpoints_and_versions(self):
+        # Kho cũ: bản sửa có phần endpoints (khác file) và thiếu names; chưa có bảng version / endpoint_config.
+        PolicyStore(self.db).ensure_schema()
+        with self.db.connect() as con:
+            con.execute("DROP TABLE policy.policy_tags, policy.endpoint_config, policy.endpoint_revisions")
         old = policy_store.read_files()
-        old.pop("endpoints")
+        old.pop("names")
+        old["endpoints"] = {"hosts": [{"host": "claude.ai"}], "endpoints": []}
         old["regex"]["patterns"][0]["enabled"] = False  # khác file: phải được giữ khi nâng cấp
         with self.db.connect() as con:
-            version = con.execute(
-                "INSERT INTO policy.policy_versions (created_at, author, note, sha256, content) "
-                "VALUES ('x', 'cũ', '', %s, %s) RETURNING version",
-                (policy_store.content_hash(old), json.dumps(old, ensure_ascii=False))).fetchone()["version"]
+            for _ in range(2):
+                version = con.execute(
+                    "INSERT INTO policy.policy_versions (created_at, author, note, sha256, content) "
+                    "VALUES ('x', 'cũ', 'bản cũ', %s, %s) RETURNING version",
+                    (policy_store.content_hash(old), json.dumps(old, ensure_ascii=False))).fetchone()["version"]
             con.execute("INSERT INTO policy.policy_state VALUES (1, %s, 'x', 'cũ')", (version,))
         with self.assertRaises(ValueError):
-            self.store.current()  # thiếu endpoints: chặn
+            self.store.current()  # thiếu names: chặn
+        # Mỗi bản sửa cũ thành version cùng số; bảng endpoint lấy từ bản đang chạy.
+        self.assertEqual([(t["tag"], t["version"]) for t in self.store.tags()], [(2, 2), (1, 1)])
+        table = self.store.endpoints()
+        # Bảng cũ chưa có "parsers": chuyển trong bộ nhớ (thêm parser có sẵn), không ghi DB, revision không đổi.
+        self.assertEqual(table["content"], {**old["endpoints"], "parsers": parsers.DEFAULT_PARSERS})
+        with self.db.connect() as con:
+            stored = con.execute("SELECT content, revision FROM policy.endpoint_config WHERE id = 1").fetchone()
+        self.assertEqual((json.loads(stored["content"]), stored["revision"]), (old["endpoints"], table["revision"]))
         created = self.store.bootstrap()
         self.assertEqual(created, version + 1)
         current = self.store.get()
         self.assertEqual(current["author"], "bootstrap")
         self.assertFalse(current["content"]["regex"]["patterns"][0]["enabled"])
-        self.assertIn("endpoints", current["content"])
+        self.assertNotIn("endpoints", current["content"])
         self.store.invalidate()
-        self.assertIsNotNone(self.store.current().endpoints.host("api.anthropic.com"))
+        snapshot = self.store.current()
+        self.assertIsNotNone(snapshot.endpoints.host("claude.ai"))
+        self.assertIsNone(snapshot.endpoints.host("api.anthropic.com"))
         self.assertIsNone(self.store.bootstrap())
+        self.assertEqual(self.store.tag("admin"), 3)  # version mới tiếp số sau
 
-    def test_save_section_replaces_one_part_and_checks_base_version(self):
+    def test_save_section_replaces_one_rule_part_and_checks_base_version(self):
         self.store.bootstrap()
-        table = {"hosts": [{"host": "claude.ai"}], "endpoints": []}
-        version, created = self.store.save_section("endpoints", table, "admin", "chỉ claude.ai", base_version=1,
-                                                   activate=True)
+        terms = {"terms": [{"label": "SECRET", "rule": "secret", "values": ["Sao Mai"]}]}
+        version, created = self.store.save_section("dictionary", terms, "admin", "thêm", base_version=1, activate=True)
         self.assertEqual((version, created), (2, True))
-        self.assertEqual(self.store.get()["content"]["endpoints"], table)
+        self.assertEqual(self.store.get()["content"]["dictionary"], terms)
         self.assertEqual(self.store.get(2)["content"]["regex"], self.store.get(1)["content"]["regex"])
         with self.assertRaises(policy_store.Conflict):
-            self.store.save_section("endpoints", table, "admin", base_version=1)
+            self.store.save_section("dictionary", terms, "admin", base_version=1)
         with self.assertRaises(ValueError):
-            self.store.save_section("endpoints", {"hosts": "sai"}, "admin", base_version=2)
+            self.store.save_section("regex", {"patterns": [{"rule": "x", "label": "X_ID", "pattern": "("}]}, "admin",
+                                    base_version=2)
+        with self.assertRaises(ValueError):  # bảng endpoint không còn là một phần của bản sửa
+            self.store.save_section("endpoints", {"hosts": [], "endpoints": []}, "admin", base_version=2)
 
     def test_save_sections_rechecks_base_if_activation_changes_before_create(self):
         self.store.bootstrap()
@@ -114,6 +137,59 @@ class PolicyStoreTest(unittest.TestCase):
                 self.store.save_sections({"dictionary": {"terms": []}}, "admin", base_version=1, activate=True)
         self.assertEqual(self.store.get()["version"], version)
         self.assertEqual(len(self.store.versions()), 2)
+
+    def test_endpoints_apply_at_once_without_a_new_version(self):
+        self.store.bootstrap()
+        snapshot = self.store.current()
+        table = {"hosts": [{"host": "claude.ai", "action": "block"}], "endpoints": []}
+        self.assertEqual(self.store.save_endpoints(table, "admin", 1, "chặn claude.ai"), 2)
+        self.store.invalidate()
+        now = self.store.current()
+        self.assertEqual((now.version, now.endpoints_revision), (snapshot.version, 2))  # không có bản sửa mới
+        self.assertIsNotNone(now.endpoints.host("claude.ai"))
+        self.assertEqual(len(self.store.versions()), 1)
+        with self.assertRaises(policy_store.Conflict):  # sửa từ bản đã cũ
+            self.store.save_endpoints({"hosts": [], "endpoints": []}, "admin", 1)
+        with self.assertRaises(ValueError):
+            self.store.save_endpoints({"hosts": "sai"}, "admin", 2)
+        self.assertEqual(self.store.save_endpoints(table, "admin", 2), 2)  # không đổi gì: không tăng
+        # Đổi từ tiến trình khác: proxy thấy trong CHECK_EVERY giây.
+        other = PolicyStore(self.db)
+        other.save_endpoints({"hosts": [], "endpoints": []}, "khác", 2)
+        with patch.object(policy_store, "CHECK_EVERY", 0):
+            self.assertIsNone(self.store.current().endpoints.host("claude.ai"))
+        with self.db.connect() as con:
+            history = con.execute("SELECT revision, author, note FROM policy.endpoint_revisions ORDER BY revision")
+            self.assertEqual([tuple(r.values()) for r in history.fetchall()],
+                             [(1, "bootstrap", "bảng endpoint tách khỏi version"), (2, "admin", "chặn claude.ai"),
+                              (3, "khác", "")])
+        for statement in ("UPDATE policy.endpoint_revisions SET note = 'x'", "DELETE FROM policy.endpoint_revisions"):
+            with self.subTest(statement=statement), self.assertRaises(psycopg.errors.RaiseException):
+                with self.db.connect() as con:
+                    con.execute(statement)
+        with self.db.connect() as con:  # bảng endpoint hỏng: chặn mọi request
+            con.execute("UPDATE policy.endpoint_config SET content = '{\"hosts\": 1}', revision = 9")
+        with patch.object(policy_store, "CHECK_EVERY", 0), self.assertRaises(ValueError):
+            self.store.current()
+
+    def test_tag_always_creates_a_version_of_the_current_rules(self):
+        self.store.bootstrap()
+        self.assertEqual(self.store.tag("admin", "không đổi gì"), 2)
+        self.assertEqual(self.store.tag("admin"), 3)  # vẫn tạo dù trùng version trước
+        terms = {"terms": [{"label": "SECRET", "rule": "secret", "values": ["Sao Mai"]}]}
+        revision, _ = self.store.save_section("dictionary", terms, "admin", base_version=1, activate=True)
+        self.assertEqual(self.store.tag("admin", "có keyword"), 4)
+        tags = {t["tag"]: t for t in self.store.tags()}
+        self.assertEqual((tags[3]["version"], tags[4]["version"], tags[4]["active"], tags[3]["active"]),
+                         (1, revision, True, False))
+        self.assertEqual([v["tags"] for v in self.store.versions()], [[4], [1, 2, 3]])
+        # Kích hoạt version = quay rule về lúc chụp.
+        self.assertEqual(self.store.activate_tag(3, "admin"), 1)
+        self.store.invalidate()
+        self.assertEqual(self.store.current().version, 1)
+        self.assertEqual([e["note"] for e in self.store.events() if e["action"] == "activate"][0], "quay về v3")
+        with self.assertRaises(ValueError):
+            self.store.activate_tag(99, "admin")
 
     def test_new_version_takes_effect_only_when_activated(self):
         self.store.bootstrap()
@@ -230,7 +306,8 @@ class PolicyStoreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.import_sqlite(path)  # kho đã có version: không ghi đè
         with self.db.connect() as con:
-            con.execute("DROP TABLE policy.policy_events, policy.policy_state, policy.policy_versions")
+            con.execute("DROP TABLE policy.policy_tags, policy.endpoint_config, policy.endpoint_revisions, "
+                        "policy.policy_events, policy.policy_state, policy.policy_versions")
         self.store = PolicyStore(self.db)
         self.assertEqual(self.store.import_sqlite(path), 2)
         self.assertEqual(self.store.current().version, 3)

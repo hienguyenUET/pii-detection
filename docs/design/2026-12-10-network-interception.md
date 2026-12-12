@@ -103,10 +103,11 @@ kiểm tra `base_version` để không ghi đè thay đổi của người khác
 
 Định dạng đã triển khai (`network/proxy/endpoints.py`):
 
-- `hosts`: `[{"host": "api.anthropic.com", "unknown": "block" | "pass", "note": "..."}]`; `*.example.com` = mọi tên
-  miền con. `unknown`: request có body không khớp endpoint nào thì chặn (mặc định) hay cho qua.
-- `endpoints`: `[{"id", "app", "host", "method" ("*" hoặc GET/POST/...), "path" (regex khớp toàn bộ path, không có
-  query), "action" (mask/pass/block), "parser" (chỉ với mask), "enabled", "note"}]`; host của endpoint phải nằm trong
+- `hosts` (endpoint): `[{"host": "api.anthropic.com", "action": "pass" | "block" | "mask", "parser", "note"}]`;
+  `*.example.com` = mọi tên miền con. `action` mặc định `pass`, áp dụng khi không khớp sub-endpoint nào. Khoá
+  `unknown` cũ không còn tác dụng ([thiết kế](2026-12-11-endpoint-exceptions-traces-traffic.md)).
+- `endpoints` (sub-endpoint, ưu tiên hơn host): `[{"id", "app", "host", "method" ("*" hoặc GET/POST/...), "path"
+  (regex khớp toàn bộ path, không có query), "action" (pass/block/mask), "parser" (chỉ với mask), "enabled", "note"}]`; host của endpoint phải nằm trong
   `hosts`. Id trùng, regex sai, parser lạ, khoá lạ → không lưu được.
 
 Bản dự kiến ban đầu (path web là giả định, chưa có trong bảng mặc định):
@@ -157,15 +158,20 @@ chữ hoặc kiểu khác thì chặn, không đoán. Khi app cập nhật làm 
 ## 7. Endpoint đã gặp (thay chế độ học)
 
 Thay cho `--learn` + `shapes.jsonl`: proxy luôn ghi các endpoint đã gặp trên host được giải mã vào bảng
-`policy.endpoint_seen` (gom trong RAM, ghi theo lô mỗi 5 giây), Admin UI > **Đã gặp** hiển thị:
+`policy.endpoint_seen` (gom trong RAM, ghi theo lô mỗi 5 giây), Admin UI > **Traces › Traffic** hiển thị:
 
 - host, method, path (đoạn giống id thay bằng `{id}`), số lần, số lần bị chặn, status cuối, content-type, **tên khoá cấp
   một** của body JSON; không có giá trị nào, không có header, cookie, query.
-- cột "Hiện tại" tính lại theo version đang kích hoạt: che / cho qua / chặn / **chưa cấu hình** (cần lọc);
-- nút **Cấu hình** thêm dòng nháp (path regex gợi ý từ path đã chuẩn hoá) để admin chọn hành động rồi lưu.
+- cột "Hiện tại" tính lại theo version đang kích hoạt: che / chặn / **cho qua mặc định, không quét** (tô vàng);
+- nút **Thêm vào Endpoint config** mở popup sub-endpoint điền sẵn Chặn (path regex gợi ý từ path đã chuẩn hoá) để admin
+  chọn hành động rồi bấm Áp dụng (ghi ngay).
 
-Vẫn che mọi request khớp `mask`; endpoint chưa biết có body **vẫn bị chặn**. Không có chế độ "cho qua tất cả để học".
+Vẫn che mọi request khớp `mask`. Từ 11/12/2026, request không khớp sub-endpoint nào theo hành động của host, mặc định
+**cho qua** theo quyết định của người dùng ([thiết kế](2026-12-11-endpoint-exceptions-traces-traffic.md)); trước đó bị chặn.
 Khi cần viết parser mới mà tên khoá chưa đủ, chế độ ghi cây khoá + kiểu (như dự kiến cũ) là việc riêng.
+
+Traffic không giải mã (HTTPS đi tunnel, HTTP thường, CONNECT bị từ chối) được proxy ghi vào `traces.db` (`hosts_seen`)
+và hiện ở bảng riêng của Traces › Traffic: xem [thiết kế](2026-12-11-api-history-all-traffic.md).
 
 ## 8. Chứng chỉ (CA)
 
@@ -248,8 +254,8 @@ Không gọi dịch vụ AI thật trong test thường; không dùng CA hay log
 - [x] Cập nhật sơ đồ `diagrams/`, Docker Compose, skill `restart-services`.
 - [ ] Thử Claude Code (Pro/Max) trên máy dev (người dùng chạy).
 - [ ] Thử Codex: xác nhận path + CA → sửa dòng `codex-responses`.
-- [ ] claude.ai web + Claude desktop: xem Đã gặp → parser `claude_web_completion` → thử.
-- [ ] ChatGPT web + desktop: xem Đã gặp → parser `chatgpt_web_conversation` → thử.
+- [ ] claude.ai web + Claude desktop: xem Traces › Traffic → parser `claude_web_completion` → thử.
+- [ ] ChatGPT web + desktop: xem Traces › Traffic → parser `chatgpt_web_conversation` → thử.
 
 ## 13. Rủi ro và câu hỏi mở
 

@@ -1,21 +1,20 @@
-const SERVICES = [["dictionary", "Từ điển"], ["regex", "Regex"], ["names", "Rule tên"], ["ner", "NER"], ["ocr", "OCR"],
-  ["vlm", "VLM"]];
+const SERVICES = [["dictionary", "Từ điển"], ["regex", "Regex"], ["names", "Rule tên"], ["ner", "NER"], ["key", "Khoá JSON"],
+  ["ocr", "OCR"], ["vlm", "VLM"]];
 const SERVICE_NAME = Object.fromEntries(SERVICES);
-const LAYER_NAME = { dictionary: "từ điển", regex: "regex", names: "rule tên", ner: "NER" };
 // Kết quả của request: màu trạng thái + biểu tượng + chữ.
 const RESULTS = [["passed", "Qua", "✓"], ["filtered", "Đã lọc", "◐"], ["blocked", "Bị chặn", "⛔"], ["failed", "Lỗi / huỷ", "!"]];
 const RESULT = Object.fromEntries(RESULTS.map(([key, label, icon]) => [key, { label, icon }]));
-const BLOCKED_BY = { endpoint: "Endpoint config", label: "Nhãn cấm", keyword: "Keyword bị chặn", image: "Ảnh không che được", file: "Tệp chưa quét",
+const BLOCKED_BY = { endpoint: "Endpoint", label: "Nhãn cấm", keyword: "Keyword bị chặn", key: "Khoá JSON bị chặn", image: "Ảnh không che được", file: "Tệp chưa quét",
   format: "Request không hợp lệ", policy_error: "Policy / cấu hình lỗi", detection_error: "Detector lỗi",
   ner_error: "NER lỗi", vision_error: "Vision lỗi", inspector_error: "Inspector không trả lời", proxy_error: "Lỗi proxy" };
 const APPS = { "claude-code": "Claude Code", codex: "Codex", "claude-desktop": "Claude Desktop",
   "chatgpt-desktop": "ChatGPT Desktop", "sdk-anthropic": "SDK Anthropic", "sdk-openai": "SDK OpenAI", browser: "Trình duyệt",
   curl: "curl", other: "Khác" };
 const appName = (key) => APPS[key] || key || "Không rõ";
-const TR_ACTIONS = { forwarded: "Đã gửi", rejected: "Bị chặn", cancelled: "Client huỷ", upstream_error: "Lỗi upstream",
+const TR_ACTIONS = { forwarded: "Đã gửi", rejected: "Proxy chặn", cancelled: "Client huỷ", upstream_error: "Lỗi upstream",
   dry_run: "Dry-run" };
-const TR_RANGES = [["1h", "1 giờ"], ["24h", "24 giờ"], ["7d", "7 ngày"], ["30d", "30 ngày"], ["", "Tất cả"],
-  ["custom", "Tự chọn"]];
+const TR_RANGES = [["1h", "1 giờ"], ["24h", "24 giờ"], ["7d", "7 ngày"], ["30d", "30 ngày"], ["90d", "90 ngày"],
+  ["all", "Tất cả"], ["custom", "Tự chọn"]];
 const TR_REFRESH_MS = 5000;
 const PLACEHOLDER = /\[([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*?)_(\d+)\]/g;
 const NUM = new Intl.NumberFormat("vi-VN");
@@ -73,7 +72,7 @@ function parseSse(text) {
     }
     if (!name && !data.length) continue;
     const json = parseJson(data.join("\n"));
-    events.push({ event: name || (json && typeof json.type === "string" ? json.type : "message"), data: json ?? data.join("\n") });
+    events.push({ event: name || (json && typeof json.type === "string" ? json.type : "message"), data: json === undefined ? data.join("\n") : json });
   }
   return events;
 }
@@ -205,24 +204,81 @@ const ROLES = { system: "System", user: "Người dùng", assistant: "Assistant"
 const PART_LABELS = { file: "Tệp (không quét được chữ)", thinking: "Suy luận", tool_call: "Gọi tool",
   tool_result: "Kết quả tool", other: "Khối khác" };
 
-const SKIP_HEADERS = new Set(["host", "content-length", "connection", "accept-encoding", "transfer-encoding", "proxy-connection"]);
-const quote = (text) => `'${String(text).replace(/'/g, "'\\''")}'`;
-function curlOf(t) {
-  const request = t.request || {};
-  const lines = [`curl -X ${request.method || t.method || "POST"} ${quote(request.url || "")}`];
-  for (const [name, value] of request.headers || []) {
-    if (SKIP_HEADERS.has(name.toLowerCase())) continue;
-    if (String(value).includes("***")) {
-      const scheme = String(value).replace("***", "").trim();
-      lines.push(`-H "${name}: ${scheme ? `${scheme} ` : ""}$TOKEN"`);
-    } else lines.push(`-H ${quote(`${name}: ${value}`)}`);
+// Danh sách Traces (GET /api/activity, docs/design/2026-12-12-traces-monitoring-redesign.md mục 4).
+const ACTIVITY_TYPES = [["all", "Tất cả"], ["decrypted", "Đã giải mã"], ["undecrypted", "Không giải mã"]];
+// Bộ lọc chỉ áp cho trace: chọn một trong số này thì Loại chuyển sang Đã giải mã (nếu đang Tất cả).
+const TRACE_ONLY = ["result", "version", "blocked_by", "endpoint"];
+const ACTIVITY_KINDS = { trace: "Đã giải mã", tunnel: "Tunnel", http: "HTTP", refused: "CONNECT bị từ chối" };
+// Class badge theo loại dòng (dòng gộp lạ dùng màu tunnel).
+const KIND_BADGE = { trace: "mask", tunnel: "tunnel", http: "http", refused: "block" };
+const kindBadge = (kind) => KIND_BADGE[kind] || "tunnel";
+const hostPort = (row) => `${row.host}${row.port != null ? `:${row.port}` : ""}`;
+const ACTIVITY_PARAMS = ["app", "endpoint", "blocked_by", "result", "version"];
+// Tham số GET /api/activity cho trang đầu (range) hoặc trang sau (cửa sổ đã giải quyết ở trang đầu).
+// window = {from, to} từ trang đầu; from null = "Tất cả" (range=all).
+function activityParams(filters, { window = null, cursor = null, limit = 50 } = {}) {
+  const out = {};
+  if (filters.type && filters.type !== "all") out.type = filters.type;
+  if (filters.q) out.q = filters.q;
+  for (const key of ACTIVITY_PARAMS) if (filters[key]) out[key] = filters[key];
+  if (window) {
+    if (window.from) out.from = window.from;
+    if (window.to) out.to = window.to;
+    if (!window.from) out.range = "all";
+  } else if (filters.from || filters.to) {
+    if (filters.from) out.from = filters.from;
+    if (filters.to) out.to = filters.to;
+  } else {
+    out.range = filters.range || "24h";
   }
-  if (request.body !== null && request.body !== undefined) {
-    const body = parseJson(request.body);
-    lines.push(`--data-binary ${quote(body === undefined ? request.body : JSON.stringify(body))}`);
+  if (cursor) out.cursor = cursor;
+  out.limit = String(limit);
+  return out;
+}
+// Tham số GET /api/traces/export: không có Loại; export chỉ nhận 1h–30d nên "Tất cả" bỏ mốc, 90 ngày đổi thành from.
+function exportParams(filters, now = Date.now()) {
+  const { type, ...params } = filters;
+  if (params.range === "all") delete params.range;
+  if (params.range === "90d") {
+    delete params.range;
+    params.from = new Date(now - 90 * 86400000).toISOString();
   }
-  return lines.join(" \\\n  ");
+  return params;
+}
+// Trace ID rút gọn cho cột danh sách: ".." + 6 ký tự cuối (ID đầy đủ nằm trong title).
+const shortId = (id) => `..${String(id || "").slice(-6)}`;
+// Hash -> màn hình. Link cũ chuyển sang đường mới (canonical); trace id phải đủ 12 ký tự hex.
+const TRACE_ID = /^[0-9a-f]{12}$/;
+const route = (hash, tab, sub = "", traceId = null) => ({ hash, tab, sub, traceId });
+function routeOf(hash) {
+  const [name = "", sub = ""] = String(hash || "").replace(/^#/, "").split("/");
+  if (name === "seen" || (name === "traces" && sub === "traffic") || (name === "endpoints" && sub === "seen")) {
+    return route("#endpoints/seen", "endpoints", "seen");
+  }
+  if (name === "rules") return route("#pii/keyword", "pii");
+  if (name === "versions") return route("#pii/versions", "pii");
+  if (name === "traces") return TRACE_ID.test(sub) ? route(`#traces/${sub}`, "traces", "", sub) : route("#traces", "traces");
+  // Monitoring còn Tổng quan và Dịch vụ; #monitoring/versions và #monitoring/latency (đã bỏ) về Tổng quan.
+  if (name === "monitoring") {
+    const page = sub === "services" ? "services" : "overview";
+    return route(`#monitoring/${page}`, "monitoring", page);
+  }
+  if (name === "pii" || name === "logs") return route(`#${name}${sub ? `/${sub}` : ""}`, name, sub);
+  return route("#endpoints", "endpoints", "config");
+}
+// Khoá dòng trong danh sách: trace dùng id, host gộp dùng loại + khoá của API.
+const rowKey = (row) => `${row.kind}:${row.key}`;
+// Cửa sổ Traces tương ứng với cửa sổ metrics của Monitoring (window = [từ, đến] từ /api/monitoring; [null, null] = Tất cả).
+// Từ làm tròn xuống đầu giờ như metric_filters() (metrics tính theo giờ). Đến là biên trên loại trừ: mốc đến của API
+// là "hour <= đến", nên đổi sang "< đến + 1 giây". Không dùng range để 90 ngày không bị đổi thành Tất cả.
+const HOUR_MS = 3600 * 1000;
+function metricWindow(window) {
+  const [since, until] = window || [];
+  if (!since && !until) return { range: "all" };
+  const out = {};
+  if (since) out.from = new Date(Math.floor(Date.parse(since) / HOUR_MS) * HOUR_MS).toISOString();
+  if (until) out.to = new Date(Date.parse(until) + 1000).toISOString();
+  return out;
 }
 
-
-export { SERVICES, SERVICE_NAME, LAYER_NAME, RESULTS, RESULT, BLOCKED_BY, APPS, appName, TR_ACTIONS, TR_RANGES, TR_REFRESH_MS, PLACEHOLDER, NUM, num, pct, localTime, duration, parseJson, pretty, prettyArgs, serviceByPlaceholder, hostPath, fieldText, parseSse, readResponse, textOf, toolsOf, FILE_TYPES, THINKING_TYPES, partsOf, conversationOf, ROLES, PART_LABELS, SKIP_HEADERS, quote, curlOf };
+export { ACTIVITY_TYPES, TRACE_ONLY, ACTIVITY_KINDS, kindBadge, hostPort, activityParams, exportParams, metricWindow, shortId, routeOf, rowKey, SERVICES, SERVICE_NAME, RESULTS, RESULT, BLOCKED_BY, appName, TR_ACTIONS, TR_RANGES, TR_REFRESH_MS, PLACEHOLDER, num, pct, localTime, duration, parseJson, pretty, serviceByPlaceholder, hostPath, fieldText, parseSse, readResponse, toolsOf, conversationOf, ROLES, PART_LABELS };

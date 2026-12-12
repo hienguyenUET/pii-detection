@@ -12,7 +12,7 @@ async function openLogs(page, role = 'admin') {
   await page.getByLabel('Tên đăng nhập').fill(role);
   await page.getByLabel('Mật khẩu').fill('test-password');
   await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Endpoint config' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Endpoint', exact: true, level: 2 })).toBeVisible();
   await page.getByRole('navigation', { name: 'Điều hướng chính' }).getByRole('button', { name: 'Logs', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Log của các service' })).toBeVisible();
 }
@@ -53,7 +53,7 @@ test('Logs gộp các service, lọc theo request / service / mức, dữ liệu
   await page.getByRole('button', { name: 'Lọc', exact: true }).click();
   await expect(rows(page)).toHaveCount(4);
   await page.getByRole('button', { name: 'Mở trace', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Trace request' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Traces', exact: true })).toBeVisible();
   expect(errors).toEqual([]);
 });
 

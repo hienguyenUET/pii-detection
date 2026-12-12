@@ -9,14 +9,14 @@ flowchart LR
 
     CLIENT -->|"HTTP CONNECT"| PROXY
     PROXY -->|"host trong bảng endpoint: giải mã HTTPS,<br/>che / cho qua / chặn theo endpoint,<br/>credential người dùng giữ nguyên"| AI["api.anthropic.com · api.openai.com<br/>chatgpt.com · claude.ai"]
-    PROXY -->|"host khác: tunnel, không giải mã"| WEB["Internet"]
+    PROXY -->|"host khác: tunnel, không giải mã<br/>(chỉ ghi host vào hosts_seen)"| WEB["Internet"]
     CLIENT -.->|"client không đặt proxy: gọi thẳng<br/>không bị chặn, không được che"| AI
 
     subgraph Internal["Mạng internal, không ra internet"]
         INSPECTOR["Inspector :8092 (network inspect)<br/>proxy/inspector.py: policy default, bảng endpoint,<br/>dictionary / regex, quét ảnh"]
         NER["NER :8090 (network ner)<br/>gliner2.5-multi-v1"]
         VISION["Vision :8091 (network vision)<br/>PP-OCRv6 + Qwen3.5-2B"]
-        DB[("Postgres (network db)<br/>policy: version gồm bảng endpoint,<br/>endpoint_seen (dept_proxy)<br/>accounts.users (dept_admin)")]
+        DB[("Postgres (network db)<br/>policy: bản sửa rule + version (tag),<br/>bảng endpoint riêng (không thuộc version),<br/>endpoint_seen (dept_proxy)<br/>accounts.users (dept_admin)")]
     end
 
     PROXY <-->|"1 lần / request: body chưa che (base64)<br/>→ forward (body đã che) / block<br/>GET /v1/hosts: host được giải mã"| INSPECTOR
@@ -30,9 +30,9 @@ flowchart LR
     NER -->|"1 dòng / lần gọi"| SLOG
     VISION -->|"1 dòng / lần gọi"| SLOG
 
-    ADMINUSER["Người quản trị (trình duyệt)"] -->|"http://127.0.0.1:8070"| ADMIN["Admin UI :8070 (network/admin)<br/>service riêng: uv run admin, không thuộc nhóm uv run proxy<br/>Endpoint config, API History, version, traces,<br/>monitoring (gồm Service: uptime + restart), logs"]
-    ADMIN <-->|"đăng nhập (dept_admin)<br/>version mới của bảng endpoint (dept_proxy)"| DB
-    LOG -.->|"traces.db chỉ đọc (mode=ro)<br/>Traces: viewer chỉ danh sách, không IP; admin: chi tiết<br/>Monitoring (bảng metrics): mọi tài khoản"| ADMIN
+    ADMINUSER["Người quản trị (trình duyệt)"] -->|"http://127.0.0.1:8070"| ADMIN["Admin UI :8070 (network/admin)<br/>service riêng: uv run admin, không thuộc nhóm uv run proxy<br/>Endpoint config (endpoint đặc biệt), PII + version,<br/>traces (một danh sách hợp nhất + chi tiết 5 tab), endpoint đã gặp (Endpoint › Đã gặp), monitoring (Tổng quan + Dịch vụ: uptime + restart), logs"]
+    ADMIN <-->|"đăng nhập (dept_admin)<br/>sửa rule / bảng endpoint áp dụng ngay,<br/>tạo version (dept_proxy)"| DB
+    LOG -.->|"traces.db chỉ đọc (mode=ro)<br/>Traces: viewer chỉ danh sách, không IP; admin: chi tiết<br/>Monitoring (bảng metrics): mọi tài khoản<br/>GET /api/activity (traces + hosts_seen, chỉ đọc)<br/>Endpoint › Đã gặp (hosts_seen): viewer không IP; admin xoá được"| ADMIN
     SLOG -.->|"Logs: đọc gộp chỉ đọc cùng audit.jsonl<br/>viewer không thấy preview / IP của audit"| ADMIN
     CLI["Dòng lệnh<br/>db/setup.py, admin/users.py,<br/>policy_store.py import / activate"] --> DB
 
@@ -42,5 +42,5 @@ flowchart LR
     SUP -.-> NER
     SUP -.-> VISION
     SUP -->|"chỉ tên service, up / down / disabled, số<br/>giữ 90 ngày"| HDB[("network/logs/health/health.db")]
-    HDB -.->|"Monitoring › Service: uptime / sự cố, chỉ đọc"| ADMIN
+    HDB -.->|"Monitoring › Dịch vụ: uptime / sự cố, chỉ đọc"| ADMIN
     ADMIN -->|"POST /v1/restart/{proxy, inspector, ner, vision}<br/>token secrets/control/control.token, chỉ role admin,<br/>tối đa 1 lần / phút"| SUP

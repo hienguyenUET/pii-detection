@@ -2,7 +2,11 @@ import { SvgIcon } from '@mui/material';
 
 // Icon nét (viewBox 24) dùng chung cho nút và mục menu; vẽ inline, không thêm thư viện icon.
 const PATHS = {
+  person: 'M12 3a4 4 0 1 0 0 8 4 4 0 1 0 0-8zM3 21v-2c0-6 18-6 18 0v2z',
+  assistant: 'M12 3v4M5 7h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2zM8 12v2m8-2v2M10 17h4',
   add: 'M12 5v14M5 12h14',
+  minus: 'M5 12h14',
+  fit: 'M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5',
   edit: 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4',
   delete: 'M5 7h14M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
   power: 'M12 3v9M7 6.5a7 7 0 1 0 10 0',
@@ -24,13 +28,22 @@ const PATHS = {
   more: 'M6 9l6 6 6-6',
   prev: 'M15 6l-6 6 6 6',
   next: 'M9 6l6 6-6 6',
+  up: 'M6 15l6-6 6 6',
+  down: 'M6 9l6 6 6-6',
+  dots: 'M12 4.8a1.3 1.3 0 1 0 0 2.6 1.3 1.3 0 1 0 0-2.6zM12 10.7a1.3 1.3 0 1 0 0 2.6 1.3 1.3 0 1 0 0-2.6zM12 16.6a1.3 1.3 0 1 0 0 2.6 1.3 1.3 0 1 0 0-2.6z',
+  link: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1',
+  shield: 'M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z',
+  lens: 'M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5L20 20',
+  upstream: 'M14 4h6v6M20 4l-9 9M18 14v5H5V6h5',
+  image: 'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M9 9h.01',
   play: 'M7 5l12 7-12 7z',
   login: 'M9 4H5v16h4M14 8l4 4-4 4M18 12H8',
   logout: 'M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10',
 };
 
-export function Icon({ name, size = 18 }) {
+// filled: tô kín (chấm của ⋮); mặc định chỉ nét.
+export function Icon({ name, size = 18, filled = false }) {
   return <SvgIcon viewBox="0 0 24 24" aria-hidden="true" sx={{ fontSize: size }}>
-    <path d={PATHS[name]} fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+    <path d={PATHS[name]} fill={filled ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
   </SvgIcon>;
 }

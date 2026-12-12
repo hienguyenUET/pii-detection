@@ -1,9 +1,12 @@
 # Tách Traces và Monitoring trong Admin UI
 
 Trạng thái: **đã duyệt và đã làm (11/12/2026)**: theo đề xuất ở mục 5, làm đủ một lần; bảng `metrics` không tự xoá
-(xoá bằng tay). Phần làm khác dự kiến ở mục 7.
+(xoá bằng tay). Phần làm khác dự kiến ở mục 7. Ngày 11/12/2026 người dùng bỏ hai tab **Luồng** và **Phát hiện**
+(Monitoring còn Tổng quan · Version · Hiệu năng · Service); API vẫn trả các số liệu đó nhưng UI không dùng.
 Người dùng yêu cầu (11/12/2026), làm sớm phần của giai đoạn 2 như với
 [tab Traces](2026-12-10-admin-traces.md):
+
+Cập nhật 12/12/2026: phần giao diện Monitoring (tab Version, Hiệu năng, bảng so sánh) và phần giao diện Traces (tab con Request / Traffic) được thay bởi [Thiết kế lại tab Traces và Monitoring](2026-12-12-traces-monitoring-redesign.md).
 
 - tách tab Traces hiện tại thành **Traces** (từng request) và **Monitoring** (số liệu tổng hợp, theo dõi version kiểu
   MLflow);

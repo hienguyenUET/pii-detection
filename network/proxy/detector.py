@@ -22,9 +22,13 @@ Các lớp phát hiện:
   3. Tên người không cần có trong data (names.py + rules/names.json): rule chung, không chấm điểm. Rule chắc chắn
      (xưng hô / kính ngữ, họ Việt có dấu) -> che; rule dự phòng -> che khi chưa bật NER (fail closed), bật NER
      thì che khi NER cũng trả span tên trùng chỗ đó, kể cả span dưới ner_min_score.
+  Rule theo khoá JSON (keyrules.py, rules/keys.json): khoá khớp rule thì che NGUYÊN giá trị thành [label_n] trước khi
+     các lớp dưới quét chỗ đó; các lớp dưới vẫn quét mọi chuỗi khác (docs/design/2026-12-11-json-key-rules.md).
   4. NER (service riêng network/ner, client proxy/ner/client.py): chạy trên toàn bộ phần chữ còn lại khi đặt
      PROXY_NER_URL; span có confidence của model đạt ner_min_score thì che (tên người, địa chỉ). Chỉ cho chữ của
      body: session quét chữ đọc từ ảnh (fork(ner=False)) không gọi NER, rule dự phòng ở đó luôn che.
+     Có parser prompt (parsers.select_prompts) thì NER chỉ chạy trên phần người dùng gõ; tên / địa chỉ tìm được ở đó
+     được che lại ở mọi chỗ khác của request với cùng placeholder (mask_fields, docs/design/2026-12-11-user-prompt-parser.md).
 Ngưỡng NER nằm ở "detection" trong policy.json. Mỗi lớp chỉ thấy phần chữ chưa được lớp trước xử lý.
 
 Mỗi lần phát hiện được ghi vào MaskSession.findings: nhãn, phương pháp (dictionary / regex / ner),
@@ -50,10 +54,12 @@ from typing import NamedTuple
 
 try:
     from . import names
+    from .keyrules import DETECTOR_SKIP_KEYS, SKIP_TYPES, norm_key
     from .ner.client import NerClient, NerStats, NerUnavailable, timed  # noqa: F401 (pipeline dùng NerUnavailable)
     from .rules_loader import DETECTION_DEFAULTS, RULES_DIR, SOURCES, FileSource, Snapshot, detection_config
 except ImportError:  # chạy trực tiếp (uv run proxy/detector.py) hoặc import từ interceptor (sys.path = proxy/)
     import names
+    from keyrules import DETECTOR_SKIP_KEYS, SKIP_TYPES, norm_key
     from ner.client import NerClient, NerStats, NerUnavailable, timed  # noqa: F401
     from rules_loader import DETECTION_DEFAULTS, RULES_DIR, SOURCES, FileSource, Snapshot, detection_config
 
@@ -302,6 +308,12 @@ class MaskSession:
         self.allowed = Counter()  # nhãn -> số lần phát hiện nhưng policy cho phép gửi
         # Keyword có action block đã gặp (dictionary.json:<rule>): pipeline / images/scan.py chặn cả request.
         self.blocked_rules: set[str] = set()
+        # Rule theo khoá: số giá trị đã thay, rule action block đã gặp, nhãn các lớp khác thấy bên trong giá trị đã thay
+        # (pipeline xét block_labels trên cả các nhãn này: rule theo khoá không làm mất việc chặn).
+        self.key_rules = self.snapshot.key_rules
+        self.key_hits = 0
+        self.blocked_keys: set[str] = set()
+        self.inner_labels: set[str] = set()
         self.strict = False  # True: keyword action pass cũng bị che
         # Ứng viên tên: masked (rule chắc chắn), masked_without_ner (rule dự phòng, chưa bật NER),
         # masked_with_ner (rule dự phòng, NER cũng thấy tên ở đó, điểm bao nhiêu cũng được),
@@ -310,6 +322,14 @@ class MaskSession:
         # False: không gọi NER (chữ đọc từ ảnh), như khi chưa bật NER. NER (biến của module) đọc lúc quét để test
         # thay được client.
         self.use_ner = True
+        # False: đang quét phần ngoài prompt (mask_fields có prompts), không gọi NER.
+        self._ner_here = True
+        # Giá trị tên / NER đã che trong phần prompt: chữ gốc -> nhãn. Chỉ trong bộ nhớ của request; dùng để che lại
+        # đúng các giá trị đó ở phần ngoài prompt và chữ đọc từ ảnh (phân biệt hoa thường, xem _learn).
+        self._learned: dict[str, str] = {}
+        self._learned_regex = None
+        self._learning = False
+        self._prompts: frozenset[str] = frozenset()
         self._full_names: set[str] = set()  # tên người nhiều từ đã gặp trong request (chữ thường)
         self.ner_stats = NerStats()
         # (nhãn, bản ghi, phương pháp, rule) -> một dòng cho trace. Không chứa giá trị gốc.
@@ -390,11 +410,12 @@ class MaskSession:
         ảnh đã che)."""
         other = MaskSession(self.det, self.allow, self.detection, self.snapshot, self.dictionaries, self.source)
         other.use_ner, other.strict = self.use_ner, self.strict
+        other._learned, other._learned_regex = self._learned, self._learned_regex
         return other
 
     @property
     def ner_on(self) -> bool:
-        return self.source == "ner" and self.use_ner and NER.enabled
+        return self.source == "ner" and self.use_ner and self._ner_here and NER.enabled
 
     def set_source(self, source: str) -> None:
         """Đổi bộ rule cho chữ NER / OCR / VLM, giữ nguyên placeholder và findings của request."""
@@ -541,6 +562,12 @@ class MaskSession:
                 self.name_stats["masked_with_ner"] += 1
             else:  # NER không thấy tên nào ở đây: không che
                 self.name_stats["rejected_by_ner"] += 1
+        if self._learned_regex is not None and not self.ner_on:
+            # Ngoài prompt / chữ của ảnh: che lại giá trị đã che trong prompt (cùng khoá -> cùng placeholder).
+            for m in self._learned_regex.finditer(text):
+                label = self._learned.get(re.sub(r"\s+", " ", m.group()))
+                if label:
+                    hits.append((m.start(), m.end(), label, "ner", "prompt", None))
         if not hits:
             return text
         # Span chồng nhau gộp thành một (che phần hợp), nhãn / phương pháp theo span dài nhất.
@@ -552,7 +579,10 @@ class MaskSession:
                 groups[-1] = (start, max(end, hit[1]), max(best, hit, key=lambda h: h[1] - h[0]))
             else:
                 groups.append((hit[0], hit[1], hit))
-        keys = [re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text[start:end]).lower()) for start, end, _ in groups]
+        keys = [self._norm(text[start:end]) for start, end, _ in groups]
+        if self._learning:
+            for start, end, hit in groups:
+                self._learn(text[start:end], hit[2])
         self._full_names.update(k for k, (_, _, hit) in zip(keys, groups) if hit[2] == "PERSON_NAME" and " " in k)
         out, pos = [], 0  # trái sang phải, để placeholder được đánh số theo thứ tự xuất hiện
         for key, (start, end, (_, _, label, method, rule, score)) in zip(keys, groups):
@@ -566,38 +596,176 @@ class MaskSession:
             pos = end
         return "".join(out) + text[pos:]
 
-    def mask_fields(self, body: dict, fields) -> dict:
-        """Che các trường top-level `fields` của body, ví dụ system/messages (Anthropic,
-        Chat Completions) hay instructions/input/prompt (OpenAI Responses)."""
+    @staticmethod
+    def _norm(value: str) -> str:
+        return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", value).lower())
+
+    def mask_fields(self, body: dict, fields, prompts=None) -> dict:
+        """Che các trường top-level `fields` của body (parsers.text_fields: mọi khoá trừ cấu hình request).
+
+        prompts: đường dẫn phần người dùng gõ (parsers.select_prompts); None = NER trên mọi chuỗi. Có prompts thì quét
+        phần prompt trước (có NER) và ghi nhớ giá trị tên / NER đã che, rồi quét phần còn lại không gọi NER: rule tên
+        dự phòng luôn che, giá trị đã ghi nhớ được che lại với cùng placeholder."""
         out = dict(body)
-        for field in fields:
-            if field in out:
-                out[field] = self._walk(out[field], field)
+        fields = [field for field in fields if field in out and not self.skip_key(field)]
+        if prompts is None:
+            for field in fields:
+                out[field] = self._child(field, out[field], field, None, False, ())
+            return out
+        self._prompts = prompts
+        self._learning = True
+        try:
+            for field in fields:
+                out[field] = self._child(field, out[field], field, "prompt", False, ())
+        finally:
+            self._learning = False
+        self._build_learned()
+        self._ner_here = False
+        try:
+            for field in fields:
+                out[field] = self._child(field, out[field], field, "rest", False, ())
+        finally:
+            self._ner_here = True
         return out
+
+    def _learn(self, raw: str, label: str) -> None:
+        """Ghi nhớ một giá trị đã che trong prompt. Bỏ tên Latin một từ ngắn ("An", "Lan"): so khớp ở code / log ngoài
+        prompt sẽ che nhầm quá nhiều; tên đầy đủ chứa nó vẫn được ghi nhớ."""
+        raw = re.sub(r"\s+", " ", raw.strip())
+        if not raw or SENTINEL.search(raw):
+            return
+        if " " not in raw and not names.CJK.search(raw) and len(raw) < 4:
+            return
+        self._learned.setdefault(raw, label)
+
+    def _build_learned(self) -> None:
+        values = sorted(self._learned, key=len, reverse=True)  # dài trước để không khớp chuỗi con
+        self._learned_regex = re.compile(
+            rf"(?<![{EDGE}])(?:" + "|".join(r"\s+".join(map(re.escape, v.split(" "))) for v in values)
+            + rf")(?![{EDGE}])") if values else None
 
     def mask_messages_body(self, body: dict) -> dict:
         """Che trong `system` và `messages` của một request Anthropic Messages API."""
         return self.mask_fields(body, ("system", "messages"))
 
-    # Khoá không phải nội dung: id, tên tool, dữ liệu base64 / URL / file (sửa sẽ hỏng ảnh, file).
-    SKIP_KEYS = {"type", "id", "tool_use_id", "name", "media_type", "data", "signature",
-                 "cache_control", "role", "url", "file_id",
-                 "tool_call_id", "call_id", "image_url", "file_data", "file_url", "encrypted_content"}
-    # Block có chữ ký / mã hoá, sửa là bị API từ chối.
-    SKIP_TYPES = {"thinking", "redacted_thinking", "reasoning"}
+    # Khoá không phải nội dung (id, tên tool, base64 / URL / file) và block có chữ ký: danh sách nằm ở keyrules.py.
+    SKIP_KEYS = DETECTOR_SKIP_KEYS
+    SKIP_TYPES = SKIP_TYPES
 
-    def _walk(self, obj, path=""):
+    @classmethod
+    def skip_key(cls, key: str) -> bool:
+        """Khoá kỹ thuật: SKIP_KEYS và mọi khoá *_id / *Id (uuid, id hội thoại của web AI...)."""
+        return key in cls.SKIP_KEYS or key.endswith(("_id", "Id"))
+
+    def _walk(self, obj, path="", scope=None, inside=False, keys=()):
+        """scope None: che mọi chuỗi; "prompt": chỉ chuỗi trong phần prompt; "rest": chỉ chuỗi ngoài prompt.
+        keys: các khoá (đã chuẩn hoá, không có chỉ số mảng) từ gốc body tới đây, cho rule theo khoá."""
+        inside = inside or (scope is not None and path in self._prompts)
         if isinstance(obj, str):
+            if scope is not None and inside != (scope == "prompt"):
+                return obj
             self._field = path
             return self.mask_text(obj)
         if isinstance(obj, list):
-            return [self._walk(x, f"{path}[{i}]") for i, x in enumerate(obj)]
+            return [self._walk(x, f"{path}[{i}]", scope, inside, keys) for i, x in enumerate(obj)]
         if isinstance(obj, dict):
             if obj.get("type") in self.SKIP_TYPES:
                 return obj
-            return {k: v if k in self.SKIP_KEYS else self._walk(v, f"{path}.{k}" if path else k)
-                    for k, v in obj.items()}
+            return {k: self._child(k, v, f"{path}.{k}" if path else k, scope, inside, keys) for k, v in obj.items()}
         return obj
+
+    def _child(self, key: str, value, path: str, scope, inside: bool, keys: tuple):
+        """Một khoá của object: khớp rule theo khoá thì che cả giá trị (xét trước khoá kỹ thuật, để chuỗi khoá như
+        customer.name che được khoá name); khoá kỹ thuật thì giữ nguyên; còn lại quét bình thường."""
+        if self.key_rules:
+            keys = keys + (norm_key(key),)
+            rule = self.key_rules.match(keys)
+            if rule is not None:
+                return self._key_value(value, path, scope, inside, rule)
+        if self.skip_key(key):
+            return value
+        return self._walk(value, path, scope, inside, keys)
+
+    def _key_value(self, obj, path: str, scope, inside: bool, rule):
+        """Giá trị của khoá khớp rule: thay mọi chuỗi / số / bool bên trong bằng placeholder của nhãn, giữ cấu trúc mảng /
+        object và tên khoá con; null / chuỗi rỗng giữ nguyên. Không đi vào block có chữ ký và khoá kỹ thuật."""
+        inside = inside or (scope is not None and path in self._prompts)
+        if isinstance(obj, list):
+            return [self._key_value(x, f"{path}[{i}]", scope, inside, rule) for i, x in enumerate(obj)]
+        if isinstance(obj, dict):
+            if obj.get("type") in self.SKIP_TYPES:
+                return obj
+            return {k: v if self.skip_key(k) else self._key_value(v, f"{path}.{k}", scope, inside, rule)
+                    for k, v in obj.items()}
+        if obj is None or (isinstance(obj, str) and not obj.strip()):
+            return obj
+        if not isinstance(obj, (str, int, float, bool)) or (scope is not None and inside != (scope == "prompt")):
+            return obj
+        value = obj if isinstance(obj, str) else json.dumps(obj)
+        self._field = path
+        # Giá trị gốc vẫn qua các lớp khác ở một session phụ (không NER, kết quả bỏ đi): keyword action block và nhãn
+        # trong block_labels bên trong giá trị vẫn chặn request như khi chưa có rule theo khoá.
+        probe = self.sibling()
+        probe.use_ner, probe._field = False, path
+        probe.mask_text(value)
+        self.blocked_rules |= probe.blocked_rules
+        self.inner_labels |= set(probe.masked) | set(probe.allowed)
+        if rule.action == "block":
+            self.blocked_keys.add(rule.rule)
+        self.key_hits += 1
+        return self._token(rule.label, self._key_canonical(rule.label, value), value, "key", rule.rule)
+
+    def _key_canonical(self, label: str, value: str) -> str:
+        """Khoá placeholder giống lớp đã có cho nhãn đó, để cùng giá trị ra cùng placeholder: tên người như rule tên,
+        địa chỉ như NER, nhãn có regex như regex (NFKC hoặc lower, bỏ ký tự không phải chữ / số)."""
+        if label == "PERSON_NAME":
+            return "name:" + self._norm(value)
+        if label == "ADDRESS":
+            return "ner:" + self._norm(value)
+        lower = any(p.label == label and p.canonical == "lower" for p in self.snapshot.patterns)
+        canon = value.lower() if lower else unicodedata.normalize("NFKC", value)
+        return "pattern:" + re.sub(r"\W", "", canon)
+
+
+def find_blocked_keys(key_rules, body: dict, fields) -> set[str]:
+    """Rule theo khoá có action block mà khoá có giá trị khác rỗng trong body: pipeline chặn trước khi quét (trước NER /
+    vision). Đi cùng đường với MaskSession._walk (cùng khoá kỹ thuật, cùng block có chữ ký)."""
+    if not any(rule.action == "block" for rule in key_rules.rules):
+        return set()
+    found: set[str] = set()
+
+    def filled(obj) -> bool:
+        if isinstance(obj, str):
+            return bool(obj.strip())
+        if isinstance(obj, (int, float, bool)):
+            return True
+        if isinstance(obj, list):
+            return any(filled(x) for x in obj)
+        if isinstance(obj, dict) and obj.get("type") not in MaskSession.SKIP_TYPES:
+            return any(filled(v) for k, v in obj.items() if not MaskSession.skip_key(k))
+        return False
+
+    def walk(obj, keys):
+        if isinstance(obj, list):
+            for item in obj:
+                walk(item, keys)
+        elif isinstance(obj, dict) and obj.get("type") not in MaskSession.SKIP_TYPES:
+            for key, value in obj.items():
+                child(key, value, keys)
+
+    def child(key, value, keys):
+        keys = keys + (norm_key(key),)
+        rule = key_rules.match(keys)
+        if rule is not None:
+            if rule.action == "block" and filled(value):
+                found.add(rule.rule)
+        elif not MaskSession.skip_key(key):
+            walk(value, keys)
+
+    for field in fields:
+        if field in body and not MaskSession.skip_key(field):
+            child(field, body[field], ())
+    return found
 
 
 if __name__ == "__main__":

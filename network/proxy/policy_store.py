@@ -1,30 +1,41 @@
 #!/usr/bin/env python3
-"""Kho policy masking có version: schema policy trong Postgres (database.py, role của proxy).
+"""Kho policy masking: schema policy trong Postgres (database.py, role của proxy).
 
-Một version là cả bộ (rules_loader.SECTIONS): policy.json (phòng ban + ngưỡng detection), regex.json, names.json,
-dictionary.json, endpoints.json (host được giải mã và endpoint phải che; Admin UI ghi version mới cho phần này). Mọi
-lớp phát hiện của proxy (dictionary, regex, ứng viên tên, NER, OCR / VLM trên ảnh) dùng cùng một version cho một
-request, nên không bao giờ lệch nhau. Version đã ghi không sửa, không xoá được (trigger); muốn đổi thì tạo version mới
-rồi kích hoạt. Chỉ ghi được bộ đã qua kiểm tra (rules_loader.build_snapshot).
+Hai phần, sửa độc lập (docs/design/2026-12-11-live-rules-endpoint-config.md):
+
+- Rule (rules_loader.RULE_SECTIONS): policy.json (phòng ban + ngưỡng detection), regex.json, names.json,
+  dictionary.json, keys.json (rule theo khoá JSON; bản sửa cũ không có phần này vẫn kích hoạt được). Mỗi lần sửa
+  là một **bản sửa** bất biến (policy_versions, số rN); Admin UI tạo bản sửa và kích hoạt
+  luôn (save_sections(activate=True)). Bản sửa cũ có thể còn phần endpoints: bị bỏ qua.
+- Bảng endpoint (endpoints.json): không thuộc bản sửa nào. endpoint_config giữ bảng hiện tại, ghi đè khi sửa (proxy
+  dùng ngay); endpoint_revisions là lịch sử bất biến.
+
+**Version** (policy_tags, số vN) là bản chụp một bản sửa rule do người dùng tạo, lúc nào cũng tạo được; kích hoạt
+version = kích hoạt lại bản sửa của nó. Mọi lớp phát hiện của proxy (dictionary, regex, ứng viên tên, NER, OCR / VLM)
+dùng cùng một Snapshot cho một request. Chỉ ghi được bộ đã qua kiểm tra (rules_loader.build_snapshot).
 
 Bảng (schema policy):
-    policy_versions  version, created_at, author, note, sha256, content (JSON cả bộ); trigger chặn UPDATE / DELETE /
-                     TRUNCATE
-    policy_state     một dòng: active_version, activated_at, activated_by
-    policy_events    lịch sử: create / activate, ai, lúc nào, version nào
+    policy_versions    bản sửa rule: version (số rN), created_at, author, note, sha256, content (JSON các phần rule);
+                       trigger chặn UPDATE / DELETE / TRUNCATE
+    policy_state       một dòng: active_version (bản sửa đang chạy), activated_at, activated_by
+    policy_events      lịch sử bản sửa: create / activate, ai, lúc nào
+    policy_tags        version: tag (số vN), version (bản sửa), created_at, author, note
+    endpoint_config    một dòng: bảng endpoint hiện tại, revision, updated_at, updated_by
+    endpoint_revisions lịch sử bảng endpoint (bất biến): revision, at, author, note, content
+    endpoint_seen      endpoint proxy đã gặp
 
-Proxy (PolicyStore.current) nạp version đang kích hoạt lúc khởi động và giữ trong RAM; hỏi lại version đang kích hoạt
-mỗi CHECK_EVERY giây (kích hoạt bằng CLI có hiệu lực trong vòng chừng ấy, không cần khởi động lại; ghi qua chính
-PolicyStore này thì có hiệu lực ngay) và chỉ parse lại khi version kích hoạt đổi. Kho trống lúc khởi động -> import
-bộ file hiện có (proxy/policy.json + proxy/rules/) thành version 1. Version kích hoạt hỏng / không đọc được / Postgres
-lỗi -> ValueError ở mọi request (fail closed), không dùng tạm bản cũ.
+Proxy (PolicyStore.current) giữ Snapshot trong RAM, hỏi lại bản sửa đang kích hoạt và revision bảng endpoint mỗi
+CHECK_EVERY giây (ghi qua chính PolicyStore này thì có hiệu lực ngay), chỉ parse lại khi một trong hai đổi. Kho trống
+lúc khởi động -> import bộ file hiện có (proxy/policy.json + proxy/rules/) thành r1 + v1, bảng endpoint từ
+rules/endpoints.json. Bản sửa hỏng / bảng endpoint thiếu / Postgres lỗi -> ValueError ở mọi request (fail closed).
 
 Sửa policy (chạy từ network/):
-    uv run proxy/policy_store.py list
-    uv run proxy/policy_store.py show [VERSION] [--section regex]
-    uv run proxy/policy_store.py export [VERSION] --out DIR      # ghi 5 file JSON để sửa
+    uv run proxy/policy_store.py list                                # bản sửa (* = đang chạy) và version của nó
+    uv run proxy/policy_store.py show [BẢN_SỬA] [--section regex]   # --section endpoints: bảng endpoint hiện tại
+    uv run proxy/policy_store.py export [BẢN_SỬA] --out DIR          # ghi các file JSON (endpoints = bảng hiện tại)
     uv run proxy/policy_store.py import [--from DIR] [--policy FILE] --author TÊN [--note "..."] [--activate]
-    uv run proxy/policy_store.py activate VERSION --author TÊN [--note "..."]    # cũng dùng để quay lại bản cũ
+                                                                     # có endpoints.json thì thay luôn bảng endpoint
+    uv run proxy/policy_store.py activate BẢN_SỬA --author TÊN [--note "..."]    # cũng dùng để quay lại bản cũ
     uv run proxy/policy_store.py import-sqlite ../legacy/db/backups/policy-sqlite-truoc-postgres.db   # một lần: chuyển kho SQLite cũ (kho phải trống)
 Mặc định import đọc proxy/rules/ và proxy/policy.json.
 """
@@ -41,13 +52,17 @@ import psycopg
 
 try:
     from . import database, names
-    from .rules_loader import POLICY_FILE, RULES_DIR, SECTIONS, Snapshot, build_snapshot, content_hash, read_files
+    from .endpoints import parse_endpoints, upgrade
+    from .rules_loader import (POLICY_FILE, RULE_SECTIONS, RULES_DIR, SECTIONS, Snapshot, build_snapshot, content_hash,
+                               read_files)
 except ImportError:  # chạy trực tiếp (uv run proxy/policy_store.py) hoặc import từ interceptor (sys.path = proxy/)
     import database
     import names
-    from rules_loader import POLICY_FILE, RULES_DIR, SECTIONS, Snapshot, build_snapshot, content_hash, read_files
+    from endpoints import parse_endpoints, upgrade
+    from rules_loader import (POLICY_FILE, RULE_SECTIONS, RULES_DIR, SECTIONS, Snapshot, build_snapshot, content_hash,
+                              read_files)
 
-CHECK_EVERY = 2.0  # giây: hỏi lại version đang kích hoạt (kích hoạt từ tiến trình khác, ví dụ CLI)
+CHECK_EVERY = 2.0  # giây: hỏi lại bản sửa đang kích hoạt / bảng endpoint (ghi từ tiến trình khác, ví dụ Admin, CLI)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS policy.policy_versions (
@@ -72,6 +87,29 @@ CREATE TABLE IF NOT EXISTS policy.policy_events (
     author  TEXT NOT NULL,
     note    TEXT NOT NULL DEFAULT ''
 );
+-- Version = bản chụp một bản sửa rule (người dùng tạo, lúc nào cũng được).
+CREATE TABLE IF NOT EXISTS policy.policy_tags (
+    tag        INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    version    INTEGER NOT NULL REFERENCES policy.policy_versions (version),
+    created_at TEXT NOT NULL,
+    author     TEXT NOT NULL,
+    note       TEXT NOT NULL DEFAULT ''
+);
+-- Bảng endpoint hiện tại (không thuộc version) và lịch sử sửa.
+CREATE TABLE IF NOT EXISTS policy.endpoint_config (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    content    TEXT NOT NULL,
+    revision   INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS policy.endpoint_revisions (
+    revision INTEGER PRIMARY KEY,
+    at       TEXT NOT NULL,
+    author   TEXT NOT NULL,
+    note     TEXT NOT NULL DEFAULT '',
+    content  TEXT NOT NULL
+);
 -- Endpoint proxy đã gặp trên các host được giải mã (Admin UI > Endpoint đã gặp). Chỉ host, method, path đã chuẩn hoá
 -- (id thay bằng {id}, bỏ query) và tên khoá cấp một của body JSON; không có giá trị nào của body / header.
 CREATE TABLE IF NOT EXISTS policy.endpoint_seen (
@@ -91,28 +129,41 @@ CREATE TABLE IF NOT EXISTS policy.endpoint_seen (
 );
 CREATE OR REPLACE FUNCTION policy.version_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    RAISE EXCEPTION 'version policy không sửa / xoá được, hãy tạo version mới';
+    RAISE EXCEPTION 'bản sửa policy / lịch sử endpoint không sửa / xoá được, hãy tạo bản mới';
 END $$;
 CREATE OR REPLACE TRIGGER policy_versions_immutable BEFORE UPDATE OR DELETE ON policy.policy_versions
     FOR EACH ROW EXECUTE FUNCTION policy.version_immutable();
 CREATE OR REPLACE TRIGGER policy_versions_no_truncate BEFORE TRUNCATE ON policy.policy_versions
     FOR EACH STATEMENT EXECUTE FUNCTION policy.version_immutable();
+CREATE OR REPLACE TRIGGER endpoint_revisions_immutable BEFORE UPDATE OR DELETE ON policy.endpoint_revisions
+    FOR EACH ROW EXECUTE FUNCTION policy.version_immutable();
+CREATE OR REPLACE TRIGGER endpoint_revisions_no_truncate BEFORE TRUNCATE ON policy.endpoint_revisions
+    FOR EACH STATEMENT EXECUTE FUNCTION policy.version_immutable();
 """
-# Ghi (tạo / kích hoạt) lần lượt: khoá chặn ghi song song, đọc vẫn được.
-WRITE_LOCK = "LOCK TABLE policy.policy_versions, policy.policy_state IN SHARE ROW EXCLUSIVE MODE"
+# Ghi lần lượt: khoá chặn ghi song song, đọc vẫn được.
+WRITE_LOCK = ("LOCK TABLE policy.policy_versions, policy.policy_state, policy.policy_tags, policy.endpoint_config "
+              "IN SHARE ROW EXCLUSIVE MODE")
 ERRORS = (ValueError, RuntimeError, psycopg.Error)
 
 
 class Conflict(ValueError):
-    """Version đang kích hoạt đã đổi so với bản người sửa đã xem."""
+    """Bản sửa đang chạy / bảng endpoint đã đổi so với bản người sửa đã xem."""
 
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def parse(content: dict, version: int | None = None) -> Snapshot:
-    return build_snapshot(content, names.NameRules.from_config, version=version)
+def rules_only(content: dict) -> dict:
+    """Các phần rule của một bộ (bỏ endpoints, không thuộc bản sửa)."""
+    return {key: value for key, value in content.items() if key != "endpoints"}
+
+
+def parse(content: dict, version: int | None = None, endpoints=None, endpoints_revision: int | None = None) -> Snapshot:
+    """Kiểm tra bộ rule + bảng endpoint. endpoints None: dùng phần endpoints trong content (bộ đọc từ file)."""
+    if endpoints is not None:
+        content = {**rules_only(content), "endpoints": endpoints}
+    return build_snapshot(content, names.NameRules.from_config, version=version, endpoints_revision=endpoints_revision)
 
 
 class PolicyStore:
@@ -129,48 +180,129 @@ class PolicyStore:
 
     # --- kết nối -----------------------------------------------------------------------------------------------
     def ensure_schema(self) -> None:
-        if not self._schema_ready:
-            with self.db.connect() as con:
-                con.execute(SCHEMA)
-            self._schema_ready = True
+        """Tạo bảng còn thiếu. Bảng version (policy_tags) mới tạo trên kho đã có bản sửa: mỗi bản sửa cũ thành version
+        cùng số (trước đây mỗi bản sửa là một version), version mới tiếp số sau."""
+        if self._schema_ready:
+            return
+        with self.db.connect() as con:
+            con.execute("SELECT pg_advisory_xact_lock(hashtext('policy.ensure_schema'))")
+            new_tags = con.execute("SELECT to_regclass('policy.policy_tags') IS NULL AS missing").fetchone()["missing"]
+            con.execute(SCHEMA)
+            if new_tags:
+                con.execute("INSERT INTO policy.policy_tags (tag, version, created_at, author, note) "
+                            "SELECT version, version, created_at, author, note FROM policy.policy_versions")
+                con.execute("SELECT setval(pg_get_serial_sequence('policy.policy_tags', 'tag'), "
+                            "(SELECT COALESCE(MAX(tag), 0) + 1 FROM policy.policy_tags), false)")
+        self._schema_ready = True
 
     def invalidate(self) -> None:
         """Hỏi lại DB ở lần current() kế tiếp (sau khi chính tiến trình này ghi)."""
         with self._lock:
             self._checked = None
 
-    # --- ghi ---------------------------------------------------------------------------------------------------
-    def create(self, content: dict, author: str, note: str = "", activate: bool = False,
-               base_version: int | None = None) -> tuple[int, bool]:
-        """Kiểm tra rồi ghi thành version mới. Trùng nội dung với version mới nhất -> không tạo, trả (version đó,
-        False). activate=True: kích hoạt luôn (trong cùng transaction)."""
+    # --- bảng endpoint -------------------------------------------------------------------------------------------
+    def _endpoint_row(self, con) -> dict:
+        """Dòng endpoint_config; chưa có thì tạo từ phần endpoints của bản sửa đang chạy (kho cũ) hoặc
+        rules/endpoints.json. Gọi khi đã giữ WRITE_LOCK hoặc chỉ đọc (tạo lần đầu dùng ON CONFLICT)."""
+        row = con.execute("SELECT * FROM policy.endpoint_config WHERE id = 1").fetchone()
+        if row is not None:
+            return row
+        state = con.execute("SELECT active_version FROM policy.policy_state WHERE id = 1").fetchone()
+        content = None
+        if state is not None:
+            active = con.execute("SELECT content FROM policy.policy_versions WHERE version = %s",
+                                 (state["active_version"],)).fetchone()
+            content = active and json.loads(active["content"]).get("endpoints")
+        if content is None:
+            content = read_files(self.bootstrap_rules, self.bootstrap_policy)["endpoints"]
+        parse_endpoints(content)
+        self._write_endpoints(con, content, 1, "bootstrap", "bảng endpoint tách khỏi version")
+        return con.execute("SELECT * FROM policy.endpoint_config WHERE id = 1").fetchone()
+
+    @staticmethod
+    def _write_endpoints(con, content, revision: int, author: str, note: str) -> None:
+        at, text = now(), json.dumps(content, ensure_ascii=False)
+        con.execute("INSERT INTO policy.endpoint_config (id, content, revision, updated_at, updated_by) "
+                    "VALUES (1, %s, %s, %s, %s) ON CONFLICT (id) DO UPDATE SET content = excluded.content, "
+                    "revision = excluded.revision, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+                    (text, revision, at, author))
+        con.execute("INSERT INTO policy.endpoint_revisions (revision, at, author, note, content) "
+                    "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (revision) DO NOTHING", (revision, at, author, note, text))
+
+    def endpoints(self) -> dict:
+        """{content, revision, updated_at, updated_by}: bảng endpoint proxy đang dùng. Bảng cũ chưa có "parsers" được
+        chuyển trong bộ nhớ (endpoints.upgrade), không ghi DB: lần sửa kế tiếp lưu bản đã chuyển."""
+        self.ensure_schema()
+        with self.db.connect() as con:
+            row = self._endpoint_row(con)
+        return {"content": upgrade(json.loads(row["content"])), "revision": row["revision"],
+                "updated_at": row["updated_at"], "updated_by": row["updated_by"]}
+
+    def save_endpoints(self, content, author: str, revision: int | None = None, note: str = "") -> int:
+        """Thay cả bảng endpoint, có hiệu lực ngay. revision: bản người sửa đã xem (lệch -> Conflict); None (CLI)
+        không kiểm tra. Bảng sai -> ValueError, không ghi. Trả revision mới (không đổi gì thì revision cũ)."""
         if not author.strip():
             raise ValueError("thiếu tên người sửa (author)")
-        parse(content)  # sai -> ValueError, không ghi gì
-        sha = content_hash(content)
+        parse_endpoints(content)
+        self.ensure_schema()
+        with self.db.connect() as con:
+            con.execute(WRITE_LOCK)
+            row = self._endpoint_row(con)
+            if revision is not None and (not isinstance(revision, int) or isinstance(revision, bool)
+                                         or revision != row["revision"]):
+                raise Conflict(f"bảng endpoint đang ở lần sửa {row['revision']}, không phải {revision}")
+            if json.loads(row["content"]) == content:
+                return row["revision"]
+            new = row["revision"] + 1
+            self._write_endpoints(con, content, new, author, note)
+        self.invalidate()
+        return new
+
+    # --- ghi bản sửa rule ----------------------------------------------------------------------------------------
+    def create(self, content: dict, author: str, note: str = "", activate: bool = False,
+               base_version: int | None = None) -> tuple[int, bool]:
+        """Kiểm tra rồi ghi các phần rule thành bản sửa mới. Có phần endpoints (bộ đọc từ file, CLI import) thì thay
+        luôn bảng endpoint. Trùng nội dung bản sửa mới nhất -> không tạo, trả (bản đó, False). activate=True: kích hoạt
+        luôn (cùng transaction)."""
+        if not author.strip():
+            raise ValueError("thiếu tên người sửa (author)")
+        # sai -> ValueError, không ghi gì
+        parse(content if "endpoints" in content else {**content, "endpoints": self.endpoints()["content"]})
+        rules = rules_only(content)
         self.ensure_schema()
         with self.db.connect() as con:
             con.execute(WRITE_LOCK)
             if base_version is not None:
                 state = con.execute("SELECT active_version FROM policy.policy_state WHERE id = 1").fetchone()
                 if not state or state["active_version"] != base_version:
-                    raise Conflict("version đang kích hoạt đã đổi")
-            last = con.execute("SELECT version, sha256 FROM policy.policy_versions "
-                               "ORDER BY version DESC LIMIT 1").fetchone()
-            created = not (last and last["sha256"] == sha)
-            if created:
-                at = now()
-                version = con.execute(
-                    "INSERT INTO policy.policy_versions (created_at, author, note, sha256, content) "
-                    "VALUES (%s, %s, %s, %s, %s) RETURNING version",
-                    (at, author, note, sha, json.dumps(content, ensure_ascii=False))).fetchone()["version"]
-                con.execute("INSERT INTO policy.policy_events (at, action, version, author, note) "
-                            "VALUES (%s, 'create', %s, %s, %s)", (at, version, author, note))
-            else:
-                version = last["version"]
-            if activate:
-                self._activate(con, version, author, note)
+                    raise Conflict("bản sửa đang chạy đã đổi")
+            version, created = self._create(con, rules, author, note, activate)
+            if "endpoints" in content:
+                row = con.execute("SELECT content, revision FROM policy.endpoint_config WHERE id = 1").fetchone()
+                if row is None or json.loads(row["content"]) != content["endpoints"]:
+                    self._write_endpoints(con, content["endpoints"], (row["revision"] + 1) if row else 1, author,
+                                          note or "import từ file")
         self.invalidate()
+        return version, created
+
+    def _create(self, con, content: dict, author: str, note: str, activate: bool) -> tuple[int, bool]:
+        """Ghi bản sửa trong transaction của con (đã giữ WRITE_LOCK, nội dung đã qua parse)."""
+        sha = content_hash(content)
+        last = con.execute("SELECT version, sha256 FROM policy.policy_versions "
+                           "ORDER BY version DESC LIMIT 1").fetchone()
+        created = not (last and last["sha256"] == sha)
+        if created:
+            at = now()
+            version = con.execute(
+                "INSERT INTO policy.policy_versions (created_at, author, note, sha256, content) "
+                "VALUES (%s, %s, %s, %s, %s) RETURNING version",
+                (at, author, note, sha, json.dumps(content, ensure_ascii=False))).fetchone()["version"]
+            con.execute("INSERT INTO policy.policy_events (at, action, version, author, note) "
+                        "VALUES (%s, 'create', %s, %s, %s)", (at, version, author, note))
+        else:
+            version = last["version"]
+        if activate:
+            self._activate(con, version, author, note)
         return version, created
 
     def activate(self, version: int, author: str, note: str = "") -> None:
@@ -185,8 +317,9 @@ class PolicyStore:
     def _activate(self, con, version: int, author: str, note: str) -> None:
         row = con.execute("SELECT content FROM policy.policy_versions WHERE version = %s", (version,)).fetchone()
         if row is None:
-            raise ValueError(f"không có version {version}")
-        parse(json.loads(row["content"]), version)  # kiểm tra lại: chỉ kích hoạt bộ hợp lệ
+            raise ValueError(f"không có bản sửa {version}")
+        endpoints = json.loads(self._endpoint_row(con)["content"])
+        parse(json.loads(row["content"]), version, endpoints)  # kiểm tra lại: chỉ kích hoạt bộ hợp lệ
         state = con.execute("SELECT active_version FROM policy.policy_state WHERE id = 1").fetchone()
         if state and state["active_version"] == version:
             return
@@ -198,40 +331,80 @@ class PolicyStore:
                     "VALUES (%s, 'activate', %s, %s, %s)", (at, version, author, note))
 
     def bootstrap(self) -> int | None:
-        """Kho chưa có version nào được kích hoạt -> import bộ file hiện có thành version 1 và kích hoạt. Version đang
-        kích hoạt thiếu phần mới (vd. endpoints, có từ khi chuyển sang mitmproxy) -> tạo version mới = bản đó + phần
-        thiếu lấy từ file, rồi kích hoạt. Trả version vừa tạo (None nếu không tạo gì)."""
+        """Kho chưa có bản sửa nào được kích hoạt -> import bộ file hiện có thành r1, kích hoạt, tạo version v1 và bảng
+        endpoint từ file. Bản đang kích hoạt thiếu phần rule mới -> tạo bản sửa = bản đó + phần thiếu lấy từ file, rồi
+        kích hoạt. Bảng endpoint chưa có -> lấy từ bản đang chạy (kho cũ) hoặc file. Trả bản sửa vừa tạo (None nếu
+        không tạo gì)."""
         self.ensure_schema()
         current = self.get()
         content = read_files(self.bootstrap_rules, self.bootstrap_policy)
         if current is None:
             version, _ = self.create(content, "bootstrap", "nạp từ proxy/policy.json + proxy/rules/", activate=True)
+            self.tag("bootstrap", "nạp từ proxy/policy.json + proxy/rules/")
             return version
-        missing = [section for section in SECTIONS if section not in current["content"]]
+        self.endpoints()  # tạo bảng endpoint từ bản đang chạy nếu chưa có
+        missing = [section for section in RULE_SECTIONS if section not in current["content"] and section in content]
         if not missing:
             return None
-        upgraded = {**current["content"], **{section: content[section] for section in missing}}
-        version, _ = self.create(upgraded, "bootstrap", f"v{current['version']} + {', '.join(missing)} từ file",
+        upgraded = {**rules_only(current["content"]), **{section: content[section] for section in missing}}
+        version, _ = self.create(upgraded, "bootstrap", f"r{current['version']} + {', '.join(missing)} từ file",
                                  activate=True)
         return version
 
     def save_section(self, section: str, value, author: str, note: str = "", base_version: int | None = None,
                      activate: bool = False) -> tuple[int, bool]:
-        """Version mới = version đang kích hoạt với một phần được thay (Admin UI sửa bảng endpoint). base_version: version
-        người sửa đã xem; đã có người kích hoạt version khác -> ValueError (không ghi đè thay đổi của người khác)."""
+        """Bản sửa mới = bản đang kích hoạt với một phần rule được thay. base_version: bản người sửa đã xem; đã có
+        người kích hoạt bản khác -> Conflict (không ghi đè thay đổi của người khác)."""
         return self.save_sections({section: value}, author, note, base_version, activate)
 
     def save_sections(self, values: dict, author: str, note: str = "", base_version: int | None = None,
                       activate: bool = False) -> tuple[int, bool]:
-        """Lưu nhiều phần trong một version; kiểm tra lại base_version dưới khoá ghi để tránh ghi đè."""
-        if not values or set(values) - set(SECTIONS):
+        """Lưu nhiều phần rule trong một bản sửa; kiểm tra lại base_version dưới khoá ghi để tránh ghi đè."""
+        if not values or set(values) - set(RULE_SECTIONS):
             raise ValueError("phần policy không hợp lệ")
         current = self.get()
         if current is None:
-            raise ValueError("chưa có version nào được kích hoạt")
+            raise ValueError("chưa có bản sửa nào được kích hoạt")
         if base_version is not None and current["version"] != base_version:
-            raise Conflict(f"version đang kích hoạt là v{current['version']}, không phải v{base_version}")
-        return self.create({**current["content"], **values}, author, note, activate, current["version"])
+            raise Conflict(f"bản sửa đang chạy là r{current['version']}, không phải r{base_version}")
+        content = {**rules_only(current["content"]), **values}
+        parse(content, endpoints=self.endpoints()["content"])  # sai -> ValueError trước khi khoá
+        return self.create(content, author, note, activate, current["version"])
+
+    # --- version (bản chụp) ---------------------------------------------------------------------------------------
+    def tag(self, author: str, note: str = "") -> int:
+        """Tạo version = bản sửa rule đang chạy. Luôn tạo, kể cả khi không có gì đổi so với version trước."""
+        if not author.strip():
+            raise ValueError("thiếu tên người sửa (author)")
+        self.ensure_schema()
+        with self.db.connect() as con:
+            con.execute(WRITE_LOCK)
+            state = con.execute("SELECT active_version FROM policy.policy_state WHERE id = 1").fetchone()
+            if state is None:
+                raise ValueError("chưa có bản sửa nào được kích hoạt")
+            return con.execute("INSERT INTO policy.policy_tags (version, created_at, author, note) "
+                               "VALUES (%s, %s, %s, %s) RETURNING tag",
+                               (state["active_version"], now(), author, note)).fetchone()["tag"]
+
+    def activate_tag(self, tag: int, author: str, note: str = "") -> int:
+        """Quay rule về version tag (kích hoạt lại bản sửa của nó). Trả bản sửa."""
+        self.ensure_schema()
+        with self.db.connect() as con:
+            row = con.execute("SELECT version FROM policy.policy_tags WHERE tag = %s", (tag,)).fetchone()
+        if row is None:
+            raise ValueError(f"không có version {tag}")
+        self.activate(row["version"], author, note or f"quay về v{tag}")
+        return row["version"]
+
+    def tags(self) -> list[dict]:
+        self.ensure_schema()
+        with self.db.connect() as con:
+            active = con.execute("SELECT active_version FROM policy.policy_state WHERE id = 1").fetchone()
+            rows = con.execute("SELECT t.tag, t.version, t.created_at, t.author, t.note, v.sha256 "
+                               "FROM policy.policy_tags t JOIN policy.policy_versions v USING (version) "
+                               "ORDER BY t.tag DESC").fetchall()
+        active = active and active["active_version"]
+        return [{**r, "active": r["version"] == active} for r in rows]
 
     # --- endpoint đã gặp ------------------------------------------------------------------------------------------
     def record_seen(self, rows: list[dict]) -> None:
@@ -311,8 +484,8 @@ class PolicyStore:
 
     # --- đọc ---------------------------------------------------------------------------------------------------
     def current(self) -> Snapshot:
-        """Version đang kích hoạt, cache trong RAM, hỏi lại DB mỗi CHECK_EVERY giây. Lỗi được nhớ đến lần hỏi lại
-        kế tiếp và raise ở mọi lần gọi."""
+        """Bản sửa đang kích hoạt + bảng endpoint hiện tại, cache trong RAM, hỏi lại DB mỗi CHECK_EVERY giây. Lỗi được
+        nhớ đến lần hỏi lại kế tiếp và raise ở mọi lần gọi."""
         clock = time.monotonic()
         with self._lock:
             if self._checked is None or clock - self._checked >= CHECK_EVERY:
@@ -327,37 +500,51 @@ class PolicyStore:
             return self._snapshot
 
     def _load(self) -> None:
+        self.ensure_schema()
         with self.db.connect() as con:
             state = con.execute("SELECT active_version FROM policy.policy_state WHERE id = 1").fetchone()
             if state is None:
-                raise ValueError("chưa có version nào được kích hoạt")
+                raise ValueError("chưa có bản sửa nào được kích hoạt")
             version = state["active_version"]
-            if self._snapshot is not None and self._snapshot.version == version:
-                return  # bản đang dùng vẫn là version đang kích hoạt: không parse lại
+            endpoint = self._endpoint_row(con)
+            if (self._snapshot is not None and self._snapshot.version == version
+                    and self._snapshot.endpoints_revision == endpoint["revision"]):
+                return  # không đổi gì: không parse lại
             row = con.execute("SELECT content, sha256 FROM policy.policy_versions WHERE version = %s",
                               (version,)).fetchone()
         if row is None:
-            raise ValueError(f"không có version {version}")
+            raise ValueError(f"không có bản sửa {version}")
         content = json.loads(row["content"])
         if content_hash(content) != row["sha256"]:
-            raise ValueError(f"version {version}: sha256 không khớp nội dung")
-        self._snapshot = parse(content, version)
+            raise ValueError(f"bản sửa {version}: sha256 không khớp nội dung")
+        self._snapshot = parse(content, version, json.loads(endpoint["content"]), endpoint["revision"])
 
     def versions(self) -> list[dict]:
+        """Các bản sửa rule (mới nhất trước), kèm các version (tag) chụp bản đó."""
+        self.ensure_schema()
         with self.db.connect() as con:
             active = con.execute("SELECT active_version FROM policy.policy_state WHERE id = 1").fetchone()
             rows = con.execute("SELECT version, created_at, author, note, sha256 FROM policy.policy_versions "
                                "ORDER BY version DESC").fetchall()
+            tags = con.execute("SELECT tag, version FROM policy.policy_tags ORDER BY tag").fetchall()
         active = active and active["active_version"]
-        return [{**r, "active": r["version"] == active} for r in rows]
+        by_version = {}
+        for row in tags:
+            by_version.setdefault(row["version"], []).append(row["tag"])
+        return [{**r, "active": r["version"] == active, "tags": by_version.get(r["version"], [])} for r in rows]
 
     def events(self, limit: int = 50) -> list[dict]:
+        """Lịch sử mới nhất trước: sửa rule (create), kích hoạt (activate), tạo version (tag, version = bản sửa)."""
+        self.ensure_schema()
         with self.db.connect() as con:
-            return con.execute("SELECT at, action, version, author, note FROM policy.policy_events "
-                               "ORDER BY id DESC LIMIT %s", (limit,)).fetchall()
+            return con.execute(
+                "SELECT * FROM (SELECT at, action, version, NULL::INTEGER AS tag, author, note FROM policy.policy_events "
+                "UNION ALL SELECT created_at, 'tag', version, tag, author, note FROM policy.policy_tags) e "
+                "ORDER BY at DESC, CASE action WHEN 'tag' THEN 3 WHEN 'activate' THEN 2 ELSE 1 END DESC LIMIT %s",
+                (limit,)).fetchall()
 
     def get(self, version: int | None = None) -> dict | None:
-        """Một version (mặc định: đang kích hoạt) kèm nội dung; None nếu không có."""
+        """Một bản sửa (mặc định: đang kích hoạt) kèm nội dung rule; None nếu không có."""
         with self.db.connect() as con:
             state = con.execute("SELECT * FROM policy.policy_state WHERE id = 1").fetchone()
             if version is None:
@@ -379,14 +566,14 @@ class PolicyStore:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Kho policy masking có version (Postgres, PROXY_DATABASE_URL)")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("list", help="các version, version đang kích hoạt có dấu *")
-    show = sub.add_parser("show", help="in nội dung một version (mặc định: đang kích hoạt)")
+    sub.add_parser("list", help="các bản sửa rule (đang kích hoạt có dấu *) và version chụp chúng")
+    show = sub.add_parser("show", help="in nội dung một bản sửa (mặc định: đang kích hoạt)")
     show.add_argument("version", nargs="?", type=int)
     show.add_argument("--section", choices=list(SECTIONS))
-    export = sub.add_parser("export", help="ghi một version ra các file JSON")
+    export = sub.add_parser("export", help="ghi một bản sửa + bảng endpoint hiện tại ra các file JSON")
     export.add_argument("version", nargs="?", type=int)
     export.add_argument("--out", type=Path, required=True)
-    imp = sub.add_parser("import", help="kiểm tra rồi ghi bộ file thành version mới")
+    imp = sub.add_parser("import", help="kiểm tra rồi ghi bộ file thành bản sửa mới (endpoints.json thay bảng endpoint)")
     imp.add_argument("--from", dest="rules_dir", type=Path, default=RULES_DIR,
                      help="thư mục có regex.json, names.json, dictionary.json, endpoints.json "
                           "(và policy.json nếu không có --policy)")
@@ -395,7 +582,7 @@ def main(argv=None) -> int:
     imp.add_argument("--author", required=True)
     imp.add_argument("--note", default="")
     imp.add_argument("--activate", action="store_true")
-    act = sub.add_parser("activate", help="kích hoạt một version (cũng để quay lại bản cũ)")
+    act = sub.add_parser("activate", help="kích hoạt một bản sửa (cũng để quay lại bản cũ)")
     act.add_argument("version", type=int)
     act.add_argument("--author", required=True)
     act.add_argument("--note", default="")
@@ -407,29 +594,34 @@ def main(argv=None) -> int:
         if args.cmd == "list":
             for v in store.versions():
                 mark = "*" if v["active"] else " "
-                print(f"{mark} v{v['version']:<4} {v['created_at']}  {v['author']:<12} {v['sha256'][:12]}  {v['note']}")
+                tags = " ".join(f"v{t}" for t in v["tags"])
+                print(f"{mark} r{v['version']:<4} {v['created_at']}  {v['author']:<12} {v['sha256'][:12]}  "
+                      f"{tags:<8} {v['note']}")
         elif args.cmd in ("show", "export"):
             item = store.get(args.version)
             if item is None:
-                raise ValueError("không có version này")
+                raise ValueError("không có bản sửa này")
+            item["content"] = {**rules_only(item["content"]), "endpoints": store.endpoints()["content"]}
             if args.cmd == "show":
                 out = item["content"][args.section] if args.section else item
                 print(json.dumps(out, ensure_ascii=False, indent=2))
             else:
                 args.out.mkdir(parents=True, exist_ok=True)
                 for section, name in SECTIONS.items():
+                    if section not in item["content"]:  # phần không bắt buộc mà bản sửa cũ chưa có
+                        continue
                     (args.out / name).write_text(json.dumps(item["content"][section], ensure_ascii=False, indent=2)
                                                  + "\n", encoding="utf-8")
-                print(f"đã ghi v{item['version']} vào {args.out}")
+                print(f"đã ghi r{item['version']} + bảng endpoint hiện tại vào {args.out}")
         elif args.cmd == "import":
             policy = args.policy or (args.rules_dir / "policy.json" if (args.rules_dir / "policy.json").exists()
                                      else POLICY_FILE)
             version, created = store.create(read_files(args.rules_dir, policy), args.author, args.note, args.activate)
             state = "đã tạo" if created else "không đổi so với"
-            print(f"{state} v{version}" + (", đang kích hoạt" if args.activate else ""))
+            print(f"{state} r{version}" + (", đang kích hoạt" if args.activate else "") + "; bảng endpoint theo file")
         elif args.cmd == "activate":
             store.activate(args.version, args.author, args.note)
-            print(f"đang kích hoạt v{args.version}")
+            print(f"đang kích hoạt r{args.version}")
         elif args.cmd == "import-sqlite":
             count = store.import_sqlite(args.file)
             print(f"đã chuyển {count} version từ {args.file}" + (f", đang kích hoạt v{store.current().version}"

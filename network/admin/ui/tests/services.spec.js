@@ -12,9 +12,9 @@ async function openServices(page, role = 'admin') {
   await page.getByLabel('Tên đăng nhập').fill(role);
   await page.getByLabel('Mật khẩu').fill('test-password');
   await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Endpoint config' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Endpoint', exact: true, level: 2 })).toBeVisible();
   await page.getByRole('navigation', { name: 'Điều hướng chính' }).getByRole('button', { name: 'Monitoring', exact: true }).click();
-  await page.getByRole('tab', { name: 'Service', exact: true }).click();
+  await page.getByRole('tab', { name: 'Dịch vụ', exact: true }).click();
   await expect(page.getByRole('region', { name: 'Service Proxy' })).toBeVisible();
 }
 const panel = (page, name) => page.getByRole('region', { name: `Service ${name}`, exact: true });
