@@ -57,11 +57,15 @@ export function download(name, text, type = 'application/json') {
 export const statusText = (span) => span.status === 'error' ? 'Lỗi / bị chặn' : span.status === 'ok' ? 'Thành công' : span.status || 'Không rõ';
 export const tokenText = (value) => (value == null ? '— token' : `${num(value)} token`);
 
-export function resultBadge(row) {
-  const key = row.result || (row.action === 'rejected' ? 'blocked' : 'passed');
+// withStatus = false: bảng Traces có cột Status riêng nên badge chỉ ghi kết quả.
+// Khoá kết quả của một dòng / trace (passed, filtered, blocked, error, cancelled): badge Kết quả và chip Status cùng màu.
+export const resultKey = (row) => row.result || (row.action === 'rejected' ? 'blocked' : 'passed');
+export function resultBadge(row, { withStatus = true } = {}) {
+  const key = resultKey(row);
   const item = RESULT[key] || { label: key, icon: '' };
-  return <span className={`badge r-${key}`} title={`${TR_ACTIONS[row.action] || row.action || ''} ${row.status ?? ''}`.trim()}>
-    <span className="r-icon" aria-hidden="true">{item.icon}</span>{`${item.label} ${row.status ?? ''}`.trim()}</span>;
+  const status = withStatus ? row.status ?? '' : '';
+  return <span className={`badge r-${key}`} title={`${TR_ACTIONS[row.action] || row.action || ''} ${status}`.trim()}>
+    <span className="r-icon" aria-hidden="true">{item.icon}</span>{`${item.label} ${status}`.trim()}</span>;
 }
 
 export function serviceChip(service, extra = '') {
@@ -166,7 +170,7 @@ export function TurnCard({ turn, methods, onPick }) {
   </div>;
 }
 
-// Chat (span gốc hoặc upstream): Inputs có nút "Hiện các lượt trước", Output có token và lượt Assistant.
+// Hội thoại (trong tab Tóm tắt; tab Chat đã bỏ vì proxy bắt mọi traffic): Inputs có nút "Hiện các lượt trước", Output có token và lượt Assistant.
 export function ChatView({ t, methods, onPick }) {
   const [past, setPast] = useState(false);
   const request = t.request || {};

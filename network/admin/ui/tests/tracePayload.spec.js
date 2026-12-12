@@ -12,7 +12,7 @@ test.beforeEach(async ({ page }) => {
   await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click();
 });
 
-test('Chat, Request và Response: nội dung đọc được, JSON có số dòng, placeholder đi–về', async ({ page }, testInfo) => {
+test('Tóm tắt, Request và Response: nội dung đọc được, JSON có số dòng, placeholder đi–về', async ({ page }, testInfo) => {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.route(/\/api\/traces\/[a-f0-9]+$/, async route => {
@@ -35,13 +35,14 @@ test('Chat, Request và Response: nội dung đọc được, JSON có số dòn
   await expect(chat.getByRole('region', { name: 'Response', exact: true })).toHaveCount(0);
   await expect(chat.getByRole('rowheader', { name: 'authorization' })).toBeVisible();
   await expect(chat.getByRole('cell', { name: 'Bearer ***' })).toBeVisible();
-  await chat.getByRole('tab', { name: 'Chat', exact: true }).click();
+  await expect(chat.getByRole('tab', { name: 'Chat', exact: true })).toHaveCount(0);  // tab Chat đã bỏ
+  await chat.getByRole('tab', { name: 'Tóm tắt', exact: true }).click();  // hội thoại xem trong Tóm tắt
   await expect(chat.getByRole('region', { name: 'Inputs', exact: true })).toContainText('System prompt đã che');
   await expect(chat.locator('.turn-text').filter({ hasText: '<img src=x' })).toBeVisible();
   await expect(chat).toContainText('Assistant dùng');
   await expect(chat).toContainText('ƒ lookup');
   await expect(drawer.locator('img')).toHaveCount(0);
-  // Placeholder đi: Chat -> Che dữ liệu, mở đúng phát hiện.
+  // Placeholder đi: Tóm tắt -> Che dữ liệu, mở đúng phát hiện.
   await chat.locator('.turn-text mark').first().click();
   const masking = drawer.getByRole('region', { name: 'Che dữ liệu', exact: true });
   await expect(masking.locator('.entity').first()).toHaveAttribute('open', '');
@@ -176,7 +177,7 @@ test('bị chặn, pass, không có body và body có <script> phân biệt đú
   // Endpoint pass (dữ liệu thật): không lưu body, không quét, không có phản hồi.
   await drawer.getByRole('button', { name: 'Đóng', exact: true }).click();  // panel phủ danh sách: đóng trước
   await expect(drawer).toHaveCount(0);
-  await page.locator('#tab-traces tbody tr.r-row-passed', { hasText: 'rule r2' }).click();
+  await page.locator('#tab-traces tbody tr.r-row-passed', { hasText: '000000000004' }).click();
   await expect(chat).toContainText('Không lưu body (pass: không quét, không lưu body).');
   await chat.getByRole('tab', { name: 'Response' }).click();
   await expect(chat.getByRole('region', { name: 'Response', exact: true })).toContainText('Không lưu body phản hồi');

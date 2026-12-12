@@ -4,25 +4,29 @@ import { FixedButton } from './ui.jsx';
 
 export const NAV_ITEMS = [
   ['endpoints', 'Endpoint', 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z'],
-  ['pii', 'PII', 'M4 7h16M4 17h16M8 4v6M16 14v6'],  // rule che PII (Keyword / Regex / Tên người / Ngưỡng) và Version
+  ['pii', 'PII', 'M4 7h16M4 17h16M8 4v6M16 14v6'],  // rule che PII (Keyword / Regex / Khoá JSON / NER / OCR), chỉ admin
   ['traces', 'Traces', 'M5 4h14v16H5zM8 8h8M8 12h5M8 16h8'],
   ['monitoring', 'Monitoring', 'M4 4v16h16M8 15v-4M12 15V7M16 15V9'],
   ['logs', 'Logs', 'M5 5h14M5 9h14M5 13h9M5 17h11'],
 ];
+// Mục chỉ admin thấy: rule PII có thể chứa dữ liệu nội bộ, viewer không có tab con nào trong PII.
+const ADMIN_ONLY = new Set(['pii']);
+export const navItems = (isAdmin) => NAV_ITEMS.filter(([key]) => isAdmin || !ADMIN_ONLY.has(key));
 
 export default function Shell({ me, tab, navigate, onLogout, children }) {
+  const items = navItems(me.role === 'admin');
   const theme = useTheme();
   const mobile = useMediaQuery(theme.breakpoints.down('md'));
   const reduced = useMediaQuery('(prefers-reduced-motion: reduce)');
   const [menuOpen, setMenuOpen] = useState(false);
-  const selected = NAV_ITEMS.find(([key]) => key === tab);
+  const selected = items.find(([key]) => key === tab);
   return <>
     <Drawer variant={mobile ? 'temporary' : 'permanent'} open={!mobile || menuOpen} onClose={() => setMenuOpen(false)}
       transitionDuration={reduced ? 0 : 200} slotProps={{ paper: { className: 'app-sidebar' } }}>
       <Box className="sidebar-brand"><span className="logo" aria-hidden="true" /><div><Typography variant="subtitle1">Proxy Admin</Typography><Typography variant="caption" color="text.secondary">Console quản trị</Typography></div></Box>
       <Divider />
       <List component="nav" aria-label="Điều hướng chính" className="sidebar-nav">
-        {NAV_ITEMS.map(([key, label, path], i) => <div key={key}>
+        {items.map(([key, label, path], i) => <div key={key}>
           {(i === 0 || key === 'traces') && <Typography className="nav-group" variant="overline">{i === 0 ? 'Cấu hình' : 'Quan sát'}</Typography>}
           {/* Nút thay cho link: không hiện URL khi rê chuột, không bị trình duyệt kéo link khi bấm. */}
           <ListItemButton selected={tab === key} aria-current={tab === key ? 'page' : undefined}

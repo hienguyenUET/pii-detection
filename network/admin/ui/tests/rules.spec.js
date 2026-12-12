@@ -9,7 +9,7 @@ async function login(page, role = 'admin') {
   await expect(page.getByRole('heading', { name: 'PII', exact: true })).toBeVisible();
 }
 
-// Tab con của PII (Keyword / Regex / Khoá JSON / NER / OCR / Version).
+// Tab con của PII (Keyword / Regex / Khoá JSON / NER / OCR).
 async function sub(page, name) {
   await page.getByRole('tablist', { name: 'PII', exact: true }).getByRole('tab', { name, exact: true }).click();
 }
@@ -18,7 +18,7 @@ test('PII chia tab con, bảng có STT, Áp dụng là chip', async ({ page }) =
   await login(page);
   await expect(page).toHaveURL(/#pii\/keyword$/);  // link #rules cũ
   const tabs = page.getByRole('tablist', { name: 'PII', exact: true }).getByRole('tab');
-  await expect(tabs).toHaveText(['Keyword', 'Regex', 'Khoá JSON', 'NER / OCR', 'Version']);
+  await expect(tabs).toHaveText(['Keyword', 'Regex', 'Khoá JSON', 'NER / OCR']);  // Version (tag) đã tạm bỏ
   const keywords = page.getByRole('table', { name: 'Rule Keyword', exact: true });
   await expect(keywords.locator('th').first()).toHaveText('STT');
   await expect(page.getByRole('table', { name: 'Rule Regex', exact: true })).toHaveCount(0);  // mỗi tab một loại rule
@@ -33,13 +33,12 @@ test('PII chia tab con, bảng có STT, Áp dụng là chip', async ({ page }) =
   await expect(page.getByRole('region', { name: 'Panel OCR', exact: true }).getByLabel('Ngưỡng OCR', { exact: true })).toBeVisible();
   await expect(page.getByLabel('Ghi chú version rule')).toHaveCount(0);  // khung ghi chú + Thao tác đã bỏ
   await expect(page.getByRole('button', { name: 'Thao tác bản nháp rule', exact: true })).toHaveCount(0);
-  await sub(page, 'Version');
-  await expect(page.getByRole('heading', { name: 'Version policy', exact: true })).toBeVisible();
-  await expect(page.getByRole('table', { name: 'Version policy', exact: true }).locator('th').first()).toHaveText('STT');
-  await expect(page.getByRole('table', { name: 'Lịch sử version', exact: true }).locator('th').first()).toHaveText('STT');
-  await expect(page).toHaveURL(/#pii\/versions$/);
-  await page.goto('/#versions');  // link #versions cũ
-  await expect(page.getByRole('tab', { name: 'Version', exact: true, selected: true })).toBeVisible();
+  for (const old of ['/#versions', '/#pii/versions']) {  // link tab Version cũ: về Keyword
+    await page.goto(old);
+    await page.reload();
+    await expect(page).toHaveURL(/#pii\/keyword$/);
+    await expect(page.getByRole('tab', { name: 'Keyword', exact: true, selected: true })).toBeVisible();
+  }
   await page.goto('/#pii/names');  // mở link tab Tên người cũ: về Keyword
   await page.reload();
   await expect(page.getByRole('tab', { name: 'Keyword', exact: true, selected: true })).toBeVisible();
@@ -232,19 +231,23 @@ test('dropdown rule giữ bật tắt, không có đưa lên/xuống và xác nh
   expect(posts[2].value.patterns).toHaveLength(count - 1);
 });
 
-test('viewer không tải keyword, chỉ thấy Version và không tạo được version', async ({ page }) => {
+test('viewer không có mục PII, link #pii về Endpoint và không tải rule', async ({ page }) => {
   await login(page);
   await sub(page, 'Regex');
   await page.getByRole('button', { name: 'Đăng xuất', exact: true }).click();
   const reads = [];
   page.on('request', request => { if (request.url().endsWith('/api/rules')) reads.push(request); });
-  await login(page, 'viewer');
-  await expect(page.getByText('Chỉ quản trị viên được xem và sửa rule vì keyword có thể chứa dữ liệu nội bộ.')).toBeVisible();
-  await expect(page.getByRole('table', { name: 'Rule Regex', exact: true })).toHaveCount(0);
-  await expect(page.getByRole('tablist', { name: 'PII', exact: true }).getByRole('tab')).toHaveText(['Version']);
-  await expect(page.getByRole('table', { name: 'Version policy', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Tạo version', exact: true })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: /Kích hoạt version/ })).toHaveCount(0);
+  await page.getByLabel('Tên đăng nhập').fill('viewer');
+  await page.getByLabel('Mật khẩu').fill('test-password');
+  await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Endpoint', exact: true, level: 2 })).toBeVisible();
+  await expect(page).toHaveURL(/#endpoints$/);
+  const nav = page.getByRole('navigation', { name: 'Điều hướng chính', exact: true });
+  await expect(nav.getByRole('button', { name: 'PII', exact: true })).toHaveCount(0);
+  await expect(nav.getByRole('button', { name: 'Traces', exact: true })).toBeVisible();
+  await expect(page.getByRole('tablist', { name: 'PII', exact: true })).toHaveCount(0);
+  await page.goto('/#pii/regex');
+  await expect(page).toHaveURL(/#endpoints$/);
   expect(reads).toEqual([]);
 });
 

@@ -41,8 +41,25 @@ def parse_time(value: str) -> float:
     return parsed.timestamp()
 
 
-def window(params: dict, now: float) -> tuple[float, float, str]:
-    """(start, end, range). range là 24h / 7d / 30d / 90d, hoặc from + to (ISO 8601 có múi giờ), tối đa 90 ngày."""
+def window(params: dict, now: float) -> tuple[float, float, str, int]:
+    """(start, end, range, số ô).
+
+    - from + days: thanh theo ngày như trang status (mỗi ô một ngày, UI gửi from = 0 giờ theo giờ máy). end = from +
+      days ngày, không cắt ở bây giờ: phần chưa tới là ô "chưa tới". Khoảng phải chạm thời gian lưu (90 ngày).
+    - range 24h / 7d / 30d / 90d, hoặc from + to (ISO 8601 có múi giờ), tối đa 90 ngày: health.CELLS ô.
+    """
+    if params.get("days"):
+        try:
+            days = int(params["days"])
+            start = parse_time(params.get("from") or "")
+        except (ValueError, KeyError):
+            raise ServiceError(400, "days là số ngày, from dạng ISO 8601 có múi giờ") from None
+        if not 1 <= days <= health.KEEP_DAYS:
+            raise ServiceError(400, f"days từ 1 đến {health.KEEP_DAYS}")
+        end = start + days * 86400
+        if start > now or end < now - health.KEEP - 86400:
+            raise ServiceError(400, f"chỉ xem được {health.KEEP_DAYS} ngày gần nhất")
+        return start, end, "days", days
     if params.get("from") or params.get("to"):
         try:
             start = parse_time(params.get("from") or "")
@@ -53,11 +70,11 @@ def window(params: dict, now: float) -> tuple[float, float, str]:
             raise ServiceError(400, "thời điểm bắt đầu phải trước thời điểm kết thúc")
         if end - start > health.KEEP + 60:
             raise ServiceError(400, f"khoảng thời gian tối đa {health.KEEP_DAYS} ngày")
-        return start, end, "custom"
+        return start, end, "custom", health.CELLS
     name = params.get("range") or DEFAULT_RANGE
     if name not in RANGES:
         raise ServiceError(400, "range là 24h, 7d, 30d hoặc 90d")
-    return now - RANGES[name], now, name
+    return now - RANGES[name], now, name, health.CELLS
 
 
 class Services:
@@ -68,13 +85,13 @@ class Services:
     # --- uptime --------------------------------------------------------------------------------------------------
     def health(self, params: dict) -> dict:
         now = self.clock()
-        start, end, name = window(params, now)
+        start, end, name, cells = window(params, now)
         try:
-            data = health.summary(start, end, self.health_db or health.HEALTH_DB, now=now)
+            data = health.summary(start, end, self.health_db or health.HEALTH_DB, now=now, cells=cells)
             data["empty"] = False
         except health.NoHealth:
-            data = {"window": {"start": health.iso(start), "end": health.iso(end), "cells": health.CELLS,
-                               "cell_seconds": (end - start) / health.CELLS}, "services": None, "events": [],
+            data = {"window": {"start": health.iso(start), "end": health.iso(end), "cells": cells,
+                               "cell_seconds": (end - start) / cells}, "services": None, "events": [],
                     "empty": True}
         data["window"]["range"] = name
         data["window"]["max_days"] = health.KEEP_DAYS

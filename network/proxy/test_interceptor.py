@@ -167,6 +167,7 @@ class InterceptorTest(unittest.TestCase):
         resources.callback(service.shutdown)
         cls.client = InspectorClient(f"http://127.0.0.1:{service.server_port}", timeout=30, hosts_ttl=0)
         cls.port = free_port()
+        cls.reverse_port, cls.reverse_undeclared_port = free_port(), free_port()
         cls.confdir = root / "mitmproxy"
         loop = asyncio.new_event_loop()
         started = threading.Event()
@@ -177,8 +178,13 @@ class InterceptorTest(unittest.TestCase):
             from mitmproxy.tools.dump import DumpMaster
             master = DumpMaster(options.Options(listen_host="127.0.0.1", listen_port=cls.port,
                                                 confdir=str(cls.confdir)), with_termlog=False, with_dumper=False)
-            master.addons.add(interceptor.Interceptor(cls.client, max_body=64 * 1024, recorder=cls.hosts))
-            master.options.update(ssl_insecure=True, http3=False)  # upstream giả tự ký
+            cls.addon = interceptor.Interceptor(cls.client, max_body=64 * 1024, recorder=cls.hosts)
+            master.addons.add(cls.addon)
+            # upstream giả tự ký; thêm hai listener reverse (base URL): tới localhost (khai báo) và 127.0.0.1 (không)
+            master.options.update(ssl_insecure=True, http3=False, mode=[
+                f"regular@127.0.0.1:{cls.port}",
+                f"reverse:https://localhost:{cls.upstream_port}@127.0.0.1:{cls.reverse_port}",
+                f"reverse:https://127.0.0.1:{cls.upstream_port}@127.0.0.1:{cls.reverse_undeclared_port}"])
             holder["master"] = master
             started.set()
             await master.run()
@@ -195,7 +201,8 @@ class InterceptorTest(unittest.TestCase):
         while time.monotonic() < deadline:
             if (cls.confdir / "mitmproxy-ca-cert.pem").exists():
                 try:
-                    socket.create_connection(("127.0.0.1", cls.port), timeout=0.5).close()
+                    for port in (cls.port, cls.reverse_port, cls.reverse_undeclared_port):
+                        socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
                     break
                 except OSError:
                     pass
@@ -645,6 +652,65 @@ class InterceptorTest(unittest.TestCase):
                                                                               self.upstream_port)])
 
 
+    # --- reverse proxy theo base URL (docs/design/2026-12-12-trace-filters-capture.md mục 4.1) ----------------------
+    def reverse_call(self, port, method, path, body=None, headers=None):
+        con = http.client.HTTPConnection("127.0.0.1", port, timeout=10)  # client nói HTTP thường, không cần CA
+        self.addCleanup(con.close)
+        con.request(method, path, json.dumps(body).encode() if body is not None else None,
+                    {"content-type": "application/json", "authorization": SECRET, **(headers or {})})
+        response = con.getresponse()
+        return response.status, response.read()
+
+    def test_reverse_base_url_masks_and_records_capture(self):
+        status, body = self.reverse_call(self.reverse_port, "POST", "/v1/messages", {"model": "x", "messages": [
+            {"role": "user", "content": "Khách Nguyễn Văn An"}]})
+        self.assertEqual(status, 200, body)
+        _, path, headers, raw = Upstream.requests[-1]
+        self.assertEqual(path, "/v1/messages")
+        self.assertNotIn("Nguyễn Văn An", raw.decode())
+        self.assertEqual(headers["authorization"], SECRET)
+        self.assertEqual(headers["host"], f"localhost:{self.upstream_port}")  # Host ghi lại thành upstream
+        row = self.traces()[-1]
+        self.assertEqual((row["action"], row["capture"], row["endpoint"]), ("forwarded", "reverse", "messages"))
+        self.assertTrue(row["path"].startswith("localhost/"))
+        forward = self.call("POST", "/telemetry", {"x": 1})[0]
+        self.assertEqual(forward, 200)
+        self.assertEqual(self.traces()[-1]["capture"], "forward")
+
+    def test_reverse_to_undeclared_upstream_is_blocked(self):
+        status, _ = self.reverse_call(self.reverse_undeclared_port, "POST", "/v1/messages", {"messages": []})
+        self.assertEqual(status, 403)
+        self.assertEqual(Upstream.requests, [])
+        row = self.traces()[-1]
+        self.assertEqual((row["blocked_by"], row["capture"]), ("endpoint", "reverse"))
+        self.assertEqual([r for r in self.host_rows() if r["host"] == "127.0.0.1" and r["kind"] == "http"], [])
+
+    def test_reverse_blocks_when_inspector_is_down(self):
+        with patch.object(self.client, "url", f"http://127.0.0.1:{free_port()}"):
+            status, _ = self.reverse_call(self.reverse_port, "POST", "/v1/messages", {"messages": []})
+        self.assertEqual(status, 503)  # không biết upstream có khai báo không: chặn, không tunnel
+        self.assertEqual(Upstream.requests, [])
+
+    def test_http_requests_are_recorded_one_by_one_when_detail_is_on(self):
+        recorder = traces.HostRecorder(self.root / "traces.db", every=3600, detail=True)
+        target = free_port()  # cùng host:cổng cho cả hai request, để Đã gặp gộp được
+        with patch.object(self.addon, "recorder", recorder):
+            for _ in range(2):
+                plain = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                self.addCleanup(plain.close)
+                plain.request("GET", f"http://127.0.0.1:{target}/items/42?token=bimat",
+                              headers={"User-Agent": "curl/8.7"})
+                plain.getresponse().read()
+            time.sleep(0.3)
+            recorder.flush()
+        with sqlite3.connect(self.root / "traces.db") as con:
+            rows = con.execute("SELECT method, path, client_app FROM http_seen ORDER BY id DESC LIMIT 2").fetchall()
+        self.assertEqual(rows, [("GET", "/items/{id}", "curl")] * 2)
+        seen = [r for r in traces.hosts(self.root / "traces.db") if r["path"] == "/items/{id}"]
+        self.assertEqual([(r["kind"], r["count"]) for r in seen], [("http", 2)])  # Đã gặp gộp lại
+        self.assertNotIn("bimat", json.dumps(seen))
+
+
 class ListenAddressTest(unittest.TestCase):
     """PROXY_HOST nhiều địa chỉ: địa chỉ của VM (bridge100) xuất hiện / mất khi VM bật / tắt."""
 
@@ -675,6 +741,19 @@ class ListenAddressTest(unittest.TestCase):
             asyncio.run(asyncio.wait_for(run(), 5))
         self.assertEqual(updates, [["regular@127.0.0.1:8080", "regular@192.168.64.1:8080"],
                                    ["regular@127.0.0.1:8080"]])
+
+    def test_reverse_listeners_are_loopback_only_and_kept_when_addresses_change(self):
+        reverse = interceptor.parse_reverse("api.anthropic.com:8081, API.OpenAI.com.:8082", proxy_port=8080)
+        self.assertEqual(reverse, [("api.anthropic.com", 8081), ("api.openai.com", 8082)])
+        self.assertEqual(interceptor.listen_modes(["127.0.0.1", "192.168.64.1"], 8080, reverse),
+                         ["regular@127.0.0.1:8080", "regular@192.168.64.1:8080",
+                          "reverse:https://api.anthropic.com@127.0.0.1:8081",
+                          "reverse:https://api.openai.com@127.0.0.1:8082"])
+        self.assertEqual(interceptor.parse_reverse(""), [])
+        for bad in ("api.anthropic.com", "api.anthropic.com:0", "a.com:8081,b.com:8081", "a.com:8080",
+                    "https://a.com:8081", "a b.com:8081"):
+            with self.assertRaises(ValueError, msg=bad):
+                interceptor.parse_reverse(bad, proxy_port=8080)
 
 
 if __name__ == "__main__":

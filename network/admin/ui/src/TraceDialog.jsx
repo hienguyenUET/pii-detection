@@ -1,21 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import { Drawer, Menu, MenuItem, ListItemIcon, Tab, Tabs, useMediaQuery } from '@mui/material';
-import { FixedButton } from './ui.jsx';
+import { FixedButton, useAdmin } from './ui.jsx';
 import { Icon } from './icons.jsx';
 import TraceSteps from './TraceSteps.jsx';
-import { ACTIVITY_KINDS, appName, duration, hostPort, kindBadge, localTime, num, serviceByPlaceholder } from './traceData.js';
+import { ROLES, appName, compareRequests, curlOf, duration, localTime, num, parseJson, serviceByPlaceholder, shortId } from './traceData.js';
 import { AttributesView, ChatView, DetailsCard, EventsView, HttpMessage, MaskingColumn, ResultCard, download, kv, resultBadge, revealBody, revealEntity, useCopy } from './TraceViews.jsx';
 
-// Span có Chat: span gốc (depth 0), upstream hoặc provider.
-const isChatSpan = (span) => Boolean(span) && ((span.depth || 0) === 0 || span.name === 'upstream' || span.name === 'provider');
 const stripDetail = ({ body, methods, ...rest }) => rest;  // body / methods là dữ liệu hiển thị, không đưa vào JSON tải về
 
 // Panel chi tiết trace: Drawer phủ từ phải.
-export function TraceDialog({ open, onClose, nav, trace, connection, loading, error, isAdmin }) {
+export function TraceDialog({ open, onClose, nav, trace, loading, error, isAdmin }) {
   const reduced = useMediaQuery('(prefers-reduced-motion: reduce)');
   let content;
-  if (connection) content = <ConnectionContent row={connection} isAdmin={isAdmin} nav={nav} onClose={onClose} />;
-  else if (error) content = <SimpleHead nav={nav} onClose={onClose} title="Chi tiết trace"><p className="error" role="alert">{error}</p></SimpleHead>;
+  if (error) content = <SimpleHead nav={nav} onClose={onClose} title="Chi tiết trace"><p className="error" role="alert">{error}</p></SimpleHead>;
   else if (trace) content = <TraceContent key={trace.id} trace={trace} isAdmin={isAdmin} nav={nav} onClose={onClose} />;
   else content = <SimpleHead nav={nav} onClose={onClose} title="Chi tiết trace"><p role="status" className="muted">Đang tải…</p></SimpleHead>;
   return <Drawer anchor="right" open={open} onClose={onClose} className="trace-drawer-root"
@@ -47,37 +44,6 @@ function SimpleHead({ nav, onClose, title, children }) {
   </>;
 }
 
-// Dòng gộp (tunnel / HTTP / CONNECT bị từ chối): chỉ tab Tóm tắt, không có Spans, Chat hay Che dữ liệu.
-function ConnectionContent({ row, isAdmin, nav, onClose }) {
-  const kind = ACTIVITY_KINDS[row.kind] || row.kind;
-  const note = row.kind === 'refused' ? 'CONNECT bị từ chối: proxy không mở kết nối tới host này.'
-    : row.kind === 'http' ? 'HTTP thường: proxy chỉ ghi method và path đã chuẩn hoá (không có query, body, header).'
-      : 'HTTPS đi tunnel: proxy không giải mã, không có nội dung request / response.';
-  return <>
-    <header className="td-head">
-      <HeadNav nav={nav} title={<span className="td-title-row"><span className={`badge ${kindBadge(row.kind)}`}>{kind}</span>
-        <span className="mono">{hostPort(row)}</span></span>}><CloseButton onClose={onClose} /></HeadNav>
-      <Tabs value="summary" aria-label="Chế độ xem" className="td-tabs"><Tab value="summary" label="Tóm tắt" /></Tabs>
-    </header>
-    <div className="td-body">
-      <section className="box connection-box" aria-label="Thông tin kết nối">
-        <h3>Thông tin kết nối</h3>
-        {kv([
-          ['Loại', kind],
-          ['Host / cổng', hostPort(row)],
-          ...(row.kind === 'http' ? [['Method / path', `${row.method || '—'} ${row.path || ''}`]] : []),
-          ['Ứng dụng', appName(row.client_app)],
-          ...(isAdmin ? [['Máy gửi (IP)', row.client_addr || null]] : []),
-          ['Lần đầu', localTime(row.first_seen)],
-          ['Lần cuối', localTime(row.ts)],
-          ['Số lần còn lưu', num(row.count)],
-        ])}
-        <p className="muted small">{note}</p>
-      </section>
-    </div>
-  </>;
-}
-
 function TraceContent({ trace, isAdmin, nav, onClose }) {
   const copy = useCopy();
   const [selected, setSelected] = useState(0);
@@ -89,7 +55,6 @@ function TraceContent({ trace, isAdmin, nav, onClose }) {
   const target = useRef(null);
   const spans = trace.spans || [];
   const span = spans[selected] || null;
-  const canChat = isChatSpan(span);
   const methods = trace.methods || serviceByPlaceholder(trace.findings || []);
   const title = `${trace.method || ''} ${trace.path || ''}`.trim() || trace.id;
 
@@ -122,6 +87,8 @@ function TraceContent({ trace, isAdmin, nav, onClose }) {
           transformOrigin={{ vertical: 'top', horizontal: 'right' }} slotProps={{ paper: { className: 'dropdown-menu' } }}>
           <MenuItem onClick={() => { setMenu(null); downloadJson(); }}><ListItemIcon><Icon name="download" /></ListItemIcon>Tải trace JSON</MenuItem>
           <MenuItem onClick={() => { setMenu(null); copy(trace.id, 'Trace ID'); }}><ListItemIcon><Icon name="copy" /></ListItemIcon>Sao chép Trace ID</MenuItem>
+          <MenuItem disabled={!trace.request?.body} onClick={() => { setMenu(null); copy(trace.request.body, 'body request (đã che)'); }}><ListItemIcon><Icon name="copy" /></ListItemIcon>Sao chép request JSON</MenuItem>
+          <MenuItem disabled={!trace.request?.url} onClick={() => { setMenu(null); copy(curlOf(trace.request), 'lệnh cURL'); }}><ListItemIcon><Icon name="terminal" /></ListItemIcon>Sao chép lệnh cURL</MenuItem>
         </Menu>
         <CloseButton onClose={onClose} />
       </HeadNav>
@@ -143,8 +110,8 @@ function TraceContent({ trace, isAdmin, nav, onClose }) {
               <Tab value="response" label="Response" />
               <Tab value="attributes" label="Attributes" />
               <Tab value="events" label="Events" />
-              {canChat && <Tab value="chat" label="Chat" />}
               <Tab value="masking" label="Che dữ liệu" />
+              {trace.previous_id && <Tab value="compare" label="So sánh" />}
               <Tab value="summary" label="Tóm tắt" />
             </Tabs>
           </div>
@@ -153,8 +120,8 @@ function TraceContent({ trace, isAdmin, nav, onClose }) {
               view={format} onChange={setFormat} methods={methods} onPick={onPick} />}
             {active === 'attributes' && <AttributesView span={span} />}
             {active === 'events' && <EventsView t={trace} span={span} />}
-            {active === 'chat' && <ChatView t={trace} methods={methods} onPick={onPick} />}
             {active === 'masking' && <MaskingColumn t={trace} onJump={ph => jump('request', ph)} isAdmin={isAdmin} />}
+            {active === 'compare' && trace.previous_id && <CompareView trace={trace} />}
             {active === 'summary' && <div className="td-summary">
               <ResultCard t={trace} />
               <DetailsCard t={trace} isAdmin={isAdmin} />
@@ -165,4 +132,50 @@ function TraceContent({ trace, isAdmin, nav, onClose }) {
       </div>
     </div>
   </>;
+}
+
+// So sánh với request trước cùng hội thoại hoặc cùng ứng dụng + máy gửi + path (previous_id của API), như diff của
+// claude-tap. Chỉ trên bản đã che; chữ hiện qua React (escape).
+function CompareView({ trace }) {
+  const { api } = useAdmin();
+  const [previous, setPrevious] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let live = true;
+    setPrevious(null);
+    setError('');
+    api(`/api/traces/${encodeURIComponent(trace.previous_id)}`).then(data => { if (live) setPrevious(data); })
+      .catch(failure => { if (live && failure.name !== 'AbortError') setError(failure.message); });
+    return () => { live = false; };
+  }, [api, trace.previous_id]);
+  if (error) return <p className="error" role="alert">{error}</p>;
+  if (!previous) return <p className="muted" role="status">Đang tải request trước…</p>;
+  const before = parseJson(previous.request?.body), after = trace.body ?? parseJson(trace.request?.body);
+  if (!before || !after) return <p className="muted">Một trong hai request không có body đã lưu để so sánh.</p>;
+  const diff = compareRequests(before, after);
+  const [head, removed, added, tail] = diff.system.parts;
+  const changes = diff.turns.filter(turn => turn.status !== 'same').length;
+  return <div className="compare-view">
+    <p className="muted small">So với request trước <code title={previous.id}>{shortId(previous.id)}</code> lúc {localTime(previous.ts)}:{' '}
+      {changes ? `${num(changes)} lượt khác` : 'không khác lượt nào'}{diff.system.changed ? ', system prompt đổi' : ''}
+      {diff.tools.added.length || diff.tools.removed.length ? ', danh sách tool đổi' : ''}.</p>
+    {diff.model.before !== diff.model.after && <p>Model: <del>{diff.model.before || '—'}</del> → <ins>{diff.model.after || '—'}</ins></p>}
+    {diff.system.changed && <section className="box" aria-label="System prompt">
+      <h3>System prompt</h3>
+      <pre className="diff-text">{head}{removed && <del>{removed}</del>}{added && <ins>{added}</ins>}{tail}</pre>
+    </section>}
+    {(diff.tools.added.length > 0 || diff.tools.removed.length > 0) && <section className="box" aria-label="Tool">
+      <h3>Tool</h3>
+      {diff.tools.added.map(name => <div key={`+${name}`} className="diff-line added">+ {name}</div>)}
+      {diff.tools.removed.map(name => <div key={`-${name}`} className="diff-line removed">− {name}</div>)}
+    </section>}
+    <section className="box" aria-label="Các lượt hội thoại">
+      <h3>Các lượt</h3>
+      {diff.turns.map((turn, index) => <details key={index} className={`diff-line ${turn.status}`} open={turn.status !== 'same'}>
+        <summary>{turn.status === 'added' ? '+ ' : turn.status === 'removed' ? '− ' : ''}{ROLES[turn.role] || turn.role}
+          {turn.status === 'same' && <span className="muted small"> (giống)</span>}</summary>
+        <pre className="diff-text">{turn.text}</pre>
+      </details>)}
+    </section>
+  </div>;
 }

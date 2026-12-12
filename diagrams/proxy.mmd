@@ -8,6 +8,10 @@ flowchart TB
     CONN -->|"có"| TLS{"SNI / host CONNECT<br/>trong hosts của bảng?"}
     TLS -->|"không"| TUNNEL["Tunnel TCP nguyên vẹn, proxy không đọc nội dung<br/>(ghi hosts_seen: tunnel, host, cổng, IP, ứng dụng)"]
     TLS -->|"có (hoặc lỗi khi xét)"| DECRYPT["Giải mã bằng CA của proxy"]
+    REV["Client đặt base URL (reverse, như claude-tap):<br/>ANTHROPIC_BASE_URL=http://127.0.0.1:8081 →<br/>listener PROXY_REVERSE, chỉ loopback, không cần CA"] --> REVD{"Upstream có trong hosts của bảng?"}
+    REVD -->|"có (hoặc không hỏi được: chặn ở bước inspect)"| SIZE
+    REVD -->|"không"| E403R["403 (blocked_by endpoint), không tunnel"]
+    PLAIN["Client: HTTP thường (không TLS) tới host chưa khai báo"] --> PLAINREC["Không gửi inspector; ghi hosts_seen: http (gộp)<br/>hoặc http_seen: từng request nếu PROXY_HOSTS_SEEN_DETAIL=1<br/>(method, path {id}, không query / body)"]
 
     DECRYPT --> SIZE{"Body ≤ PROXY_MAX_BODY_BYTES<br/>và giải nén được?"}
     SIZE -->|"không"| E413["413 / 400"]
@@ -51,7 +55,7 @@ flowchart TB
     UP --> RESPONSE["Phản hồi stream thẳng về client (không đệm);<br/>endpoint mask: giữ phần đầu / đuôi cho trace + token"]
     UP -->|"không kết nối được / client ngắt"| ERR["upstream_error 502 / cancelled 499"]
 
-    E503I & E503 & E413 & E421 & E403W & E403U & E403B & E400 & E500B & E403C & E500C & E403D & E403E --> REJECT["rejected: không gửi đi"]
+    E503I & E503 & E413 & E421 & E403R & E403W & E403U & E403B & E400 & E500B & E403C & E500C & E403D & E403E --> REJECT["rejected: không gửi đi"]
     RESPONSE --> AUDIT
     ERR --> AUDIT
     REJECT --> AUDIT["Request có body hoặc bị chặn → audit.jsonl + traces.db:<br/>body đã che (bị chặn: che mọi nhãn; pass: không lưu body),<br/>header token / cookie = ***, findings không có giá trị gốc;<br/>blocked_by, người gửi (ứng dụng + IP), version;<br/>cộng bảng metrics (chỉ số, không IP).<br/>audit.jsonl xoay vòng 10 MB × 5; inspector ghi thêm<br/>logs/inspector/inspector.jsonl (quyết định + số liệu, không body)"]

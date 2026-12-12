@@ -19,47 +19,53 @@ async function openServices(page, role = 'admin') {
 }
 const panel = (page, name) => page.getByRole('region', { name: `Service ${name}`, exact: true });
 
-test('5 panel với trạng thái, thanh uptime 90 ô, sự cố và lần restart', async ({ page }) => {
+test('5 panel với trạng thái, thanh uptime 30 ô (mỗi ô một ngày), sự cố và lần restart', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await openServices(page);
   await expect(page).toHaveURL(/#monitoring\/services$/);
   for (const name of ['Proxy', 'Inspector', 'NER', 'OCR', 'VLM']) await expect(panel(page, name)).toBeVisible();
   await expect(page.locator('.hl-panel')).toHaveCount(5);
-  await expect(panel(page, 'Proxy').locator('.hl-cell')).toHaveCount(90);
+  await expect(panel(page, 'Proxy').locator('.hl-cell')).toHaveCount(30);
+  await expect(panel(page, 'Proxy').locator('.hl-axis')).toContainText('Hôm nay');
   await expect(panel(page, 'Proxy').locator('.hl-head .badge')).toHaveText('Đang chạy');
   await expect(panel(page, 'Inspector').locator('.hl-head .badge')).toHaveText('Down');
   await expect(panel(page, 'Inspector')).toContainText('đang diễn ra');
   await expect(panel(page, 'VLM').locator('.hl-head .badge')).toHaveText('Đã tắt');
   await expect(panel(page, 'NER')).toContainText('2 sự cố');
   await expect(panel(page, 'NER').locator('.hl-cell.hl-down, .hl-cell.hl-partial')).not.toHaveCount(0);
-  await expect(panel(page, 'Proxy').locator('.hl-cell.hl-none')).not.toHaveCount(0); // 6 giờ không có dữ liệu
+  await expect(panel(page, 'Proxy').locator('.hl-cell.hl-none')).not.toHaveCount(0); // các ngày trước khi có dữ liệu
   await expect(panel(page, 'Proxy')).toContainText('restart xong');
   await expect(panel(page, 'Proxy').locator('.hl-mark')).toHaveCount(1);
   await expect(panel(page, 'OCR')).toContainText('restart một bên là restart cả hai');
-  await expect(page.locator('.hl-meta')).toContainText('uv run proxy (stack.py)');
+  await expect(page.locator('#tab-monitoring')).not.toContainText('mỗi ô');  // không còn dòng khoảng thời gian / bên giám sát
+  await expect(page.locator('#tab-monitoring')).not.toContainText('Bên giám sát');
   expect(errors).toEqual([]);
 });
 
-test('đổi khoảng thời gian: 24 giờ và tuỳ chọn có kiểm tra', async ({ page }) => {
+test('xem 30 ngày một lần, lùi tối đa 90 ngày, nút giữ kích thước', async ({ page }) => {
   await openServices(page);
   const requests = [];
-  page.on('request', (r) => { if (r.url().includes('/api/services/health')) requests.push(new URL(r.url()).search); });
-  await page.getByRole('combobox', { name: 'Khoảng thời gian' }).click();
-  await page.getByRole('option', { name: '24 giờ', exact: true }).click();
-  await expect.poll(() => requests.at(-1)).toBe('?range=24h');
-  await expect(panel(page, 'NER')).toContainText('0 sự cố');
-  await page.getByRole('combobox', { name: 'Khoảng thời gian' }).click();
-  await page.getByRole('option', { name: 'Tuỳ chọn', exact: true }).click();
-  await page.getByLabel('Từ').fill('2026-01-01T00:00');
-  await page.getByRole('button', { name: 'Áp dụng', exact: true }).click();
-  await expect(page.getByRole('alert')).toContainText('tối đa 90 ngày');
-  const from = new Date(Date.now() - 3 * 86400000);
-  const pad = (n) => String(n).padStart(2, '0');
-  await page.getByLabel('Từ').fill(`${from.getFullYear()}-${pad(from.getMonth() + 1)}-${pad(from.getDate())}T00:00`);
-  await page.getByRole('button', { name: 'Áp dụng', exact: true }).click();
-  await expect.poll(() => requests.at(-1)).toMatch(/^\?from=/);
-  await expect(page.getByRole('alert')).toHaveCount(0);
+  page.on('request', (r) => { if (r.url().includes('/api/services/health')) requests.push(new URL(r.url()).searchParams); });
+  const prev = page.getByRole('button', { name: '30 ngày trước', exact: true });
+  const next = page.getByRole('button', { name: '30 ngày sau', exact: true });
+  await expect(next).toBeDisabled();
+  const size = await prev.boundingBox();
+  await prev.click();
+  await expect.poll(() => requests.at(-1)?.get('days')).toBe('30');
+  const from = new Date(requests.at(-1).get('from'));
+  expect([from.getHours(), from.getMinutes()]).toEqual([0, 0]);  // ô bắt đầu lúc 0 giờ giờ máy
+  expect(Math.round((Date.now() - from) / 86400000)).toBeGreaterThanOrEqual(59);
+  await expect(panel(page, 'Proxy').locator('.hl-cell')).toHaveCount(30);
+  await expect(panel(page, 'Proxy').locator('.hl-axis')).not.toContainText('Hôm nay');
+  await expect(panel(page, 'NER')).toContainText('0 sự cố');  // dữ liệu mẫu chỉ có 7 ngày gần nhất
+  await prev.click();
+  await expect(prev).toBeDisabled();  // 90 ngày lưu
+  expect(await prev.boundingBox()).toEqual(size);
+  await next.click();
+  await next.click();
+  await expect(next).toBeDisabled();
+  await expect(panel(page, 'NER')).toContainText('2 sự cố');
 });
 
 test('restart có hộp xác nhận, nút giữ kích thước, service không quản lý thì bị khoá', async ({ page }) => {

@@ -2,7 +2,7 @@
    Ô của thanh uptime: màu trạng thái + chú thích chữ + tooltip, không chỉ dựa vào màu. */
 :root { --hl-up: #0aac23; --hl-partial: #f2a600; --hl-down: #dc3c3d; --hl-disabled: #b8c2cc; --hl-none: #e4e7ec; }
 .hl-meta { margin: 0 0 8px; }
-.hl-error { flex-basis: 100%; }
+.hl-period { font-variant-numeric: tabular-nums; color: var(--text-2); }
 .hl-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0 0 12px; }
 .hl-legend span { display: inline-flex; align-items: center; gap: 6px; }
 .hl-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }

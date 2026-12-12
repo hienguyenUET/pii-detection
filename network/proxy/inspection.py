@@ -177,6 +177,9 @@ def from_wire(data, request_id: str, called_at: float, had_body: bool) -> Decisi
                       "attributes": span.get("attributes") or {},
                       "children": [{"name": c["name"], "start": at(c.get("start_ms")), "end": at(c.get("end_ms")),
                                     "attributes": c.get("attributes") or {}} for c in children]})
+    # Đóng bước cuối khi nhận quyết định để không cộng thời gian chờ upstream vào inspector.
+    if local and local[-1]["end"] is None:
+        local[-1]["end"] = time.monotonic()
     return Decision(
         action, status=status, kind=data["kind"], reason=data["reason"], body=body, style=style,
         endpoint=data.get("endpoint"), rule_action=data["rule_action"], blocked_by=blocked_by,

@@ -177,7 +177,7 @@ export default function Rules({ active, view }) {
     if (number === data.detection[key]) { discard(key); return; }
     if (await commit('detection', { ...data.detection, [key]: number }, `Đã đổi ${label} thành ${number}.`)) discard(key);
   }
-  if (!isAdmin) return null;  // PiiPage chỉ hiện Version cho viewer
+  if (!isAdmin) return null;  // viewer không có mục PII
   if (!data) return <p role="status">Đang tải rule…</p>;
   // Nhãn đã dùng ở keyword / regex / rule theo khoá: gợi ý cho ô Nhãn (vẫn gõ được nhãn mới).
   const knownLabels = () => [...new Set([...data.rules.dictionary.terms, ...data.rules.regex.patterns, ...data.rules.keys.rules]

@@ -30,15 +30,11 @@ class Accounts:
 
 
 class Policy:
-    """Kho policy trong bộ nhớ: bản sửa rule (items), version (tags) và bảng endpoint riêng (như policy_store)."""
+    """Kho policy trong bộ nhớ: bản sửa rule (items) và bảng endpoint riêng (như policy_store)."""
 
     def __init__(self):
         self.current = 1
         self.items = [self.item(1), self.item(2)]
-        self.tags_ = [self.tag_row(1, 1, 'Policy 1'), self.tag_row(2, 2, 'Policy 2')]
-        # Một lần kích hoạt r2 trước đây 2 giờ: Monitoring vẽ vạch "Kích hoạt r2" trên hai biểu đồ thời gian.
-        self.history = [{'at': (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(timespec='seconds'),
-                         'action': 'activate', 'version': 2, 'tag': None, 'author': 'admin', 'note': ''}]
         self.table = {'hosts': [{'host': 'api.example.test', 'unknown': 'block'}], 'endpoints': [
             {'id': 'messages', 'host': 'api.example.test', 'app': 'demo', 'method': 'POST',
              'path': '/v1/messages', 'action': 'mask', 'parser': 'anthropic_messages'}]}
@@ -54,23 +50,9 @@ class Policy:
         return {'version': version, 'sha256': str(version) * 64, 'author': 'test', 'note': f'Policy {version}',
                 'created_at': self.now(), 'content': content}
 
-    def tag_row(self, tag, version, note, author='test'):
-        return {'tag': tag, 'version': version, 'created_at': self.now(), 'author': author, 'note': note,
-                'sha256': str(version) * 64}
-
     def get(self, version=None):
         value = next((v for v in self.items if v['version'] == (version or self.current)), None)
         return copy.deepcopy(value) if value else None
-
-    def versions(self):
-        return [{**v, 'active': v['version'] == self.current,
-                 'tags': [t['tag'] for t in self.tags_ if t['version'] == v['version']]} for v in reversed(self.items)]
-
-    def tags(self):
-        return [{**t, 'active': t['version'] == self.current} for t in reversed(self.tags_)]
-
-    def events(self, limit=100):
-        return self.history[:limit]
 
     def seen(self, *args, **kwargs):
         return []
@@ -98,25 +80,9 @@ class Policy:
         item['content'].update(copy.deepcopy(values))
         parse({**item['content'], 'endpoints': self.table})
         self.items.append(item)
-        self.history.insert(0, {'at': item['created_at'], 'action': 'create', 'version': item['version'], 'tag': None,
-                                'author': author, 'note': note})
         if activate:
             self.current = item['version']
         return item['version'], True
-
-    def tag(self, author, note=''):
-        row = self.tag_row(len(self.tags_) + 1, self.current, note, author)
-        self.tags_.append(row)
-        self.history.insert(0, {'at': row['created_at'], 'action': 'tag', 'version': self.current, 'tag': row['tag'],
-                                'author': author, 'note': note})
-        return row['tag']
-
-    def activate_tag(self, tag, author, note=''):
-        row = next((t for t in self.tags_ if t['tag'] == tag), None)
-        if row is None:
-            raise ValueError(f'không có version {tag}')
-        self.activate(row['version'], author, note)
-        return row['version']
 
     def activate(self, version, author, note=''):
         self.current = version

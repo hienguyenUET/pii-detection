@@ -37,9 +37,10 @@ test('Flow và Graph thay nhau trong cùng khung, giữ bước đã chọn và 
   expect(vertical[3].left).toBeGreaterThan(vertical[2].left);
   expect(vertical[4].left).toBe(vertical[3].left);
   await expect(spans.locator('.span-row[aria-pressed="true"]')).toContainText('proxy');  // mặc định: span gốc
-  await expect(center.getByRole('tab')).toHaveText(['Request', 'Response', 'Attributes', 'Events', 'Chat', 'Che dữ liệu', 'Tóm tắt']);
+  // Không có tab Chat (proxy bắt mọi traffic, không chỉ hội thoại): span nào cũng cùng các tab.
+  await expect(center.getByRole('tab')).toHaveText(['Request', 'Response', 'Attributes', 'Events', 'Che dữ liệu', 'Tóm tắt']);
   await spans.getByRole('button', { name: /^dictionary/ }).click();
-  await expect(center.getByRole('tab')).toHaveText(['Request', 'Response', 'Attributes', 'Events', 'Che dữ liệu', 'Tóm tắt']);  // dictionary không có Chat
+  await expect(center.getByRole('tab')).toHaveText(['Request', 'Response', 'Attributes', 'Events', 'Che dữ liệu', 'Tóm tắt']);
   await expect(center.getByRole('tab', { name: 'Attributes', exact: true })).toHaveAttribute('aria-selected', 'true');
   await expect(spans.locator('.span-ms').first()).toHaveText('13 ms');
   await expect(center).toContainText('hits');

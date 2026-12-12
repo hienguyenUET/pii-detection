@@ -10,9 +10,10 @@ export const HEALTH_SERVICES = [
 ];
 export const HEALTH_NAME = Object.fromEntries(HEALTH_SERVICES);
 export const TARGET_NAME = { proxy: 'proxy', inspector: 'inspector', ner: 'NER', vision: 'vision (OCR + VLM)' };
-export const HEALTH_RANGES = [['24h', '24 giờ'], ['7d', '7 ngày'], ['30d', '30 ngày'], ['90d', '90 ngày'], ['custom', 'Tuỳ chọn']];
-export const DEFAULT_RANGE = '7d';
+// Thanh uptime theo ngày như trang status: mỗi lần xem DAYS ngày, mỗi ô một ngày; lùi được tới hết MAX_DAYS ngày lưu.
+export const DAYS = 30;
 export const MAX_DAYS = 90;
+export const MAX_PAGES = Math.ceil(MAX_DAYS / DAYS);
 
 // Trạng thái hiện tại: chữ + class của badge (màu luôn đi kèm chữ).
 export const CURRENT = {
@@ -71,15 +72,16 @@ export function restartBlocked(control, target) {
   return null;
 }
 
-// Tham số GET /api/services/health. custom: from / to là giá trị của ô datetime-local (giờ máy) -> ISO UTC.
-export function rangeQuery(range, from, to) {
-  if (range !== 'custom') return { range: range || DEFAULT_RANGE };
-  const start = new Date(from), end = to ? new Date(to) : null;
-  if (!from || Number.isNaN(start.getTime())) throw new Error('Chọn thời điểm bắt đầu');
-  if (end && Number.isNaN(end.getTime())) throw new Error('Thời điểm kết thúc không hợp lệ');
-  if (end && end <= start) throw new Error('Thời điểm bắt đầu phải trước thời điểm kết thúc');
-  if (((end || new Date()) - start) > (MAX_DAYS * 86400 + 60) * 1000) throw new Error(`Khoảng thời gian tối đa ${MAX_DAYS} ngày`);
-  return { from: start.toISOString(), ...(end ? { to: end.toISOString() } : {}) };
+// Tham số GET /api/services/health cho trang page (0 = DAYS ngày tới hết hôm nay): from = 0 giờ (giờ máy) của ngày
+// đầu, days = số ô.
+export function dayWindow(page = 0, now = new Date()) {
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (DAYS - 1) - page * DAYS);
+  return { from: start.toISOString(), days: DAYS };
+}
+
+// Ngày theo giờ máy: 13/12/2026.
+export function dayLabel(date) {
+  return new Date(date).toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' });
 }
 
 // Sự kiện restart của một panel (OCR / VLM theo vision), mới trước.
@@ -92,11 +94,4 @@ export function position(at, window) {
   const start = Date.parse(window.start), end = Date.parse(window.end), t = Date.parse(at);
   if (!(end > start) || Number.isNaN(t) || t < start || t > end) return null;
   return 100 * (t - start) / (end - start);
-}
-
-// Giá trị cho ô datetime-local (giờ máy, đến phút).
-export function localInput(date) {
-  const d = new Date(date);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }

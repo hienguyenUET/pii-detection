@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Paper, Snackbar, TextField, Typography } from '@mui/material';
 import { AdminContext, FixedButton } from './ui.jsx';
 import Endpoints from './Endpoints.jsx';
-import Shell, { NAV_ITEMS } from './Shell.jsx';
+import Shell, { navItems } from './Shell.jsx';
 import PiiPage from './PiiPage.jsx';
 import Traces from './Traces.jsx';
 import { routeOf } from './traceData.js';
@@ -83,6 +83,8 @@ export default function App() {
     window.addEventListener('popstate', sync);
     return () => window.removeEventListener('popstate', sync);
   }, []);
+  // Viewer không có mục PII (Shell.navItems): link #pii/... về trang Endpoint.
+  useEffect(() => { if (me && me.role !== 'admin' && tab === 'pii') navigate('endpoints'); }, [me, tab, navigate]);
   useEffect(() => { api('/api/me').then(user => { signedIn.current = true; setMe(user); }).catch(() => {}).finally(() => setChecked(true)); }, [api]);
   useEffect(() => { document.body.classList.toggle('busy', busy > 0); }, [busy]);
   useEffect(() => {
@@ -148,10 +150,11 @@ export default function App() {
       <FixedButton className="primary w-wide" icon="login" type="submit" disabled={loggingIn}>{loggingIn ? 'Đang đăng nhập…' : 'Đăng nhập'}</FixedButton>
     </Paper></div>
   </section>;
-  const context = { me, isAdmin: me.role === 'admin', api, flash, clearSession, navigate, dirty, markDirty, pendingEndpoint, setPendingEndpoint };
+  const isAdmin = me.role === 'admin';
+  const context = { me, isAdmin, api, flash, clearSession, navigate, dirty, markDirty, pendingEndpoint, setPendingEndpoint };
   return <AdminContext.Provider value={context}>
     <Shell me={me} tab={tab} navigate={navigate} onLogout={logout}>
-      {NAV_ITEMS.map(([key, label]) => <section key={key} id={`tab-${key}`} className="tab-panel" role="region" aria-label={label} hidden={tab !== key}>
+      {navItems(isAdmin).map(([key, label]) => <section key={key} id={`tab-${key}`} className="tab-panel" role="region" aria-label={label} hidden={tab !== key}>
         {key === 'endpoints' && <Endpoints active={tab === key} section={route.sub === 'seen' ? 'seen' : 'config'}
           onSection={(name) => navigate(name === 'seen' ? 'endpoints/seen' : 'endpoints')} />}
         {key === 'pii' && <PiiPage active={tab === key} />}

@@ -2,7 +2,7 @@ const SERVICES = [["dictionary", "Từ điển"], ["regex", "Regex"], ["names", 
   ["ocr", "OCR"], ["vlm", "VLM"]];
 const SERVICE_NAME = Object.fromEntries(SERVICES);
 // Kết quả của request: màu trạng thái + biểu tượng + chữ.
-const RESULTS = [["passed", "Qua", "✓"], ["filtered", "Đã lọc", "◐"], ["blocked", "Bị chặn", "⛔"], ["failed", "Lỗi / huỷ", "!"]];
+const RESULTS = [["passed", "Qua", "✓"], ["filtered", "Đã lọc", "◐"], ["blocked", "Chặn", "⛔"], ["error", "Lỗi", "!"], ["cancelled", "Huỷ", "⊘"]];  // Lỗi (upstream) và Huỷ (client) tách riêng
 const RESULT = Object.fromEntries(RESULTS.map(([key, label, icon]) => [key, { label, icon }]));
 const BLOCKED_BY = { endpoint: "Endpoint", label: "Nhãn cấm", keyword: "Keyword bị chặn", key: "Khoá JSON bị chặn", image: "Ảnh không che được", file: "Tệp chưa quét",
   format: "Request không hợp lệ", policy_error: "Policy / cấu hình lỗi", detection_error: "Detector lỗi",
@@ -15,7 +15,7 @@ const TR_ACTIONS = { forwarded: "Đã gửi", rejected: "Proxy chặn", cancelle
   dry_run: "Dry-run" };
 const TR_RANGES = [["1h", "1 giờ"], ["24h", "24 giờ"], ["7d", "7 ngày"], ["30d", "30 ngày"], ["90d", "90 ngày"],
   ["all", "Tất cả"], ["custom", "Tự chọn"]];
-const TR_REFRESH_MS = 5000;
+const PAGE_SIZES = [5, 10, 20, 50, 100];  // số dòng mỗi trang của Traces (mặc định 20)
 const PLACEHOLDER = /\[([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*?)_(\d+)\]/g;
 const NUM = new Intl.NumberFormat("vi-VN");
 
@@ -204,23 +204,50 @@ const ROLES = { system: "System", user: "Người dùng", assistant: "Assistant"
 const PART_LABELS = { file: "Tệp (không quét được chữ)", thinking: "Suy luận", tool_call: "Gọi tool",
   tool_result: "Kết quả tool", other: "Khối khác" };
 
-// Danh sách Traces (GET /api/activity, docs/design/2026-12-12-traces-monitoring-redesign.md mục 4).
-const ACTIVITY_TYPES = [["all", "Tất cả"], ["decrypted", "Đã giải mã"], ["undecrypted", "Không giải mã"]];
-// Bộ lọc chỉ áp cho trace: chọn một trong số này thì Loại chuyển sang Đã giải mã (nếu đang Tất cả).
-const TRACE_ONLY = ["result", "version", "blocked_by", "endpoint"];
-const ACTIVITY_KINDS = { trace: "Đã giải mã", tunnel: "Tunnel", http: "HTTP", refused: "CONNECT bị từ chối" };
-// Class badge theo loại dòng (dòng gộp lạ dùng màu tunnel).
-const KIND_BADGE = { trace: "mask", tunnel: "tunnel", http: "http", refused: "block" };
-const kindBadge = (kind) => KIND_BADGE[kind] || "tunnel";
-const hostPort = (row) => `${row.host}${row.port != null ? `:${row.port}` : ""}`;
-const ACTIVITY_PARAMS = ["app", "endpoint", "blocked_by", "result", "version"];
+// Danh sách Traces (GET /api/activity): chỉ trace, mỗi request một dòng (docs/design/2026-12-12-trace-filters-capture.md).
+// Trường của menu Bộ lọc (cùng bản thiết kế, mục 3). facet: lấy gợi ý từ GET /api/activity/facets. Nhiều giá trị = OR.
+const CAPTURES = { forward: "HTTP(S) proxy", reverse: "Base URL" };
+const FILTER_FIELDS = [
+  { key: "host", label: "Host", facet: "host" },
+  { key: "method", label: "Method", facet: "method" },
+  { key: "path", label: "Path", facet: "path", kind: "path" },
+  { key: "app", label: "Ứng dụng", facet: "app", name: (v) => appName(v) },
+  { key: "model", label: "Model", facet: "model" },
+  { key: "status", label: "HTTP status", facet: "status", extra: ["2xx", "3xx", "4xx", "5xx"] },
+  { key: "min_ms", label: "Thời gian xử lý ≥", kind: "number", unit: "ms" },
+  { key: "min_tokens", label: "Token ≥", kind: "number" },
+  { key: "label", label: "Nhãn", facet: "label" },
+  { key: "service", label: "Service", facet: "service", name: (v) => SERVICE_NAME[v] || v },
+  { key: "blocked_by", label: "Chặn bởi", facet: "blocked_by", name: (v) => BLOCKED_BY[v] || v },
+  { key: "version", label: "Bản sửa", facet: "version", single: true, name: (v) => v === "0" ? "Không rõ" : `r${v}` },
+  { key: "endpoint", label: "Endpoint", facet: "endpoint" },
+  { key: "capture", label: "Cách bắt", facet: "capture", name: (v) => CAPTURES[v] || v },
+  { key: "conversation", label: "Hội thoại", kind: "text" },
+];
+const FILTER_FIELD = Object.fromEntries(FILTER_FIELDS.map((field) => [field.key, field]));
+// Trường luôn hiện trên thanh lọc (cũng là các trường Monitoring mở sang); trường còn lại ở menu Thêm bộ lọc.
+const PINNED_FIELDS = ["app", "model", "endpoint", "service", "label", "blocked_by"];
+const SORTS = [["time", "Mới nhất"], ["duration", "Chậm nhất"], ["tokens", "Nhiều token nhất"]];
+const splitValues = (value) => String(value ?? "").split(",").map((v) => v.trim()).filter(Boolean);
+// Chữ của chip: "Model: a, b", "Thời gian xử lý ≥ 500 ms", "Path bắt đầu /v1".
+function filterChipLabel(key, value, filters = {}) {
+  const field = FILTER_FIELD[key];
+  if (!field) return `${key}: ${value}`;
+  if (field.kind === "number") return `${field.label} ${num(Number(value))}${field.unit ? ` ${field.unit}` : ""}`;
+  const names = splitValues(value).map((v) => (field.name ? field.name(v) : v)).join(", ");
+  if (field.kind === "path") return `Path ${filters.path_match === "exact" ? "là" : "bắt đầu"} ${names}`;
+  return `${field.label}: ${names}`;
+}
+const ACTIVITY_PARAMS = ["result", ...FILTER_FIELDS.map((field) => field.key)];
 // Tham số GET /api/activity cho trang đầu (range) hoặc trang sau (cửa sổ đã giải quyết ở trang đầu).
 // window = {from, to} từ trang đầu; from null = "Tất cả" (range=all).
 function activityParams(filters, { window = null, cursor = null, limit = 50 } = {}) {
   const out = {};
-  if (filters.type && filters.type !== "all") out.type = filters.type;
   if (filters.q) out.q = filters.q;
+  if (filters.q && filters.content === "1") out.content = "1";  // chỉ admin: tìm cả nội dung đã che
   for (const key of ACTIVITY_PARAMS) if (filters[key]) out[key] = filters[key];
+  if (filters.path && filters.path_match === "exact") out.path_match = "exact";
+  if (filters.sort && filters.sort !== "time") out.sort = filters.sort;
   if (window) {
     if (window.from) out.from = window.from;
     if (window.to) out.to = window.to;
@@ -235,15 +262,83 @@ function activityParams(filters, { window = null, cursor = null, limit = 50 } = 
   out.limit = String(limit);
   return out;
 }
-// Tham số GET /api/traces/export: không có Loại; export chỉ nhận 1h–30d nên "Tất cả" bỏ mốc, 90 ngày đổi thành from.
+// Tham số GET /api/traces/export: export chỉ nhận 1h–30d nên "Tất cả" bỏ mốc, 90 ngày đổi thành from.
+// Export (traces.search) chỉ hiểu một giá trị cho mỗi trường dưới đây; trường khác / nhiều giá trị bị bỏ
+// (exportSkipped cho biết để báo người dùng). content=1 -> deep=1.
+const EXPORT_KEYS = ["q", "result", "version", "blocked_by", "endpoint", "app", "host", "model", "label", "service",
+  "conversation"];
+const exportable = (key, value) => EXPORT_KEYS.includes(key) && !String(value).includes(",");
 function exportParams(filters, now = Date.now()) {
-  const { type, ...params } = filters;
+  const params = {};
+  for (const [key, value] of Object.entries(filters)) {
+    if (["range", "from", "to"].includes(key) || exportable(key, value)) params[key] = value;
+  }
+  if (filters.q && filters.content === "1") params.deep = "1";
   if (params.range === "all") delete params.range;
   if (params.range === "90d") {
     delete params.range;
     params.from = new Date(now - 90 * 86400000).toISOString();
   }
   return params;
+}
+// Bộ lọc đang có mà file xuất không áp được (tên hiển thị).
+function exportSkipped(filters) {
+  return Object.entries(filters).filter(([key, value]) => FILTER_FIELD[key] && value && !exportable(key, value))
+    .map(([key]) => FILTER_FIELD[key].label).concat(filters.sort && filters.sort !== "time" ? ["Sắp xếp"] : []);
+}
+
+// So sánh với request trước (như diff của claude-tap; mục 3.5): theo từng lượt hội thoại (đã che), system prompt,
+// danh sách tool và model. Lượt = vai + chữ của các phần; so khớp bằng dãy con chung dài nhất.
+const turnText = (turn) => (turn.parts || []).map((part) => part.text ?? part.name ?? "").join("\n");
+function diffTurns(before, after) {
+  const a = before.map((t) => `${t.role}\u0000${turnText(t)}`), b = after.map((t) => `${t.role}\u0000${turnText(t)}`);
+  const table = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) table[i][j] = a[i] === b[j] ? table[i + 1][j + 1] + 1 : Math.max(table[i + 1][j], table[i][j + 1]);
+  }
+  const out = [];
+  let i = 0, j = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) out.push({ status: "same", role: after[j].role, text: turnText(after[j++]) }), i++;
+    else if (j < b.length && (i >= a.length || table[i][j + 1] >= table[i + 1][j])) out.push({ status: "added", role: after[j].role, text: turnText(after[j++]) });
+    else out.push({ status: "removed", role: before[i].role, text: turnText(before[i++]) });
+  }
+  return out;
+}
+// Phần khác nhau của hai chuỗi: [đầu chung, phần cũ, phần mới, đuôi chung].
+function changedSpan(before, after) {
+  let start = 0;
+  while (start < before.length && start < after.length && before[start] === after[start]) start++;
+  let end = 0;
+  while (end < before.length - start && end < after.length - start && before[before.length - 1 - end] === after[after.length - 1 - end]) end++;
+  return [after.slice(0, start), before.slice(start, before.length - end), after.slice(start, after.length - end), after.slice(after.length - end)];
+}
+function compareRequests(beforeBody, afterBody) {
+  const split = (body) => {
+    const turns = conversationOf(body);
+    return { system: turns.filter((t) => t.role === "system").map(turnText).join("\n\n"), turns: turns.filter((t) => t.role !== "system") };
+  };
+  const before = split(beforeBody), after = split(afterBody);
+  const tools = (body) => new Set(toolsOf(body).map((tool) => tool.name));
+  const toolsBefore = tools(beforeBody), toolsAfter = tools(afterBody);
+  const model = (body) => (body && typeof body === "object" && typeof body.model === "string" ? body.model : null);
+  return {
+    model: { before: model(beforeBody), after: model(afterBody) },
+    system: { changed: before.system !== after.system, parts: changedSpan(before.system, after.system) },
+    turns: diffTurns(before.turns, after.turns),
+    tools: { added: [...toolsAfter].filter((n) => !toolsBefore.has(n)), removed: [...toolsBefore].filter((n) => !toolsAfter.has(n)) },
+  };
+}
+// Lệnh cURL từ request đã lưu: header bí mật đã bị che (***), body là bản đã che; không chạy lại được nguyên văn.
+const shellQuote = (text) => `'${String(text).replace(/'/g, "'\\''")}'`;
+function curlOf(request) {
+  const lines = ["# Header xác thực đã bị che (***), body là bản đã che: lệnh không gửi lại được nguyên văn.",
+    `curl -X ${request?.method || "GET"} ${shellQuote(request?.url || "")}`];
+  for (const [name, value] of request?.headers || []) {
+    if (!/^(content-length|host|connection|accept-encoding)$/i.test(name)) lines.push(`  -H ${shellQuote(`${name}: ${value}`)}`);
+  }
+  if (typeof request?.body === "string" && request.body) lines.push(`  --data-raw ${shellQuote(request.body)}`);
+  return lines.join(" \\\n").replace(" \\\n", "\n");
 }
 // Trace ID rút gọn cho cột danh sách: ".." + 6 ký tự cuối (ID đầy đủ nằm trong title).
 const shortId = (id) => `..${String(id || "").slice(-6)}`;
@@ -256,7 +351,8 @@ function routeOf(hash) {
     return route("#endpoints/seen", "endpoints", "seen");
   }
   if (name === "rules") return route("#pii/keyword", "pii");
-  if (name === "versions") return route("#pii/versions", "pii");
+  // Version (tag) đã tạm bỏ (docs/design/2026-12-12-remove-policy-tags.md): #versions, #pii/versions về Keyword.
+  if (name === "versions" || (name === "pii" && sub === "versions")) return route("#pii/keyword", "pii", "keyword");
   if (name === "traces") return TRACE_ID.test(sub) ? route(`#traces/${sub}`, "traces", "", sub) : route("#traces", "traces");
   // Monitoring còn Tổng quan và Dịch vụ; #monitoring/versions và #monitoring/latency (đã bỏ) về Tổng quan.
   if (name === "monitoring") {
@@ -281,4 +377,4 @@ function metricWindow(window) {
   return out;
 }
 
-export { ACTIVITY_TYPES, TRACE_ONLY, ACTIVITY_KINDS, kindBadge, hostPort, activityParams, exportParams, metricWindow, shortId, routeOf, rowKey, SERVICES, SERVICE_NAME, RESULTS, RESULT, BLOCKED_BY, appName, TR_ACTIONS, TR_RANGES, TR_REFRESH_MS, PLACEHOLDER, num, pct, localTime, duration, parseJson, pretty, serviceByPlaceholder, hostPath, fieldText, parseSse, readResponse, toolsOf, conversationOf, ROLES, PART_LABELS };
+export { CAPTURES, FILTER_FIELDS, FILTER_FIELD, PINNED_FIELDS, SORTS, splitValues, filterChipLabel, exportSkipped, compareRequests, changedSpan, curlOf, activityParams, exportParams, metricWindow, shortId, routeOf, rowKey, SERVICES, SERVICE_NAME, RESULTS, RESULT, BLOCKED_BY, appName, TR_ACTIONS, TR_RANGES, PAGE_SIZES, PLACEHOLDER, num, pct, localTime, duration, parseJson, pretty, serviceByPlaceholder, hostPath, fieldText, parseSse, readResponse, toolsOf, conversationOf, ROLES, PART_LABELS };

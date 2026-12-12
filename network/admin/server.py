@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Admin UI của proxy: cấu hình bảng endpoint (host nào được giải mã, endpoint nào che / cho qua / chặn), xem endpoint
-proxy đã gặp, xem / kích hoạt version policy, xem trace request (docs/design/2026-12-10-admin-traces.md) và
-Monitoring: số liệu tổng hợp theo version, so sánh version kiểu MLflow (docs/design/2026-12-11-admin-monitoring.md),
+proxy đã gặp, xem trace request (docs/design/2026-12-10-admin-traces.md), Monitoring › Tổng quan (số liệu request)
 và Monitoring › Service: uptime / downtime, restart service (docs/design/2026-12-11-service-health.md, admin/services.py).
 
     cd network && uv run admin/server.py                              # http://127.0.0.1:8070
@@ -9,8 +8,8 @@ và Monitoring › Service: uptime / downtime, restart service (docs/design/2026
 
 Đăng nhập bằng accounts.users (role dept_admin). Schema policy dùng chung chuỗi kết nối với proxy
 (docs/design/2026-12-11-live-rules-endpoint-config.md): sửa bảng endpoint là ghi ngay (không thuộc version); mỗi thao
-tác sửa rule PII tạo một bản sửa và kích hoạt ngay; version là bản chụp rule hiện có, tạo lúc nào cũng được. Người sửa
-ghi vào author; proxy nhận thay đổi trong vài giây. Role viewer chỉ xem; admin được sửa, tạo / kích hoạt version, xoá
+tác sửa rule PII tạo một bản sửa và kích hoạt ngay. Người sửa
+ghi vào author; proxy nhận thay đổi trong vài giây. Role viewer chỉ xem; admin được sửa, xoá
 danh sách đã gặp.
 
 Không chạm dữ liệu chưa che: endpoint đã gặp chỉ có host, method, path đã chuẩn hoá và tên khoá của body; trace chỉ có
@@ -45,7 +44,6 @@ from proxy.envfile import ENV_FILE, load_env_file  # noqa: E402
 load_env_file(ENV_FILE)
 
 from admin import logs as service_logs  # noqa: E402
-from admin import monitoring as version_params  # noqa: E402
 from admin.services import ServiceError, Services  # noqa: E402
 from admin.accounts import Accounts  # noqa: E402
 from proxy import database, traces  # noqa: E402
@@ -72,10 +70,11 @@ HEADERS = {
 
 TRACE_FILTERS = ("q", "deep", "action", "method", "label", "model", "outcome", "range", "from", "to", "cursor", "limit",
                  "host", "endpoint", "path", "provider", "result", "service", "version", "app", "client", "blocked_by")
-ACTIVITY_FILTERS = ("type", "range", "from", "to", "q", "result", "version", "blocked_by", "endpoint", "app",
-                    "limit", "cursor")  # GET /api/activity
+ACTIVITY_FILTERS = ("range", "from", "to", "q", "content", "result", "version", "blocked_by", "endpoint",
+                    "app", "host", "method", "path", "path_match", "model", "status", "label", "service", "capture",
+                    "conversation", "min_ms", "min_tokens", "sort", "limit", "cursor")  # GET /api/activity
 ADMIN_ONLY_FILTERS = ("client",)  # lọc theo IP của máy: viewer không thấy IP nên không lọc được
-MONITOR_FILTERS = ("range", "from", "to", "version", "endpoint", "app", "model", "result", "blocked_by")
+MONITOR_FILTERS = ("range", "from", "to", "endpoint", "app", "model", "result", "blocked_by")
 TRACE_ID = re.compile(r"[0-9a-f]{12}")
 NO_FACETS = {"departments": [], "labels": [], "models": [], "hosts": [], "endpoints": [],
              "methods": list(traces.METHODS), "actions": list(traces.ACTIONS), "ranges": list(traces.RANGES),
@@ -138,7 +137,7 @@ class Admin:
 
     # --- trạng thái service (health.db chỉ đọc + API điều khiển của bên giám sát) -------------------------------
     def service_health(self, query: str) -> dict:
-        params = {key: values[-1][:100] for key, values in parse_qs(query).items() if key in ("range", "from", "to")}
+        params = {key: values[-1][:100] for key, values in parse_qs(query).items() if key in ("range", "from", "to", "days")}
         try:
             return self.services.health(params)
         except ServiceError as error:
@@ -176,12 +175,17 @@ class Admin:
         return {key: values[-1][:500] for key, values in parsed.items() if key in TRACE_FILTERS}
 
     def activity(self, user: dict, query: str) -> dict:
-        """Danh sách hợp nhất trace + traffic không giải mã (docs/design/2026-12-12-traces-monitoring-redesign.md).
-        Admin và viewer đều xem; viewer không có client_addr. Cursor dài nên cắt ở mức riêng."""
+        """Danh sách Traces: mỗi request đã xử lý một dòng (docs/design/2026-12-12-trace-filters-capture.md); traffic
+        không giải mã ở /api/seen. Admin và viewer đều xem; viewer không có client_addr. Cursor dài nên cắt ở mức riêng."""
         full = user["role"] == "admin"
         params = {key: values[-1][:traces.ACTIVITY_CURSOR_MAX]
                   for key, values in parse_qs(query, keep_blank_values=False).items() if key in ACTIVITY_FILTERS}
         return self.read_traces(lambda: traces.activity(params, self.trace_db(), full=full))
+
+    def activity_facets(self, query: str) -> dict:
+        """Giá trị (kèm số dòng) cho menu Bộ lọc của Traces; không IP, không nội dung: mọi tài khoản xem."""
+        params = {key: values[-1][:100] for key, values in parse_qs(query).items() if key in ("range", "from", "to", "days")}
+        return self.read_traces(lambda: traces.activity_facets(params, self.trace_db()))
 
     def traces(self, user: dict, query: str) -> dict:
         full = user["role"] == "admin"
@@ -214,66 +218,13 @@ class Admin:
     def log_sources(self) -> dict:
         return {"sources": service_logs.sources(self.log_dir)}
 
-    # --- monitoring (chỉ đọc: bảng metrics + nội dung version) --------------------------------------------------
-    @staticmethod
-    def monitor_params(query: str) -> dict:
-        parsed = parse_qs(query, keep_blank_values=False)
-        return {key: values[-1][:100] for key, values in parsed.items() if key in MONITOR_FILTERS}
-
-    def policy_meta(self) -> dict | None:
-        """Version (người tạo, ghi chú, đang kích hoạt) và các lần kích hoạt, để đánh dấu trên biểu đồ. Kho policy
-        không đọc được thì None: Monitoring vẫn hiện số liệu."""
-        try:
-            versions = self.policy.versions()
-            events = self.policy.events(500)
-        except (database.Error, RuntimeError) as error:
-            print(f"[admin] không đọc được version policy cho Monitoring: {type(error).__name__}", flush=True)
-            return None
-        return {"versions": [{k: v.get(k) for k in ("version", "created_at", "author", "note", "active", "tags")}
-                             for v in versions],
-                "activations": [{"at": e["at"], "version": e["version"], "author": e["author"]}
-                                for e in events if e["action"] == "activate"]}
-
     def monitoring(self, query: str) -> dict:
-        params = self.monitor_params(query)
+        parsed = parse_qs(query, keep_blank_values=False)
+        params = {key: values[-1][:100] for key, values in parsed.items() if key in MONITOR_FILTERS}
         try:
-            data = self.read_traces(lambda: traces.monitoring(params, self.trace_db()))
+            return self.read_traces(lambda: traces.monitoring(params, self.trace_db()))
         except traces.NoTraces:
-            data = {"overview": None, "timeline": None, "versions": [], "facets": None, "window": None,
-                    "empty": True}
-        return {**data, "policy": self.policy_meta()}
-
-    def compare(self, query: str) -> dict:
-        parsed = parse_qs(query)
-        try:
-            versions = list(dict.fromkeys(int(v) for v in (parsed.get("v") or [""])[-1].split(",") if v.strip()))
-        except ValueError:
-            raise HttpError(400, "v là danh sách version, ví dụ v=3,4") from None
-        if not 1 <= len(versions) <= traces.MAX_COMPARE:
-            raise HttpError(400, f"chọn 1–{traces.MAX_COMPARE} version để so sánh")
-        params = self.monitor_params(query)
-        try:
-            data = self.read_traces(lambda: traces.compare(versions, params, self.trace_db()))
-        except traces.NoTraces:
-            data = {"versions": [{"version": v, "totals": None} for v in versions], "window": None, "empty": True}
-        contents, meta = {}, {}
-        try:
-            tags = {v["version"]: v["tags"] for v in self.policy.versions()}
-            for version in versions:
-                found = self.policy.get(version)
-                if found is not None:
-                    contents[version] = {k: v for k, v in found["content"].items() if k != "endpoints"}
-                    meta[version] = {k: found.get(k) for k in ("created_at", "author", "note", "active", "sha256")}
-                    meta[version]["tags"] = tags.get(version, [])
-        except (database.Error, RuntimeError) as error:
-            print(f"[admin] không đọc được version policy để so sánh: {type(error).__name__}", flush=True)
-            contents = None
-        for item in data["versions"]:
-            version = item["version"]
-            item["meta"] = (meta or {}).get(version)
-            item["params"] = version_params.params(contents[version]) if contents and version in contents else None
-        data["diff"] = version_params.diff(contents) if contents and len(contents) > 1 else None
-        return data
+            return {"overview": None, "timeline": None, "groups": {}, "facets": None, "window": None, "empty": True}
 
     def trace(self, trace_id: str) -> dict:
         try:
@@ -404,29 +355,6 @@ class Admin:
             raise HttpError(503, f"Đã xoá {deleted} endpoint, nhưng không xoá được danh sách host trong traces.db") from None
         return {"deleted": deleted, "hosts_deleted": hosts}
 
-    def versions(self) -> dict:
-        """Version (bản chụp rule), bản sửa đang chạy và lịch sử."""
-        current = self.active()
-        tags = self.policy.tags()
-        latest = tags[0]["version"] if tags else None
-        return {"versions": tags, "events": self.policy.events(30), "revision": current["version"],
-                "tagged": any(t["version"] == current["version"] for t in tags), "latest_revision": latest}
-
-    def create_version(self, user: dict, data: dict) -> dict:
-        note = str(data.get("note") or "").strip()[:300]
-        try:
-            return {"version": self.policy.tag(user["username"], note)}
-        except ValueError as error:
-            raise HttpError(400, str(error)) from None
-
-    def activate(self, user: dict, tag: int, data: dict) -> dict:
-        note = str(data.get("note") or "").strip()[:300]
-        try:
-            revision = self.policy.activate_tag(tag, user["username"], note)
-        except ValueError as error:
-            raise HttpError(400, str(error)) from None
-        return {"version": tag, "revision": revision, "activated": True}
-
 
 class Handler(BaseHTTPRequestHandler):
     admin: Admin = None
@@ -524,6 +452,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, self.admin.traces(user, query))
         if path == "/api/activity":
             return self.json(200, self.admin.activity(user, query))
+        if path == "/api/activity/facets":
+            return self.json(200, self.admin.activity_facets(query))
         if path == "/api/monitoring":
             return self.json(200, self.admin.monitoring(query))
         if path == "/api/logs":
@@ -532,8 +462,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, self.admin.log_sources())
         if path == "/api/services/health":
             return self.json(200, self.admin.service_health(query))
-        if path == "/api/monitoring/compare":
-            return self.json(200, self.admin.compare(query))
         if path == "/api/rules":
             self.need("admin")  # keyword có thể là dữ liệu nội bộ nhạy cảm
             return self.json(200, self.admin.rules())
@@ -551,8 +479,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, self.admin.trace(match.group(1)))
         routes = {"/api/me": lambda: {"username": user["username"], "role": user["role"]},
                   "/api/endpoints": self.admin.endpoints,
-                  "/api/seen": lambda: self.admin.seen(user["role"] == "admin"),
-                  "/api/versions": self.admin.versions}
+                  "/api/seen": lambda: self.admin.seen(user["role"] == "admin")}
         if path not in routes:
             raise HttpError(404, f"Không có API {path} (Admin UI có thể đang chạy bản cũ: khởi động lại)")
         self.json(200, routes[path]())
@@ -568,14 +495,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, self.admin.save_endpoints(user, data))
         if path == "/api/rules":
             return self.json(200, self.admin.save_rule(user, data))
-        if path == "/api/versions":
-            return self.json(200, self.admin.create_version(user, data))
         if path == "/api/seen/clear":
             return self.json(200, self.admin.clear_seen())
         if match := re.fullmatch(r"/api/services/([a-z]{1,20})/restart", path):
             return self.json(202, self.admin.restart_service(user, match.group(1)))
-        if match := re.fullmatch(r"/api/versions/(\d{1,9})/activate", path):
-            return self.json(200, self.admin.activate(user, int(match.group(1)), data))
         raise HttpError(404, f"Không có API {path} (Admin UI có thể đang chạy bản cũ: khởi động lại)")
 
     def login(self, data: dict) -> None:

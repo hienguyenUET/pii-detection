@@ -16,16 +16,23 @@ credential của người dùng (OAuth của Claude Code, cookie của web) đi 
 - Mọi lỗi (inspector tắt / trả sai, policy, hook của addon) -> chặn. Không hỏi được danh sách host thì từ chối cả
   CONNECT, không giải mã gì.
 - Phản hồi luôn đi thẳng (stream), không bị đệm; trace chỉ giữ phần đầu / đuôi của phản hồi cho endpoint mask.
+- Reverse proxy theo base URL (docs/design/2026-12-12-trace-filters-capture.md mục 4.1): mỗi upstream trong
+  PROXY_REVERSE một cổng, client đặt vd. ANTHROPIC_BASE_URL=http://127.0.0.1:8081, không cần tin CA. Request đi qua
+  đúng các hook bên dưới (gọi inspector, ghi trace với capture=reverse). Upstream không có trong bảng endpoint -> chặn
+  mọi request (không có tunnel). Listener chỉ nghe PROXY_REVERSE_HOST (127.0.0.1; 0.0.0.0 chỉ dùng trong container có
+  cổng map ra 127.0.0.1), vì client nói HTTP thường với proxy: nghe trên mạng là để lộ token người dùng.
 
 Biến môi trường (.env): PROXY_HOST (127.0.0.1; nhiều địa chỉ cách nhau bằng dấu phẩy, vd. 127.0.0.1,192.168.64.1
 cho VM UTM "Shared Network": địa chỉ chưa có trên máy (VM chưa bật) thì tự nghe khi nó xuất hiện, tự thôi khi nó mất),
 PROXY_PORT (8080), PROXY_CONFDIR (secrets/mitmproxy: CA),
 PROXY_MAX_BODY_BYTES (body request lớn nhất được quét, mặc định 32 MiB; lớn hơn -> chặn), PROXY_INSPECTOR_URL
 (http://127.0.0.1:8092), PROXY_INSPECT_TIMEOUT (300 giây), PROXY_AUDIT_LOG, PROXY_TRACE_DB, PROXY_HOSTS_SEEN_KEEP
-(5000 dòng traffic không giải mã trong traces.db).
+(5000 dòng traffic không giải mã trong traces.db), PROXY_HOSTS_SEEN_DETAIL (1 = HTTP thường tới host chưa khai báo ghi
+từng request), PROXY_REVERSE (api.anthropic.com:8081,api.openai.com:8082; rỗng = tắt), PROXY_REVERSE_HOST (127.0.0.1).
 """
 import asyncio
 import os
+import re
 import socket
 import sys
 import time
@@ -40,6 +47,7 @@ load_env_file(ENV_FILE)
 
 # Import sau khi nạp .env: các module đọc biến môi trường lúc import (PROXY_INSPECTOR_URL, PROXY_TRACE_DB...).
 from mitmproxy import http  # noqa: E402
+from mitmproxy.proxy.mode_specs import ReverseMode  # noqa: E402
 from mitmproxy.net import encoding  # noqa: E402
 
 try:  # import từ test (package proxy)
@@ -59,6 +67,34 @@ CONFDIR = Path(os.environ.get("PROXY_CONFDIR", ROOT / "secrets" / "mitmproxy"))
 MAX_BODY = int(os.environ.get("PROXY_MAX_BODY_BYTES", str(32 * 1024 * 1024)))
 KEY = "dept"  # flow.metadata[KEY]: Decision của request
 MAX_CONNECT_APPS = 10000  # ứng dụng của CONNECT đang chờ ClientHello (theo id kết nối client)
+REVERSE_DEFAULT = "api.anthropic.com:8081,api.openai.com:8082"
+REVERSE_LISTEN_HOSTS = ("127.0.0.1", "0.0.0.0")  # 0.0.0.0: chỉ trong container, cổng map ra 127.0.0.1
+
+
+def parse_reverse(text: str, proxy_port: int = PORT) -> list[tuple[str, int]]:
+    """PROXY_REVERSE "host:cổng,host:cổng" -> [(host upstream HTTPS, cổng nghe)]. Sai định dạng / trùng cổng -> ValueError."""
+    out, ports = [], {proxy_port}
+    for item in (part.strip() for part in text.split(",")):
+        if not item:
+            continue
+        host, _, port = item.rpartition(":")
+        host = host.lower().rstrip(".")
+        if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*", host) \
+                or not port.isdigit() or not 1 <= int(port) <= 65535:
+            raise ValueError(f"PROXY_REVERSE sai ở {item!r}: cần host:cổng")
+        if int(port) in ports:
+            raise ValueError(f"PROXY_REVERSE: cổng {port} bị trùng")
+        ports.add(int(port))
+        out.append((host, int(port)))
+    return out
+
+
+def capture_of(flow: http.HTTPFlow) -> str:
+    """forward (client đặt HTTP(S) proxy) hoặc reverse (client đặt base URL vào listener reverse)."""
+    try:
+        return "reverse" if isinstance(flow.client_conn.proxy_mode, ReverseMode) else "forward"
+    except Exception:
+        return "forward"
 
 
 def json_response(status: int, body: bytes) -> http.Response:
@@ -122,7 +158,8 @@ def sender(flow: http.HTTPFlow) -> dict:
     """Máy (IP của kết nối client) và ứng dụng (đoán từ User-Agent) gửi request. Chưa phải danh tính người dùng
     (giai đoạn 3). Không lỗi được: thiếu thông tin thì để trống."""
     addr = peer_addr(flow.client_conn)
-    return {"client_addr": addr[:64], "client_app": inspection.client_app(flow.request.headers.get("user-agent"))}
+    return {"client_addr": addr[:64], "client_app": inspection.client_app(flow.request.headers.get("user-agent")),
+            "capture": capture_of(flow)}
 
 
 class Interceptor:
@@ -202,6 +239,8 @@ class Interceptor:
                                           or await asyncio.to_thread(self.declared, header) is not False):
             # Host header khác host đang kết nối tới (domain fronting): không đoán, chặn.
             return self.reply_block(flow, 421, f"Host header {header} không khớp kết nối tới {host}", "format")
+        if declared is False and capture_of(flow) == "reverse":  # base URL tới upstream chưa khai báo: không tunnel
+            return self.reply_block(flow, 403, f"Upstream {host} không có trong bảng endpoint", "endpoint")
         if declared is False:  # HTTP thường tới host không khai báo: không gửi inspector, chỉ ghi host + path
             who = sender(flow)
             self.note_host("http", host, request.port, flow.client_conn, who["client_app"], request.method,
@@ -310,12 +349,16 @@ def address_present(host: str) -> bool:
         return False
 
 
-def listen_modes(hosts: list[str], port: int) -> list[str]:
-    return [f"regular@{host}:{port}" for host in hosts]
+def listen_modes(hosts: list[str], port: int, reverse: list[tuple[str, int]] = (),
+                 reverse_host: str = "127.0.0.1") -> list[str]:
+    """Mode của mitmproxy: HTTP(S) proxy trên mỗi địa chỉ, thêm một listener reverse cho mỗi upstream (chỉ reverse_host)."""
+    return [f"regular@{host}:{port}" for host in hosts] + \
+        [f"reverse:https://{upstream}@{reverse_host}:{listen}" for upstream, listen in reverse]
 
 
 async def follow_addresses(master, hosts: list[str], listening: list[str], port: int,
-                           every: float = WATCH_EVERY) -> None:
+                           every: float = WATCH_EVERY, reverse: list[tuple[str, int]] = (),
+                           reverse_host: str = "127.0.0.1") -> None:
     """Nghe thêm địa chỉ khi nó xuất hiện (VM bật), thôi nghe khi nó mất (VM tắt). Địa chỉ đang có luôn được giữ."""
     while True:
         await asyncio.sleep(every)
@@ -329,7 +372,7 @@ async def follow_addresses(master, hosts: list[str], listening: list[str], port:
             if host not in present:
                 print(f"[proxy] thôi nghe {host}:{port}: địa chỉ không còn trên máy", flush=True)
         try:
-            master.options.update(mode=listen_modes(present, port))
+            master.options.update(mode=listen_modes(present, port, reverse, reverse_host))
             listening = present
         except Exception as error:
             print(f"[proxy] không đổi được địa chỉ nghe: {error}", flush=True)
@@ -347,6 +390,13 @@ async def serve() -> None:
     for host in HOSTS:
         if host not in listening:
             print(f"[proxy] {host} chưa có trên máy (VM chưa bật?): sẽ tự nghe khi địa chỉ xuất hiện", flush=True)
+    reverse_host = os.environ.get("PROXY_REVERSE_HOST", "127.0.0.1").strip()
+    if reverse_host not in REVERSE_LISTEN_HOSTS:
+        sys.exit("[proxy] PROXY_REVERSE_HOST chỉ được là 127.0.0.1 (hoặc 0.0.0.0 trong container)")
+    try:
+        reverse = parse_reverse(os.environ.get("PROXY_REVERSE", REVERSE_DEFAULT))
+    except ValueError as error:
+        sys.exit(f"[proxy] {error}")
     CONFDIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     master = DumpMaster(options.Options(listen_port=PORT, confdir=str(CONFDIR)), with_termlog=True,
                         with_dumper=False)
@@ -359,12 +409,16 @@ async def serve() -> None:
             print(f"[proxy] cảnh báo: không mở được {traces.TRACE_DB}: {type(error).__name__}", flush=True)
     recorder = traces.HostRecorder().start() if traces.KEEP > 0 and traces.HOSTS_KEEP > 0 else None
     master.addons.add(Interceptor(client, recorder=recorder))
-    master.options.update(termlog_verbosity="warn", http3=False, mode=listen_modes(listening, PORT))
+    master.options.update(termlog_verbosity="warn", http3=False,
+                          mode=listen_modes(listening, PORT, reverse, reverse_host))
     urls = ", ".join(f"http://{h}:{PORT}" for h in listening)
     print(f"[proxy] mitmproxy nghe tại {urls}  CA: {CONFDIR / 'mitmproxy-ca-cert.pem'}  "
           f"audit: {inspection.AUDIT_LOG}", flush=True)
+    for upstream, listen in reverse:
+        print(f"[proxy] base URL http://127.0.0.1:{listen} -> https://{upstream} (reverse, không cần CA)", flush=True)
     print("[proxy] sẵn sàng tại", urls, flush=True)
-    watcher = asyncio.create_task(follow_addresses(master, HOSTS, listening, PORT)) if len(HOSTS) > 1 else None
+    watcher = asyncio.create_task(follow_addresses(master, HOSTS, listening, PORT, reverse=reverse,
+                                                   reverse_host=reverse_host)) if len(HOSTS) > 1 else None
     try:
         await master.run()
     finally:

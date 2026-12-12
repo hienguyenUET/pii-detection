@@ -129,3 +129,16 @@ Với cách B:
 - Admin: `GET /api/services/health?range=7d|from=&to=` (mọi tài khoản), `POST /api/services/{name}/restart` (chỉ
   admin). Admin đọc `health.db` chỉ đọc, gọi `control` theo `ADMIN_CONTROL_URL` (mặc định `http://127.0.0.1:8093`).
 - UI: Monitoring › **Service**, 5 panel, thanh uptime 90 ô, sự cố, nút Restart (OCR / VLM restart vision).
+
+### Thanh theo ngày (người dùng yêu cầu 13/12/2026)
+
+Giống trang status của Claude: thanh uptime có **30 ô, mỗi ô một ngày** (0 giờ đến 0 giờ theo giờ máy), ô cuối là
+hôm nay. Mỗi lần xem 30 ngày; nút **30 ngày trước / 30 ngày sau** đi lùi tới hết 90 ngày lưu (3 trang). Bỏ ô chọn
+khoảng (24 giờ / 7 / 30 / 90 ngày / Tuỳ chọn) và bỏ dòng "khoảng thời gian · mỗi ô … · Bên giám sát: …"; chỉ còn cảnh
+báo khi không kết nối được bên giám sát. Trục dưới thanh: ngày đầu và "Hôm nay" (hoặc ngày cuối ở trang cũ hơn).
+Số liệu Uptime / Down / sự cố của panel tính trên 30 ngày đang xem.
+
+- API thêm `GET /api/services/health?from=<0 giờ ngày đầu, ISO có múi giờ>&days=30`: `days` ô, mỗi ô một ngày,
+  không cắt ở bây giờ (phần chưa tới là ô "chưa tới"); `days` từ 1 đến 90, khoảng phải chạm 90 ngày lưu, sai thì 400.
+  `range` / `from` + `to` cũ vẫn nhận (90 ô).
+- Ô coi mỗi ngày dài 24 giờ; nơi có giờ mùa hè thì ngày đổi giờ lệch một giờ (Việt Nam không có).

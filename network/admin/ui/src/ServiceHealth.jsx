@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { Dialog, DialogActions, DialogContent, DialogTitle, Paper, TextField, Tooltip } from '@mui/material';
-import { FixedButton, FilterSelect, query, useAdmin } from './ui.jsx';
+import { Dialog, DialogActions, DialogContent, DialogTitle, Paper, Tooltip } from '@mui/material';
+import { FixedButton, query, useAdmin } from './ui.jsx';
 import { localTime } from './traceData.js';
 import {
-  CURRENT, DEFAULT_RANGE, HEALTH_RANGES, HEALTH_SERVICES, RESTART_IMPACT, TARGET_NAME, cellState, eventsFor, localInput,
-  position, rangeQuery, restartBlocked, resultText, span, uptimeText,
+  CURRENT, DAYS, HEALTH_SERVICES, MAX_PAGES, RESTART_IMPACT, TARGET_NAME, cellState, dayLabel, dayWindow, eventsFor,
+  position, restartBlocked, resultText, span, uptimeText,
 } from './healthData.js';
 import './health.css';
 
@@ -13,22 +13,21 @@ const FAST_REFRESH_MS = 3000; // trong lúc có service đang restart
 const CELL_TEXT = { up: 'Chạy', partial: 'Có lúc down', down: 'Down quá nửa thời gian', disabled: 'Đã tắt', none: 'Không có dữ liệu', future: 'Chưa tới' };
 const LEGEND = ['up', 'partial', 'down', 'disabled', 'none'];
 
-// Monitoring › Service: mỗi service một panel (uptime / downtime trong khoảng đã chọn, sự cố, restart).
+// Monitoring › Service: mỗi service một panel (uptime / downtime, sự cố, restart). Thanh uptime như trang status:
+// mỗi lần xem 30 ngày, mỗi ô một ngày; nút 30 ngày trước / sau đi trong 90 ngày lưu.
 export default function ServiceHealth({ active }) {
   const { api, flash, isAdmin } = useAdmin();
-  const [range, setRange] = useState(DEFAULT_RANGE);
-  const [custom, setCustom] = useState(() => ({ from: localInput(Date.now() - 7 * 86400000), to: '' }));
-  const [params, setParams] = useState({ range: DEFAULT_RANGE });
+  const [page, setPage] = useState(0);  // 0 = 30 ngày tới hôm nay, 1 = 30 ngày trước đó...
   const [data, setData] = useState(null), [loading, setLoading] = useState(false);
   const [confirming, setConfirming] = useState(null), [sending, setSending] = useState(false);
-  const [customError, setCustomError] = useState('');
   const sequence = useRef(0);
 
   async function load() {
     const id = ++sequence.current;
     setLoading(true);
     try {
-      const value = await api(`/api/services/health?${query(params)}`);
+      // Tính lại mỗi lần tải: qua nửa đêm thì ô hôm nay chuyển sang ngày mới.
+      const value = await api(`/api/services/health?${query(dayWindow(page))}`);
       if (id === sequence.current) setData(value);
     } catch (error) {
       if (id === sequence.current && error.name !== 'AbortError') flash(error.message, true);
@@ -43,22 +42,8 @@ export default function ServiceHealth({ active }) {
     const restarting = Object.values(data?.control?.services || {}).some(s => s.restarting);
     const timer = setInterval(load, restarting ? FAST_REFRESH_MS : REFRESH_MS);
     return () => clearInterval(timer);
-  }, [active, params, Object.values(data?.control?.services || {}).some(s => s.restarting)]);
+  }, [active, page, Object.values(data?.control?.services || {}).some(s => s.restarting)]);
 
-  function chooseRange(value) {
-    setRange(value);
-    setCustomError('');
-    if (value !== 'custom') setParams({ range: value });
-  }
-  function applyCustom(e) {
-    e.preventDefault();
-    try {
-      setParams(rangeQuery('custom', custom.from, custom.to));
-      setCustomError('');
-    } catch (error) {
-      setCustomError(error.message);
-    }
-  }
   async function restart() {
     const target = confirming;
     setSending(true);
@@ -75,27 +60,19 @@ export default function ServiceHealth({ active }) {
   }
 
   const control = data?.control;
+  const first = Date.parse(dayWindow(page).from);
+  const period = `${dayLabel(first)} – ${dayLabel(first + (DAYS - 0.5) * 86400000)}`;
   const services = data?.services;
   return <>
-    <Paper className="card filters" variant="outlined" component="form" onSubmit={applyCustom} aria-label="Khoảng thời gian">
-      <FilterSelect label="Khoảng thời gian" value={range} options={HEALTH_RANGES} onChange={e => chooseRange(e.target.value)} />
-      {range === 'custom' && <>
-        <TextField size="small" type="datetime-local" label="Từ" value={custom.from} required
-          onChange={e => setCustom({ ...custom, from: e.target.value })} slotProps={{ inputLabel: { shrink: true } }} />
-        <TextField size="small" type="datetime-local" label="Đến (trống = bây giờ)" value={custom.to}
-          onChange={e => setCustom({ ...custom, to: e.target.value })} slotProps={{ inputLabel: { shrink: true } }} />
-        <FixedButton type="submit" icon="check">Áp dụng</FixedButton>
-      </>}
+    <Paper className="card filters" variant="outlined" component="nav" aria-label={`Xem ${DAYS} ngày`}>
+      <FixedButton className="w-wide" icon="prev" disabled={page >= MAX_PAGES - 1} onClick={() => setPage(page + 1)}>{`${DAYS} ngày trước`}</FixedButton>
+      <FixedButton className="w-wide" endIcon="next" disabled={page === 0} onClick={() => setPage(page - 1)}>{`${DAYS} ngày sau`}</FixedButton>
+      <span className="hl-period" role="status">{period}</span>
       <span className="spacer" />
       <FixedButton disabled={loading} icon="refresh" onClick={load}>Tải lại</FixedButton>
-      {customError && <p className="error hl-error" role="alert">{customError}</p>}
     </Paper>
-    {data && <p className="muted small hl-meta">
-      {`${localTime(data.window.start)} – ${localTime(data.window.end)} · mỗi ô ${span(data.window.cell_seconds)} · `}
-      {control?.available
-        ? `Bên giám sát: ${control.mode === 'docker' ? 'container control (Docker)' : 'uv run proxy (stack.py)'}`
-        : <span className="warn-text">{`Không kết nối được bên giám sát (${control?.reason || 'không rõ'}): không restart được.`}</span>}
-    </p>}
+    {data && control && !control.available && <p className="small warn-text hl-meta">
+      {`Không kết nối được bên giám sát (${control.reason || 'không rõ'}): không restart được.`}</p>}
     <div className="hl-legend muted small" aria-label="Chú thích màu">
       {LEGEND.map(state => <span key={state}><i className={`hl-swatch hl-${state}`} />{CELL_TEXT[state]}</span>)}
     </div>
@@ -126,7 +103,8 @@ function Panel({ service, name, item, data, isAdmin, onRestart }) {
   const [statusText, statusClass] = CURRENT[item.current] || CURRENT.unknown;
   const events = eventsFor(data.events, target);
   const incidents = all ? item.incidents : item.incidents.slice(0, 3);
-  const cellMs = data.window.cell_seconds * 1000, start = Date.parse(data.window.start);
+  const cellMs = data.window.cell_seconds * 1000, start = Date.parse(data.window.start), end = Date.parse(data.window.end);
+  const today = end > Date.parse(data.now);
   const button = <FixedButton className="w-wide" icon="refresh" disabled={!!blocked} aria-label={`Restart ${name}`}
     onClick={() => onRestart(target)}>{restarting ? 'Đang restart' : 'Restart'}</FixedButton>;
   return <Paper className="card hl-panel" variant="outlined" component="section" aria-label={`Service ${name}`}>
@@ -147,8 +125,7 @@ function Panel({ service, name, item, data, isAdmin, onRestart }) {
       <div className="hl-bar" role="img" aria-label={`Uptime của ${name}: ${uptimeText(item.uptime)}, down ${span(item.down_seconds)}`}>
         {item.cells.map((cell, i) => {
           const state = cellState(cell);
-          const from = new Date(start + i * cellMs), to = new Date(start + (i + 1) * cellMs);
-          const tip = `${localTime(from)} – ${localTime(to)}\n${CELL_TEXT[state]}${cell.down ? ` · down ${span(cell.down)}` : ''}${cell.none && state !== 'future' ? ` · không có dữ liệu ${span(cell.none)}` : ''}`;
+          const tip = `${dayLabel(start + (i + 0.5) * cellMs)}\n${CELL_TEXT[state]}${cell.down ? ` · down ${span(cell.down)}` : ''}${cell.none && state !== 'future' ? ` · không có dữ liệu ${span(cell.none)}` : ''}`;
           return <Tooltip key={i} title={<span className="tip-text">{tip}</span>} disableInteractive enterDelay={0}><i className={`hl-cell hl-${state}`} /></Tooltip>;
         })}
       </div>
@@ -158,7 +135,7 @@ function Panel({ service, name, item, data, isAdmin, onRestart }) {
           return left == null ? null : <Tooltip key={i} title={`${localTime(e.at)}: restart bởi ${e.actor || '?'}`}><i className="hl-mark" style={{ left: `${left}%` }} /></Tooltip>;
         })}
       </div>
-      <div className="hl-axis muted small"><span>{localTime(data.window.start)}</span><span>{localTime(data.window.end)}</span></div>
+      <div className="hl-axis muted small"><span>{dayLabel(start)}</span><span>{today ? 'Hôm nay' : dayLabel(end - 1)}</span></div>
     </div>
     <h4>Sự cố</h4>
     {incidents.length ? <ul className="hl-list">{incidents.map((x, i) => <li key={i}>

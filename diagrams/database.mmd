@@ -1,11 +1,11 @@
 %% Dữ liệu của network.
 %% Postgres schema policy (network/proxy/policy_store.py; role dept_proxy do network/db/setup.py tạo):
 %%   policy_versions: bản sửa rule (rN) bất biến (trigger chặn UPDATE / DELETE / TRUNCATE), không gồm bảng endpoint;
-%%   mỗi lần sửa ở Admin UI tạo một bản và kích hoạt ngay. policy_tags: version (vN) = tag trỏ tới một bản sửa, tạo lúc
-%%   nào cũng được; kích hoạt version = kích hoạt lại bản sửa đó (rollback rule).
+%%   mỗi lần sửa ở Admin UI tạo một bản và kích hoạt ngay; quay về bản cũ bằng CLI activate.
 %%   endpoint_config: bảng endpoint đang dùng (một dòng), không thuộc version, sửa là áp dụng ngay; endpoint_revisions:
 %%   lịch sử bất biến mọi lần sửa. Snapshot proxy = rule của active_version + endpoint_config
-%%   (docs/design/2026-12-11-live-rules-endpoint-config.md). Bảng cũ policy_draft còn trong DB cũ, không dùng, không vẽ.
+%%   (docs/design/2026-12-11-live-rules-endpoint-config.md). Bảng cũ policy_draft và
+%%   policy_tags (version tag đã tạm bỏ, docs/design/2026-12-12-remove-policy-tags.md) còn trong DB cũ, không dùng, không vẽ.
 %%   endpoint_seen: endpoint proxy đã gặp (bảng thường, cộng dồn), chỉ host / method / path {id} / tên khoá body.
 %% Postgres accounts.users (role dept_admin, network/db/setup.py tạo): tài khoản đăng nhập Admin UI (network/admin); proxy
 %%   không đọc được. Chưa có khoá ngoại tới policy: author / activated_by vẫn là chữ tự do.
@@ -15,13 +15,13 @@
 %%   (network ghi source = network, department = default) nên không vẽ. audit.jsonl là file log từng dòng, trùng request_id với traces.id.
 %%   metrics: số liệu tổng hợp theo giờ cho tab Monitoring, proxy cộng cùng transaction với trace; không bị PROXY_TRACE_KEEP
 %%   cắt, không tự xoá (xoá bằng tay: DELETE FROM metrics WHERE hour < '...'). Chỉ có số và tên, không body / placeholder / IP.
-%%   hosts_seen: traffic KHÔNG giải mã cho Traces (GET /api/activity, chỉ đọc) và Endpoint › Đã gặp (proxy ghi theo lô 5 giây), giữ PROXY_HOSTS_SEEN_KEEP dòng mới nhất
-%%   (5000); không header / body / query. Admin xoá được bảng này (thao tác ghi duy nhất của Admin vào traces.db).
+%%   hosts_seen: traffic KHÔNG giải mã cho Endpoint › Đã gặp (không vào Traces) (proxy ghi theo lô 5 giây), giữ PROXY_HOSTS_SEEN_KEEP dòng mới nhất
+%%   (5000); không header / body / query. http_seen: từng request HTTP thường (chỉ khi PROXY_HOSTS_SEEN_DETAIL=1, thay cho
+%%   dòng gộp http), cùng giới hạn. Admin xoá được hai bảng này (thao tác ghi duy nhất của Admin vào traces.db).
 %%   Không có khoá ngoại tới traces (trace cũ bị cắt nhưng số liệu vẫn giữ).
 erDiagram
     POLICY_VERSIONS ||--o| POLICY_STATE : "active_version"
     POLICY_VERSIONS ||--o{ POLICY_EVENTS : "version"
-    POLICY_VERSIONS ||--o{ POLICY_TAGS : "version"
     ENDPOINT_CONFIG ||--o{ ENDPOINT_REVISIONS : "revision"
     POLICY_VERSIONS {
         int version PK
@@ -42,13 +42,6 @@ erDiagram
         text at
         text action "create (sửa rule), activate"
         int version FK
-        text author
-        text note
-    }
-    POLICY_TAGS {
-        int tag PK "vN"
-        int version FK "bản sửa rule được chụp"
-        text created_at
         text author
         text note
     }
@@ -117,13 +110,14 @@ erDiagram
         text services "service đã tìm thấy: dictionary, regex, names, ner, ocr, vlm"
         text client_app "ứng dụng theo User-Agent (claude-code, codex, browser...)"
         text client_addr "IP máy gửi (chỉ admin thấy)"
+        text capture "forward (HTTP(S) proxy) / reverse (base URL); rỗng = trace cũ, là forward"
         text detail "JSON request đã che, response, spans, findings, policy"
     }
     METRICS {
         text hour PK "đầu giờ UTC"
         int policy_version PK
         text endpoint PK
-        text result PK "passed, filtered, blocked, failed"
+        text result PK "passed, filtered, blocked, error, cancelled"
         text blocked_by PK
         text client_app PK
         text model PK
@@ -149,4 +143,14 @@ erDiagram
         int count
         text first_seen
         text last_seen
+    }
+    HTTP_SEEN {
+        int id PK "tự tăng"
+        text ts
+        text host
+        int port
+        text method
+        text path "{id}, không query"
+        text client_addr "IP máy (chỉ admin xem)"
+        text client_app "theo User-Agent"
     }

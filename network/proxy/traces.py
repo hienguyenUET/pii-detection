@@ -58,12 +58,17 @@ TOP_GROUPS = 8  # biểu đồ token theo nhóm: còn lại gộp vào "khác"
 SESSION_GAP = timedelta(minutes=30)
 MAX_SESSIONS = 200
 EXPORT_MAX = 200
-VERSION = 6  # PRAGMA user_version: tăng khi thêm cột (ADDED_COLUMNS) hoặc cột tính từ detail đổi cách tính
+VERSION = 8  # PRAGMA user_version: tăng khi thêm cột (ADDED_COLUMNS) hoặc cột tính từ detail đổi cách tính
+# 8: kết quả failed tách thành error (lỗi upstream) và cancelled (client huỷ); migrate() tách dòng metrics cũ.
 TOKEN_KEYS = ("input", "output", "cache_read", "cache_write")
 HOSTS_KEEP = int(os.environ.get("PROXY_HOSTS_SEEN_KEEP", "5000"))
 HOST_KINDS = ("tunnel", "http", "refused")
 HOSTS_FLUSH_EVERY = 5.0
 HOSTS_MAX_PENDING = 2000  # số dòng khác nhau giữ trong RAM giữa hai lần ghi
+# PROXY_HOSTS_SEEN_DETAIL=1: request HTTP thường tới host chưa khai báo được ghi từng request (bảng http_seen) thay vì
+# gộp vào hosts_seen (docs/design/2026-12-12-trace-filters-capture.md mục 4.2). Tắt mặc định. Tunnel luôn gộp.
+HOSTS_DETAIL = os.environ.get("PROXY_HOSTS_SEEN_DETAIL", "").strip() == "1"
+CAPTURES = ("forward", "reverse")  # cách request tới proxy: HTTP(S) proxy (forward) hoặc base URL (reverse)
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS traces (
     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -79,6 +84,7 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS traces (
     services    TEXT NOT NULL DEFAULT '',   -- ,dictionary,ner,ocr, các service đã tìm thấy dữ liệu
     client_app  TEXT NOT NULL DEFAULT '',   -- ứng dụng gửi (claude-code, codex, browser...), đoán từ User-Agent
     client_addr TEXT NOT NULL DEFAULT '',   -- IP của máy gửi (chỉ admin xem)
+    capture     TEXT NOT NULL DEFAULT '',   -- forward / reverse ('' = trace trước VERSION 7, là forward)
     masked      INTEGER NOT NULL DEFAULT 0, -- số giá trị đã che
     allowed     INTEGER NOT NULL DEFAULT 0, -- số giá trị phát hiện nhưng policy cho gửi nguyên văn
     blocked     TEXT NOT NULL DEFAULT '',   -- ,NHÃN, các nhãn làm request bị chặn
@@ -95,19 +101,22 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS traces (
 SUMMARY = ("id, ts, method, path, provider, source, username, device_id, user, department, model, conversation_id, "
            "action, status, endpoint, policy_version, blocked_by, services, client_app, client_addr, "
            "reason, duration_ms, masked, allowed, blocked, methods, labels, preview, input_tokens, output_tokens, "
-           "cache_read_tokens, cache_write_tokens")
+           "cache_read_tokens, cache_write_tokens, capture")
 ADDED_COLUMNS = {"input_tokens": "INTEGER", "output_tokens": "INTEGER", "cache_read_tokens": "INTEGER",
                  "cache_write_tokens": "INTEGER", "detections": "TEXT NOT NULL DEFAULT '{}'",
                  "conversation_id": "TEXT", "endpoint": "TEXT", "policy_version": "INTEGER",
                  "blocked_by": "TEXT NOT NULL DEFAULT ''", "services": "TEXT NOT NULL DEFAULT ''",
-                 "client_app": "TEXT NOT NULL DEFAULT ''", "client_addr": "TEXT NOT NULL DEFAULT ''"}
+                 "client_app": "TEXT NOT NULL DEFAULT ''", "client_addr": "TEXT NOT NULL DEFAULT ''",
+                 "capture": "TEXT NOT NULL DEFAULT ''"}
 TOKEN_COLUMNS = dict(zip(TOKEN_KEYS, ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")))
 
 # --- service, kết quả, độ trễ, luồng (cho Traces và Monitoring) ------------------------------------------------------
 # Service tìm thấy dữ liệu: lớp detector trên chữ của body (key: rule theo khoá JSON), hoặc OCR / VLM với chữ đọc từ ảnh.
 SERVICES = ("dictionary", "regex", "names", "ner", "key", "ocr", "vlm")
-# passed: gửi đi, không che gì; filtered: đã che rồi gửi; blocked: không gửi; failed: client huỷ / lỗi upstream.
-RESULTS = ("passed", "filtered", "blocked", "failed")
+# passed: gửi đi, không che gì; filtered: đã che rồi gửi; blocked: không gửi; error: lỗi upstream; cancelled: client
+# huỷ. Bản trước gộp hai loại cuối thành failed: link cũ result=failed vẫn lọc được (RESULT_SQL), metrics cũ được tách.
+RESULTS = ("passed", "filtered", "blocked", "error", "cancelled")
+FAILED_RESULTS = ("error", "cancelled")
 BLOCKED_BY = ("endpoint", "label", "keyword", "key", "image", "file", "format", "policy_error", "detection_error",
               "ner_error", "vision_error", "inspector_error", "proxy_error")  # như inspection.BLOCKED_BY (module này không import nó)
 # Các bước đo độ trễ: tổng, inspector, các span của inspector, lớp detector, ảnh, provider.
@@ -124,7 +133,7 @@ METRICS_SCHEMA = """CREATE TABLE IF NOT EXISTS metrics (
     hour        TEXT NOT NULL,              -- đầu giờ UTC, ISO 8601
     policy_version INTEGER NOT NULL,        -- 0: không rõ (chặn trước khi đọc policy)
     endpoint    TEXT NOT NULL,              -- '' = không khớp dòng nào
-    result      TEXT NOT NULL,              -- passed / filtered / blocked / failed
+    result      TEXT NOT NULL,              -- passed / filtered / blocked / error / cancelled
     blocked_by  TEXT NOT NULL,
     client_app  TEXT NOT NULL,
     model       TEXT NOT NULL,
@@ -156,6 +165,17 @@ HOSTS_SCHEMA = """CREATE TABLE IF NOT EXISTS hosts_seen (
     last_seen   TEXT NOT NULL,
     PRIMARY KEY (kind, host, port, method, path, client_addr, client_app)
 )"""
+HTTP_SEEN_KEYS = ("ts", "host", "port", "method", "path", "client_addr", "client_app")
+HTTP_SEEN_SCHEMA = """CREATE TABLE IF NOT EXISTS http_seen (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT NOT NULL,              -- lúc proxy thấy request
+    host        TEXT NOT NULL,
+    port        INTEGER NOT NULL,
+    method      TEXT NOT NULL,
+    path        TEXT NOT NULL,              -- đã chuẩn hoá ({id}), không có query
+    client_addr TEXT NOT NULL DEFAULT '',   -- IP của máy gửi (chỉ admin xem)
+    client_app  TEXT NOT NULL DEFAULT ''
+)"""  # một dòng một request HTTP thường (chỉ khi PROXY_HOSTS_SEEN_DETAIL=1); không header / body / query
 
 
 def layer_of(finding: dict) -> str:
@@ -191,8 +211,10 @@ def services_of(findings) -> set:
 def result_of(action: str | None, masked: int) -> str:
     if action == "rejected":
         return "blocked"
-    if action in ("cancelled", "upstream_error"):
-        return "failed"
+    if action == "cancelled":
+        return "cancelled"
+    if action == "upstream_error":
+        return "error"
     return "filtered" if masked else "passed"
 
 
@@ -235,7 +257,8 @@ def steps_of(spans, total: float | None, action: str | None) -> dict[str, float]
             parent = name
             if name in STEPS:
                 out[name] = out.get(name, 0) + ms_
-            inspect_end = max(inspect_end or 0, (span.get("start_ms") or 0) + ms_)
+            if name != "upstream":
+                inspect_end = max(inspect_end or 0, (span.get("start_ms") or 0) + ms_)
         elif depth == 2 and parent in ("mask", "images"):
             key = name
             if parent == "images" and name in ("dictionary", "regex", "names"):
@@ -244,7 +267,7 @@ def steps_of(spans, total: float | None, action: str | None) -> dict[str, float]
                 out[key] = out.get(key, 0) + ms_
     if inspect_end is not None:
         out["inspect"] = inspect_end
-        if action in ("forwarded", "dry_run", "upstream_error") and total is not None:
+        if action in ("forwarded", "dry_run", "upstream_error") and total is not None and "upstream" not in out:
             out["upstream"] = max(total - inspect_end, 0)
     return out
 
@@ -301,7 +324,7 @@ def flow_of(row: dict, detail: dict) -> dict:
     if action in ("forwarded", "dry_run", "upstream_error", "cancelled"):
         nodes["provider"].update(state="error" if action != "forwarded" and action != "dry_run" else "ok",
                                  ms=steps.get("upstream"), status=row.get("status"))
-    nodes["result"].update(state="error" if result in ("blocked", "failed") else "ok", result=result,
+    nodes["result"].update(state="error" if result in ("blocked", *FAILED_RESULTS) else "ok", result=result,
                            status=row.get("status"))
     by = row.get("blocked_by") or ""
     at = None
@@ -374,6 +397,12 @@ def metric_of(row: dict, detail: dict) -> tuple[tuple, dict, dict]:
             "labels": dict(labels), "rules": dict(rules), "latency": latency, "edges": dict(edges),
             "nodes": dict(ran), "models": {k: dict(v) for k, v in models.items()}, "ner": dict(ner),
             "vision": dict(vision), "images": {k: v for k, v in images.items() if v}}
+    # Chỉ tính phản hồi từ upstream, không lẫn 403 do proxy chặn hay 502 do lỗi kết nối.
+    status = row.get("status")
+    if row.get("action") == "forwarded" and isinstance(status, int) and 100 <= status < 600:
+        data["http"] = {f"{status // 100}xx": 1}
+    if result in FAILED_RESULTS:
+        data["failures"] = {row["action"]: 1}
     return key, sums, data
 
 
@@ -416,6 +445,7 @@ def connect(path: Path) -> sqlite3.Connection:
     con.execute(SCHEMA)
     con.execute(METRICS_SCHEMA)
     con.execute(HOSTS_SCHEMA)
+    con.execute(HTTP_SEEN_SCHEMA)
     migrate(con)
     return con
 
@@ -453,11 +483,32 @@ def migrate(con: sqlite3.Connection) -> None:
                             (*values.values(), row["seq"]))
                 if fill_metrics:  # lần đầu có bảng metrics: cộng các trace đang giữ để Monitoring không trống
                     add_metric(con, *metric_of({**dict(row), **values}, detail))
+            split_failed_metrics(con)
             con.execute(f"PRAGMA user_version = {VERSION}")
         con.commit()
     except BaseException:
         con.rollback()
         raise
+
+
+def split_failed_metrics(con: sqlite3.Connection) -> None:
+    """Dòng metrics cũ có result failed (gộp lỗi upstream + client huỷ) -> error / cancelled theo data.failures.
+    Dòng có cả hai loại: số request chia theo failures; cột cộng dồn khác và data chi tiết giữ ở phần nhiều hơn."""
+    for row in con.execute("SELECT rowid, * FROM metrics WHERE result = 'failed'").fetchall():
+        data = json.loads(row["data"] or "{}")
+        failures = data.get("failures") or {}
+        cancelled = min(int(failures.get("cancelled") or 0), row["requests"])
+        error = row["requests"] - cancelled  # upstream_error và phần không rõ
+        main, other = ("cancelled", "error") if cancelled > error else ("error", "cancelled")
+        other_count = error if other == "error" else cancelled
+        if other_count:
+            failures.pop("upstream_error" if other == "error" else "cancelled", None)
+            con.execute("UPDATE metrics SET requests = requests - ?, data = ? WHERE rowid = ?",
+                        (other_count, json.dumps(data), row["rowid"]))
+            key = tuple(other if k == "result" else row[k] for k in METRIC_KEYS)
+            add_metric(con, key, {**dict.fromkeys(METRIC_SUMS, 0), "requests": other_count},
+                       {"failures": {"upstream_error" if other == "error" else "cancelled": other_count}})
+        con.execute("UPDATE metrics SET result = ? WHERE rowid = ?", (main, row["rowid"]))
 
 
 class NoTraces(Exception):
@@ -640,6 +691,7 @@ def record(trace: dict, path: Path | None = None) -> None:
         "services": tagged(services_of(findings)),
         "client_app": str(entry.get("client_app") or "")[:40],
         "client_addr": str(entry.get("client_addr") or "")[:64],
+        "capture": entry.get("capture") if entry.get("capture") in CAPTURES else "",
         "id": entry["request_id"],
         "duration_ms": trace["duration_ms"],
         "masked": sum(f["count"] for f in findings if f["action"] == "masked"),
@@ -667,14 +719,20 @@ def record(trace: dict, path: Path | None = None) -> None:
 
 
 # --- traffic không giải mã (Traces › Traffic) ----------------------------------------------------------------------
-def record_hosts(rows: list[dict], path: Path | None = None) -> None:
-    """Cộng các dòng đã gom (HostRecorder) vào hosts_seen rồi bỏ dòng cũ nhất quá HOSTS_KEEP."""
-    if KEEP <= 0 or HOSTS_KEEP <= 0 or not rows:
+def record_hosts(rows: list[dict], path: Path | None = None, events: list[dict] = ()) -> None:
+    """Cộng các dòng đã gom (HostRecorder) vào hosts_seen, thêm từng request HTTP thường (events, chỉ khi
+    PROXY_HOSTS_SEEN_DETAIL=1) vào http_seen, rồi bỏ dòng cũ nhất quá HOSTS_KEEP ở mỗi bảng."""
+    if KEEP <= 0 or HOSTS_KEEP <= 0 or not (rows or events):
         return
     keys = ", ".join(HOSTS_KEYS)
     with closing(connect(path or TRACE_DB)) as con:
         con.execute("BEGIN IMMEDIATE")
         try:
+            con.executemany(f"INSERT INTO http_seen ({', '.join(HTTP_SEEN_KEYS)}) "
+                            f"VALUES ({', '.join('?' * len(HTTP_SEEN_KEYS))})",
+                            [tuple(event[k] for k in HTTP_SEEN_KEYS) for event in events])
+            if events:
+                con.execute("DELETE FROM http_seen WHERE id <= (SELECT MAX(id) FROM http_seen) - ?", (HOSTS_KEEP,))
             for row in rows:
                 con.execute(f"INSERT INTO hosts_seen ({keys}, count, first_seen, last_seen) "
                             f"VALUES ({', '.join('?' * (len(HOSTS_KEYS) + 3))}) "
@@ -693,9 +751,11 @@ class HostRecorder:
     """Gom traffic không giải mã trong RAM, ghi theo lô mỗi `every` giây ở luồng riêng. Lỗi khi ghi chỉ in cảnh báo,
     không làm hỏng kết nối. add() không bao giờ ném lỗi."""
 
-    def __init__(self, path: Path | None = None, every: float = HOSTS_FLUSH_EVERY):
+    def __init__(self, path: Path | None = None, every: float = HOSTS_FLUSH_EVERY, detail: bool | None = None):
         self.path, self.every = path, every
+        self.detail = HOSTS_DETAIL if detail is None else detail  # True: HTTP thường ghi từng request (http_seen)
         self._pending: dict[tuple, dict] = {}
+        self._events: list[dict] = []
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
@@ -708,6 +768,11 @@ class HostRecorder:
             key = (kind, str(host).lower().rstrip(".")[:253], int(port or 0), str(method or "").upper()[:16],
                    str(path or "")[:300], str(client_addr or "")[:64], str(client_app or "")[:40])
             at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            if kind == "http" and self.detail:
+                with self._lock:
+                    if len(self._events) < HOSTS_MAX_PENDING:
+                        self._events.append({"ts": at, **dict(zip(HOSTS_KEYS[1:], key[1:]))})
+                return
             with self._lock:
                 row = self._pending.get(key)
                 if row is None:
@@ -722,8 +787,9 @@ class HostRecorder:
     def flush(self) -> None:
         with self._lock:
             rows, self._pending = list(self._pending.values()), {}
+            events, self._events = self._events, []
         try:
-            record_hosts(rows, self.path)
+            record_hosts(rows, self.path, events)
         except Exception as error:  # chỉ là thống kê
             print(f"[proxy] không ghi được host đã gặp: {type(error).__name__}: {error}", flush=True)
 
@@ -742,30 +808,33 @@ class HostRecorder:
         self.flush()
 
 
+# hosts_seen cộng với http_seen đã gộp (cùng khoá), để Endpoint › Đã gặp vẫn là danh sách gộp khi ghi từng request.
+SEEN_UNION = ("SELECT kind, host, port, method, path, client_addr, client_app, count, first_seen, last_seen "
+              "FROM hosts_seen UNION ALL SELECT 'http', host, port, method, path, client_addr, client_app, COUNT(*), "
+              "MIN(ts), MAX(ts) FROM http_seen GROUP BY host, port, method, path, client_addr, client_app")
+
+
 def hosts(path: Path | None = None, full: bool = True) -> list[dict]:
-    """Traffic không giải mã cho Traces › Traffic, mới nhất trước. full=False (viewer): bỏ IP, gộp các máy lại."""
+    """Traffic không giải mã cho Endpoint › Đã gặp, mới nhất trước. full=False (viewer): bỏ IP, gộp các máy lại."""
+    group = "kind, host, port, method, path" + (", client_addr" if full else "") + ", client_app"
     with closing(reader(path or TRACE_DB)) as con:
-        if full:
-            rows = con.execute("SELECT * FROM hosts_seen ORDER BY last_seen DESC, host LIMIT ?", (HOSTS_KEEP,))
-        else:
-            rows = con.execute("SELECT kind, host, port, method, path, client_app, SUM(count) AS count, "
-                               "MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen FROM hosts_seen "
-                               "GROUP BY kind, host, port, method, path, client_app "
-                               "ORDER BY last_seen DESC, host LIMIT ?", (HOSTS_KEEP,))
+        rows = con.execute(f"SELECT {group}, SUM(count) AS count, MIN(first_seen) AS first_seen, "
+                           f"MAX(last_seen) AS last_seen FROM ({SEEN_UNION}) GROUP BY {group} "
+                           "ORDER BY last_seen DESC, host LIMIT ?", (HOSTS_KEEP,))
         return [dict(row) for row in rows]
 
 
 def clear_hosts(path: Path | None = None) -> int:
-    """Xoá hosts_seen (nút Xoá danh sách của Traces › Traffic, chỉ admin). Thao tác ghi duy nhất của Admin UI vào traces.db:
-    không tạo file, không nâng cấp, không đụng bảng khác."""
+    """Xoá hosts_seen và http_seen (nút Xoá lịch sử của Endpoint › Đã gặp, chỉ admin). Thao tác ghi duy nhất của Admin UI
+    vào traces.db: không tạo file, không nâng cấp, không đụng bảng khác."""
     path = path or TRACE_DB
     if not path.is_file():
         return 0
     with closing(sqlite3.connect(f"file:{path.resolve()}?mode=rw", uri=True, timeout=5)) as con:
-        if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hosts_seen'").fetchone() is None:
-            return 0
+        tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type = 'table' "
+                                                "AND name IN ('hosts_seen', 'http_seen')")}
         with con:
-            return con.execute("DELETE FROM hosts_seen").rowcount
+            return sum(con.execute(f"DELETE FROM {table}").rowcount for table in sorted(tables))
 
 
 def summary(row: sqlite3.Row) -> dict:
@@ -827,16 +896,11 @@ def filters(params: dict, now: datetime, full: bool = True) -> tuple[list[str], 
         where.append("services LIKE ?")
         args.append(f"%,{value},%")
     if value := params.get("version"):
-        where.append("policy_version = ?")
+        where.append("COALESCE(policy_version, 0) = ?")
         args.append(int(value))
     result = params.get("result")
-    if result == "blocked":
-        where.append("action = 'rejected'")
-    elif result == "failed":
-        where.append("action IN ('cancelled', 'upstream_error')")
-    elif result in ("filtered", "passed"):
-        where.append("action NOT IN ('rejected', 'cancelled', 'upstream_error') AND masked " +
-                     ("> 0" if result == "filtered" else "= 0"))
+    if result in RESULT_SQL:  # RESULT_SQL khai báo sau, dùng lúc gọi
+        where.append(RESULT_SQL[result])
     elif result:
         raise ValueError("result lạ")
     outcome = params.get("outcome")
@@ -1071,14 +1135,16 @@ def sessions(params: dict, path: Path | None = None, now: datetime | None = None
 
 def get(trace_id: str, path: Path | None = None) -> dict | None:
     """Một trace đầy đủ, kèm previous_id / next_id: request trước / sau của cùng hội thoại (web) hoặc
-    cùng người gửi (laptop) tới cùng path (để so sánh hai request liên tiếp như diff của claude-tap)."""
+    cùng người gửi (ứng dụng + máy) tới cùng path (để so sánh hai request liên tiếp như diff của claude-tap)."""
     with closing(reader(path or TRACE_DB)) as con:
         row = con.execute(f"SELECT seq, {SUMMARY}, detail FROM traces WHERE id = ?", (trace_id,)).fetchone()
         if row is None:
             return None
+        # Traffic network không có username / device_id: cùng ứng dụng và cùng máy gửi thay cho người gửi.
         same = ("path IS ? AND provider IS ? AND source IS ? AND username IS ? AND device_id IS ? "
-                "AND conversation_id IS ?", (row["path"], row["provider"], row["source"], row["username"],
-                                             row["device_id"], row["conversation_id"]))
+                "AND conversation_id IS ? AND client_app IS ? AND client_addr IS ?",
+                (row["path"], row["provider"], row["source"], row["username"], row["device_id"],
+                 row["conversation_id"], row["client_app"], row["client_addr"]))
         neighbour = lambda op, order: con.execute(  # noqa: E731
             f"SELECT id FROM traces WHERE seq {op} ? AND {same[0]} ORDER BY seq {order} LIMIT 1",
             (row["seq"], *same[1])).fetchone()
@@ -1105,15 +1171,15 @@ def export(params: dict, path: Path | None = None, now: datetime | None = None) 
             "truncated": len(rows) > EXPORT_MAX, "limit": EXPORT_MAX}
 
 
-# --- hoạt động: trace và traffic không giải mã trong một danh sách (GET /api/activity) ---------------------------------
+# --- danh sách Traces: mỗi request đã xử lý một dòng (GET /api/activity) ---------------------------------------------
 # docs/design/2026-12-12-traces-monitoring-redesign.md mục 4. Chỉ đọc (reader); không gọi search() (tính analytics).
-ACTIVITY_TYPES = ("all", "decrypted", "undecrypted")  # undecrypted = tunnel / http / refused (hosts_seen)
 ACTIVITY_RANGES = {"1h": timedelta(hours=1), "24h": timedelta(days=1), "7d": timedelta(days=7),
                    "30d": timedelta(days=30), "90d": timedelta(days=90)}  # all: không giới hạn thời gian
-ACTIVITY_KINDS = ("trace", *HOST_KINDS)
+ACTIVITY_KINDS = ("trace",)  # Traces chỉ còn trace; cursor cũ của dòng gộp bị từ chối
 ACTIVITY_LIMIT = 50
 ACTIVITY_CURSOR_MAX = 4096  # ký tự của cursor (base64url); server cắt tham số ở mức này
-RESULT_SQL = {"blocked": "action = 'rejected'", "failed": "action IN ('cancelled', 'upstream_error')",
+RESULT_SQL = {"blocked": "action = 'rejected'", "error": "action = 'upstream_error'", "cancelled": "action = 'cancelled'",
+              "failed": "action IN ('cancelled', 'upstream_error')",  # link cũ (trước khi tách Lỗi / Huỷ)
               "filtered": "action NOT IN ('rejected', 'cancelled', 'upstream_error') AND masked > 0",
               "passed": "action NOT IN ('rejected', 'cancelled', 'upstream_error') AND masked = 0"}
 
@@ -1135,30 +1201,52 @@ def activity_window(params: dict, now: datetime) -> tuple[datetime | None, datet
     return since, until
 
 
-def encode_cursor(row: dict) -> str:
-    """Cursor: base64url (không đệm) của mảng JSON [ts, kind, key] của dòng cuối trang. Không chứa IP."""
-    raw = json.dumps([row["ts"], row["kind"], row["key"]], ensure_ascii=False).encode()
+ACTIVITY_SORTS = ("time", "duration", "tokens")
+ACTIVITY_LIST_MAX = 20     # số giá trị tối đa của một bộ lọc nhiều giá trị
+ACTIVITY_VALUE_MAX = 300   # ký tự tối đa của một giá trị
+STATUS_CLASSES = {"2xx": (200, 299), "3xx": (300, 399), "4xx": (400, 499), "5xx": (500, 599)}
+TOKENS_SQL = ("CASE WHEN input_tokens IS NULL AND output_tokens IS NULL THEN -1 "
+              "ELSE COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) END")
+SORT_SQL = {"duration": "COALESCE(duration_ms, -1)", "tokens": TOKENS_SQL}
+FACET_LIMIT = 50
+
+
+def encode_cursor(row: dict, sort: str = "time") -> str:
+    """Cursor: base64url (không đệm) của mảng JSON [ts, kind, key] của dòng cuối trang; khi sắp theo độ trễ / token
+    thêm [sort, giá trị] (-1 = không có). Không chứa IP."""
+    data = [row["ts"], row["kind"], row["key"]]
+    if sort != "time":
+        value = row["duration_ms"] if sort == "duration" else row["tokens"]
+        data += [sort, -1 if value is None else value]
+    raw = json.dumps(data, ensure_ascii=False).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def decode_cursor(text: str) -> tuple[str, str, str]:
-    """Ngược lại encode_cursor; sai định dạng / kiểu / thành phần -> ValueError."""
+def decode_cursor(text: str) -> tuple:
+    """Ngược lại encode_cursor: (ts, kind, key) hoặc (ts, kind, key, sort, giá trị). Sai định dạng / kiểu / thành phần
+    -> ValueError."""
     if len(text) > ACTIVITY_CURSOR_MAX or not re.fullmatch(r"[A-Za-z0-9_-]+", text):
         raise ValueError("cursor hỏng")
     try:
         data = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
     except (ValueError, RecursionError):  # gồm lỗi base64 và lỗi JSON / UTF-8
         raise ValueError("cursor hỏng") from None
-    if not (isinstance(data, list) and len(data) == 3 and all(isinstance(v, str) for v in data)):
+    if not (isinstance(data, list) and len(data) in (3, 5) and all(isinstance(v, str) for v in data[:3])):
         raise ValueError("cursor hỏng")
-    ts, kind, key = data
+    ts, kind, key = data[:3]
     if kind not in ACTIVITY_KINDS or len(key) > ACTIVITY_CURSOR_MAX:
         raise ValueError("cursor hỏng")
     try:
         stamp = instant(ts)
     except ValueError:
         raise ValueError("cursor hỏng") from None
-    return stamp.isoformat(timespec="seconds"), kind, key  # dạng lưu trong DB (giây, UTC)
+    out = (stamp.isoformat(timespec="seconds"), kind, key)  # dạng lưu trong DB (giây, UTC)
+    if len(data) == 3:
+        return out
+    sort, value = data[3:]
+    if sort not in SORT_SQL or isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        raise ValueError("cursor hỏng")
+    return (*out, sort, value)
 
 
 def split_target(value: str | None) -> tuple[str | None, str | None]:
@@ -1180,154 +1268,265 @@ def activity_tokens(row) -> int | None:
 
 
 def activity_row(row, full: bool) -> dict:
-    """Một dòng của danh sách. Viewer (full=False) không có client_addr."""
-    if row["kind"] == "trace":
-        host, path = split_target(row["host"])
-        out = {"kind": "trace", "key": row["key"], "ts": row["ts"], "host": host, "port": None,
-               "method": row["method"] or None, "path": path, "client_app": row["client_app"],
-               "result": result_of(row["action"], row["masked"] or 0), "status": row["status"],
-               "duration_ms": row["duration_ms"], "blocked_by": row["blocked_by"], "endpoint": row["endpoint"],
-               "policy_version": row["policy_version"], "tokens": activity_tokens(row)}
-        if full:  # câu hỏi cuối đã che: chỉ admin (viewer không có khoá này)
-            out["preview"] = row["preview"] or ""
-    else:
-        out = {"kind": row["kind"], "key": row["key"], "ts": row["ts"], "host": row["host"], "port": row["port"],
-               "method": row["method"] or None, "path": row["path"] or None, "client_app": row["client_app"],
-               "count": row["count"], "first_seen": row["first_seen"]}
-    if full:
+    """Một dòng của danh sách Traces. Viewer (full=False) không có client_addr và preview."""
+    host, path = split_target(row["path"])
+    out = {"kind": "trace", "key": row["key"], "ts": row["ts"], "host": host, "port": None,
+           "method": row["method"] or None, "path": path, "client_app": row["client_app"],
+           "result": result_of(row["action"], row["masked"] or 0), "status": row["status"],
+           "duration_ms": row["duration_ms"], "blocked_by": row["blocked_by"], "endpoint": row["endpoint"],
+           "policy_version": row["policy_version"], "tokens": activity_tokens(row), "model": row["model"],
+           "capture": row["capture"] or "forward"}
+    if full:  # câu hỏi cuối đã che và IP máy gửi: chỉ admin (viewer không có khoá này)
+        out["preview"] = row["preview"] or ""
         out["client_addr"] = row["client_addr"]
     return out
 
 
+def escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def listed(params: dict, key: str, allowed=None, case=None) -> list[str]:
+    """Bộ lọc nhiều giá trị (cách nhau bằng dấu phẩy, OR trong cùng trường). Quá nhiều / quá dài / ngoài danh sách
+    cho phép -> ValueError."""
+    values = [v.strip() for v in (params.get(key) or "").split(",") if v.strip()]
+    if len(values) > ACTIVITY_LIST_MAX or any(len(v) > ACTIVITY_VALUE_MAX for v in values):
+        raise ValueError(f"{key} quá dài")
+    if case is not None:
+        values = [case(v) for v in values]
+    if allowed is not None and any(v not in allowed for v in values):
+        raise ValueError(f"{key} lạ")
+    return list(dict.fromkeys(values))
+
+
+def at_least(params: dict, key: str) -> float | None:
+    """Ngưỡng ≥ (số không âm); không có -> None, sai -> ValueError."""
+    if not params.get(key):
+        return None
+    value = float(params[key])
+    if not 0 <= value < 1e12:  # NaN cũng không qua
+        raise ValueError(f"{key} ngoài khoảng")
+    return value
+
+
+def either(conditions: list[str]) -> str:
+    return conditions[0] if len(conditions) == 1 else "(" + " OR ".join(conditions) + ")"
+
+
+def trace_filters(params: dict) -> tuple[list[str], list]:
+    """Điều kiện theo kết quả, version, bước chặn, endpoint, model, status, nhãn, service, cách bắt, hội thoại, ngưỡng
+    độ trễ / token (không gồm thời gian / q / host / method / path / ứng dụng)."""
+    where, args = [], []
+    result = params.get("result") or ""
+    if result and result not in RESULT_SQL:
+        raise ValueError("result lạ")
+    if result:
+        where.append(RESULT_SQL[result])
+    if version := params.get("version"):
+        where.append("COALESCE(policy_version, 0) = ?")
+        args.append(int(version))
+    for column, values in (("blocked_by", listed(params, "blocked_by", BLOCKED_BY)),
+                           ("endpoint", listed(params, "endpoint")), ("model", listed(params, "model"))):
+        if values:
+            where.append(f"{column} IN ({', '.join('?' * len(values))})")
+            args += values
+    if statuses := listed(params, "status"):
+        conditions = []
+        for value in statuses:
+            if value.lower() in STATUS_CLASSES:
+                conditions.append("status BETWEEN ? AND ?")
+                args += STATUS_CLASSES[value.lower()]
+            elif re.fullmatch(r"[1-5][0-9]{2}", value):
+                conditions.append("status = ?")
+                args.append(int(value))
+            else:
+                raise ValueError("status lạ")
+        where.append(either(conditions))
+    for column, values in (("labels", listed(params, "label")), ("services", listed(params, "service", SERVICES))):
+        if values:
+            where.append(either([f"{column} LIKE ? ESCAPE '\\'"] * len(values)))
+            args += [f"%,{escape_like(v)},%" for v in values]
+    if captures := listed(params, "capture", CAPTURES):
+        where.append(either(["capture IN ('', 'forward')" if c == "forward" else "capture = 'reverse'"
+                             for c in captures]))
+    if conversation := (params.get("conversation") or "").strip():
+        if len(conversation) > ACTIVITY_VALUE_MAX:
+            raise ValueError("conversation quá dài")
+        where.append("conversation_id = ?")
+        args.append(conversation)
+    if (value := at_least(params, "min_ms")) is not None:
+        where.append("duration_ms >= ?")
+        args.append(value)
+    if (value := at_least(params, "min_tokens")) is not None:
+        where.append(f"{TOKENS_SQL} >= ?")
+        args.append(value)
+    return where, args
+
+
+def shared_filters(params: dict) -> dict:
+    """Host, method, path (tiền tố hoặc chính xác), ứng dụng: kiểm tra và chuẩn hoá giá trị."""
+    hosts_ = listed(params, "host", case=lambda v: v.lower().rstrip("."))
+    methods = listed(params, "method", case=str.upper)
+    if any(not re.fullmatch(r"[A-Z]{1,16}", m) for m in methods):
+        raise ValueError("method lạ")
+    paths = listed(params, "path")
+    if any(not p.startswith("/") for p in paths):
+        raise ValueError("path phải bắt đầu bằng /")
+    exact = (params.get("path_match") or "prefix") == "exact"
+    if params.get("path_match") not in (None, "", "prefix", "exact"):
+        raise ValueError("path_match lạ")
+    return {"hosts": hosts_, "methods": methods, "paths": paths, "exact": exact, "apps": listed(params, "app")}
+
+
+def shared_sql(shared: dict) -> tuple[list[str], list]:
+    """Điều kiện của host / method / path / ứng dụng trên bảng traces (cột path lưu "host/path")."""
+    where, args = [], []
+    if shared["hosts"]:
+        where.append(either(["(path = ? OR path LIKE ? ESCAPE '\\')"] * len(shared["hosts"])))
+        for host in shared["hosts"]:
+            args += [host, escape_like(host) + "/%"]
+    if shared["methods"]:
+        where.append(f"method IN ({', '.join('?' * len(shared['methods']))})")
+        args += shared["methods"]
+    if shared["paths"]:
+        column = "substr(path, instr(path, '/'))"
+        if shared["exact"]:
+            where.append(either([f"{column} = ?"] * len(shared["paths"])))
+            args += shared["paths"]
+        else:
+            where.append(either([f"{column} LIKE ? ESCAPE '\\'"] * len(shared["paths"])))
+            args += [escape_like(p) + "%" for p in shared["paths"]]
+    if shared["apps"]:
+        where.append(f"client_app IN ({', '.join('?' * len(shared['apps']))})")
+        args += shared["apps"]
+    return where, args
+
+
 def activity(params: dict, path: Path | None = None, now: datetime | None = None, full: bool = True) -> dict:
-    """Danh sách hợp nhất (mới nhất trước): trace (bảng traces) và traffic không giải mã (hosts_seen) trong một truy vấn
-    UNION ALL, sắp (ts DESC, kind DESC, key DESC), phân trang bằng cursor (đọc limit + 1 dòng).
-    Trace: ts là thời điểm bắt đầu, lọc theo ts. Dòng gộp: ts là last_seen. full=False (viewer): gộp các máy của
-    cùng một đích trước khi lọc thời gian, count là tổng còn lưu, không có client_addr ở đâu (kể cả trong cursor).
-    Tham số sai -> ValueError. Không có traces.db thì trả danh sách rỗng và không tạo file."""
+    """Danh sách Traces (mới nhất trước): mỗi request proxy đã xử lý qua inspector một dòng, như mitmweb / MLflow
+    (docs/design/2026-12-12-trace-filters-capture.md, mục "Traces chỉ còn trace"). Traffic không giải mã (hosts_seen,
+    http_seen) không nằm ở đây mà ở Endpoint › Đã gặp (hosts()). Phân trang bằng cursor (đọc limit + 1 dòng); total là
+    số trace khớp bộ lọc trong cửa sổ (không tính cursor), để UI hiện số trang.
+    full=False (viewer): không có client_addr, preview. sort=duration / tokens sắp theo độ trễ / token. content=1
+    (chỉ admin): q tìm cả trong preview và detail (bản đã che). Tham số sai -> ValueError. Không có traces.db thì trả
+    danh sách rỗng và không tạo file."""
     now = now or datetime.now(timezone.utc)
-    kind = params.get("type") or "all"
-    if kind not in ACTIVITY_TYPES:
-        raise ValueError("type lạ")
     limit = int(params.get("limit") or ACTIVITY_LIMIT)
     if not 1 <= limit <= 200:
         raise ValueError("limit ngoài 1–200")
     q = (params.get("q") or "").strip()
     if len(q) > 200:
         raise ValueError("q quá 200 ký tự")
-    result = params.get("result") or ""
-    if result and result not in RESULTS:
-        raise ValueError("result lạ")
-    blocked_by = params.get("blocked_by") or ""
-    if blocked_by and blocked_by not in BLOCKED_BY:
-        raise ValueError("blocked_by lạ")
-    version = int(params["version"]) if params.get("version") else None
-    endpoint, app = params.get("endpoint") or "", params.get("app") or ""
-    trace_only = bool(result or blocked_by or endpoint or version is not None)  # chỉ có trong trace: loại nhánh host
-    if trace_only and kind == "undecrypted":
-        raise ValueError("bộ lọc chỉ dành cho trace")
+    content = params.get("content") == "1"
+    if params.get("content") not in (None, "", "0", "1"):
+        raise ValueError("content lạ")
+    if content and not full:
+        raise ValueError("chỉ admin tìm trong nội dung")
+    sort = params.get("sort") or "time"
+    if sort not in ACTIVITY_SORTS:
+        raise ValueError("sort lạ")
+    where, args = trace_filters(params)
+    sw, sa = shared_sql(shared_filters(params))
+    where += sw
+    args += sa
     since, until = activity_window(params, now)
     after = decode_cursor(params["cursor"]) if params.get("cursor") else None
+    if after is not None and after[3:4] != (() if sort == "time" else (sort,)):
+        raise ValueError("cursor không khớp cách sắp xếp")
     window = {"from": since.isoformat() if since else None, "to": until.isoformat() if until else None}
-
-    like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" if q else ""
-    # Điều kiện của nhánh trace (cột ts, còn các cột khác là của trace).
-    tw, ta = [], []
     if since:
-        tw.append("ts >= ?")
-        ta.append(since.isoformat())
+        where.append("ts >= ?")
+        args.append(since.isoformat())
     if until:
-        tw.append("ts < ?")
-        ta.append(until.isoformat())
-    if result:
-        tw.append(RESULT_SQL[result])
-    for column, value in (("policy_version", version), ("blocked_by", blocked_by), ("endpoint", endpoint),
-                          ("client_app", app)):
-        if value not in (None, ""):
-            tw.append(f"{column} = ?")
-            ta.append(value)
+        where.append("ts < ?")
+        args.append(until.isoformat())
     if q:
-        tw.append("(id LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR client_app LIKE ? ESCAPE '\\')")
-        ta += [like] * 3
-    # Điều kiện của nhánh gộp (host, path, client_app là khoá gộp nên lọc trước khi gộp được).
-    hw, ha = [], []
-    if app:
-        hw.append("client_app = ?")
-        ha.append(app)
-    if q:
-        hw.append("(host LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR client_app LIKE ? ESCAPE '\\')")
-        ha += [like] * 3
-    parts, args = [], []
-    if kind in ("all", "decrypted"):
-        addr = "client_addr" if full else "NULL"
-        parts.append(f"SELECT ts, 'trace' AS kind, id AS key, path AS host, NULL AS port, method, NULL AS path, "
-                     f"client_app, {addr} AS client_addr, action, status, masked, duration_ms, blocked_by, endpoint, "
-                     f"policy_version, NULL AS count, NULL AS first_seen, preview, input_tokens, output_tokens "
-                     f"FROM traces{clause(tw)}")
-        args += ta
-    if kind in ("all", "undecrypted") and not trace_only:
-        if full:  # admin: từng dòng (một IP một dòng), lọc theo last_seen
-            hw_all = [*(["last_seen >= ?"] if since else []), *(["last_seen < ?"] if until else []), *hw]
-            ha_all = [*([since.isoformat()] if since else []), *([until.isoformat()] if until else []), *ha]
-            parts.append("SELECT last_seen AS ts, kind, CAST(rowid AS TEXT) AS key, host, port, method, path, "
-                         "client_app, client_addr, NULL AS action, NULL AS status, NULL AS masked, "
-                         f"NULL AS duration_ms, NULL AS blocked_by, NULL AS endpoint, NULL AS policy_version, count, "
-                         f"first_seen, NULL AS preview, NULL AS input_tokens, NULL AS output_tokens "
-                         f"FROM hosts_seen{clause(hw_all)}")
-            args += ha_all
-        else:  # viewer: gộp theo đích và ứng dụng (không IP), rồi mới lọc theo last_seen của nhóm
-            hw_outer, ha_outer = [], []
-            if since:
-                hw_outer.append("ts >= ?")
-                ha_outer.append(since.isoformat())
-            if until:
-                hw_outer.append("ts < ?")
-                ha_outer.append(until.isoformat())
-            parts.append("SELECT ts, kind, key, host, port, method, path, client_app, NULL AS client_addr, "
-                         "NULL AS action, NULL AS status, NULL AS masked, NULL AS duration_ms, NULL AS blocked_by, "
-                         "NULL AS endpoint, NULL AS policy_version, count, first_seen, NULL AS preview, "
-                         "NULL AS input_tokens, NULL AS output_tokens FROM ("
-                         "SELECT MAX(last_seen) AS ts, kind, json_array(host, port, method, path, client_app) AS key, "
-                         "host, port, method, path, client_app, SUM(count) AS count, MIN(first_seen) AS first_seen "
-                         f"FROM hosts_seen{clause(hw)} GROUP BY kind, host, port, method, path, client_app"
-                         f"){clause(hw_outer)}")
-            args += ha + ha_outer
-    sql = f"SELECT * FROM ({' UNION ALL '.join(parts)})"
-    if after is not None:  # (ts, kind, key) nhỏ hơn dòng cuối trang trước (so sánh theo bộ, cùng thứ tự với ORDER BY)
-        sql += " WHERE (ts, kind, key) < (?, ?, ?)"
-        args += list(after)
-    sql += " ORDER BY ts DESC, kind DESC, key DESC LIMIT ?"
+        columns = ("id", "path", "client_app") + (("preview", "detail") if content else ())
+        where.append(either([f"{c} LIKE ? ESCAPE '\\'" for c in columns]))
+        args += ["%" + escape_like(q) + "%"] * len(columns)
+    count_sql, count_args = f"SELECT COUNT(*) FROM traces{clause(where)}", list(args)  # total: mọi trang, không cursor
+    sortv = SORT_SQL.get(sort, "NULL")
+    sql = (f"SELECT * FROM (SELECT ts, 'trace' AS kind, id AS key, path, method, client_app, client_addr, action, "
+           f"status, masked, duration_ms, blocked_by, endpoint, policy_version, preview, input_tokens, output_tokens, "
+           f"model, capture, {sortv} AS sortv FROM traces{clause(where)})")
+    if sort == "time":
+        if after is not None:  # (ts, key) nhỏ hơn dòng cuối trang trước (cùng thứ tự với ORDER BY)
+            sql += " WHERE (ts, key) < (?, ?)"
+            args += [after[0], after[2]]
+        sql += " ORDER BY ts DESC, key DESC LIMIT ?"
+    else:
+        if after is not None:
+            sql += " WHERE (sortv, ts, key) < (?, ?, ?)"
+            args += [after[4], after[0], after[2]]
+        sql += " ORDER BY sortv DESC, ts DESC, key DESC LIMIT ?"
     try:
         con = reader(path or TRACE_DB)
     except NoTraces:  # chưa có DB: không tạo file, không có dòng nào
-        return {"rows": [], "next": None, "window": window}
+        return {"rows": [], "next": None, "window": window, "total": 0}
     with closing(con):
         found = con.execute(sql, (*args, limit + 1)).fetchall()
+        total = con.execute(count_sql, count_args).fetchone()[0]
     rows = [activity_row(row, full) for row in found[:limit]]
-    return {"rows": rows, "next": encode_cursor(rows[-1]) if len(found) > limit else None, "window": window}
+    return {"rows": rows, "next": encode_cursor(rows[-1], sort) if len(found) > limit else None, "window": window,
+            "total": total}
+
+
+def activity_facets(params: dict, path: Path | None = None, now: datetime | None = None) -> dict:
+    """Giá trị có trong trace của khoảng thời gian (range / from / to) kèm số dòng, cho menu Bộ lọc của Traces:
+    [[giá trị, số]] nhiều nhất trước, tối đa FACET_LIMIT mỗi trường. Không có IP, không có nội dung (nhãn là tên nhãn)."""
+    now = now or datetime.now(timezone.utc)
+    since, until = activity_window(params, now)
+    counters = {name: Counter() for name in ("host", "method", "path", "model", "app", "status", "label", "service",
+                                             "endpoint", "blocked_by", "version", "capture")}
+    window = {"from": since.isoformat() if since else None, "to": until.isoformat() if until else None}
+    try:
+        con = reader(path or TRACE_DB)
+    except NoTraces:
+        return {name: [] for name in counters} | {"window": window}
+
+    def add(name: str, value) -> None:
+        if value not in (None, ""):
+            counters[name][value] += 1
+
+    where = [*(["ts >= ?"] if since else []), *(["ts < ?"] if until else [])]
+    args = [*([since.isoformat()] if since else []), *([until.isoformat()] if until else [])]
+    with closing(con):
+        for row in con.execute("SELECT path, method, model, client_app, status, labels, services, endpoint, blocked_by, "
+                               f"policy_version, capture FROM traces{clause(where)}", args):
+            host, target = split_target(row["path"])
+            for name, value in (("host", host), ("method", row["method"]), ("path", target), ("model", row["model"]),
+                                ("app", row["client_app"]), ("status", row["status"]), ("endpoint", row["endpoint"]),
+                                ("blocked_by", row["blocked_by"]), ("version", row["policy_version"]),
+                                ("capture", row["capture"] or "forward")):
+                add(name, value)
+            for label in (row["labels"] or "").split(","):
+                add("label", label)
+            for service in (row["services"] or "").split(","):
+                add("service", service)
+    out = {name: [[value, n] for value, n in counter.most_common(FACET_LIMIT)] for name, counter in counters.items()}
+    return {**out, "window": window}
 
 
 # --- Monitoring: đọc bảng metrics (chỉ đọc) ---------------------------------------------------------------------------
 MONITOR_RANGES = {"24h": timedelta(days=1), "7d": timedelta(days=7), "30d": timedelta(days=30),
                   "90d": timedelta(days=90)}
-MONITOR_FILTERS = (("version", "policy_version"), ("endpoint", "endpoint"), ("app", "client_app"), ("model", "model"),
+MONITOR_FILTERS = (("endpoint", "endpoint"), ("app", "client_app"), ("model", "model"),
                    ("result", "result"), ("blocked_by", "blocked_by"))
-MAX_COMPARE = 4
 
 
 def hour_floor(stamp: datetime) -> str:
     return stamp.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
 
 
-def metric_filters(params: dict, now: datetime, skip=()) -> tuple[list[str], list, tuple]:
-    """WHERE cho bảng metrics: version, endpoint, app, model, result, blocked_by; khoảng thời gian range (24h / 7d /
+def metric_filters(params: dict, now: datetime) -> tuple[list[str], list, tuple]:
+    """WHERE cho bảng metrics: endpoint, app, model, result, blocked_by; khoảng thời gian range (24h / 7d /
     30d / 90d / all, mặc định 7d) hoặc from / to (ISO 8601 có múi giờ). Đơn vị là giờ."""
     where, args = [], []
     for key, column in MONITOR_FILTERS:
-        if key in skip or not (value := params.get(key)):
+        if not (value := params.get(key)):
             continue
         where.append(f"{column} = ?")
-        args.append(int(value) if key == "version" else value)
+        args.append(value)
     since = instant(params["from"]) if params.get("from") else None
     until = instant(params["to"]) if params.get("to") else None
     if since and until and since > until:
@@ -1380,19 +1579,23 @@ def aggregate(rows) -> dict:
     model, NER / vision. Không có chữ của body."""
     totals = dict.fromkeys(METRIC_SUMS, 0)
     results, blocked_by, apps, endpoints, models_used = Counter(), Counter(), Counter(), Counter(), Counter()
+    passed_scanned = 0
     data: dict = {}
     first = last = None
     for row in rows:
         for key in METRIC_SUMS:
             totals[key] += row[key] or 0
         results[row["result"]] += row["requests"]
-        if row["blocked_by"]:
+        if row["result"] == "blocked":
             blocked_by[row["blocked_by"]] += row["requests"]
         apps[row["client_app"] or "other"] += row["requests"]
         endpoints[row["endpoint"] or ""] += row["requests"]
         if row["model"]:
             models_used[row["model"]] += row["requests"]
-        merge_counts(data, json.loads(row["data"] or "{}"))
+        detail = json.loads(row["data"] or "{}")
+        if row["result"] == "passed":
+            passed_scanned += detail.get("latency", {}).get("mask", {}).get("n", 0)
+        merge_counts(data, detail)
         first = min(first or row["hour"], row["hour"])
         last = max(last or row["hour"], row["hour"])
     labels = []
@@ -1406,6 +1609,7 @@ def aggregate(rows) -> dict:
     latency = {step: latency_of(entry) for step, entry in (data.get("latency") or {}).items() if step in STEPS}
     return {
         "totals": totals, "first_hour": first, "last_hour": last,
+        "http": data.get("http", {}), "failures": data.get("failures", {}), "passed_scanned": passed_scanned,
         "results": {r: results.get(r, 0) for r in RESULTS}, "blocked_by": dict(blocked_by.most_common()),
         "services": {s: (data.get("services") or {}).get(s, 0) for s in SERVICES},
         "service_requests": {s: (data.get("service_requests") or {}).get(s, 0) for s in SERVICES},
@@ -1445,58 +1649,31 @@ def metric_timeline(rows, window: tuple) -> dict | None:
     return {"bucket_seconds": step, "buckets": buckets}
 
 
-def compact(version: int, rows) -> dict:
-    """Một dòng của bảng Version (Monitoring): số liệu chính của version trong khoảng đã chọn."""
-    agg = aggregate(rows)
-    total = agg["totals"]["requests"] or 1
-    return {"version": version, "requests": agg["totals"]["requests"], "first_hour": agg["first_hour"],
-            "last_hour": agg["last_hour"], "results": agg["results"],
-            "rates": {r: round(agg["results"][r] / total, 4) for r in RESULTS},
-            "masked": agg["totals"]["masked"], "services": agg["services"],
-            "latency": {step: agg["latency"].get(step) for step in ("total", "inspect", "ner", "ocr", "vlm")},
-            "tokens": {"input": agg["totals"]["input_tokens"], "output": agg["totals"]["output_tokens"]},
-            "models": agg["models"]}
-
-
 def metric_facets(con) -> dict:
-    rows = con.execute("SELECT DISTINCT policy_version, endpoint, client_app, model FROM metrics").fetchall()
-    return {"versions": sorted({r["policy_version"] for r in rows}, reverse=True),
-            "endpoints": sorted({r["endpoint"] for r in rows if r["endpoint"]}),
+    rows = con.execute("SELECT DISTINCT endpoint, client_app, model FROM metrics").fetchall()
+    return {"endpoints": sorted({r["endpoint"] for r in rows if r["endpoint"]}),
             "apps": sorted({r["client_app"] for r in rows if r["client_app"]}),
             "models": sorted({r["model"] for r in rows if r["model"]}),
             "results": list(RESULTS), "blocked_by": list(BLOCKED_BY), "services": list(SERVICES),
             "steps": list(STEPS), "ranges": [*MONITOR_RANGES, "all"], "latency_bounds": list(LATENCY_BOUNDS)}
 
 
+def result_groups(rows, column: str) -> list[dict]:
+    """Các nguồn nhiều request nhất, mỗi request chỉ thuộc một kết quả trong từng nhóm."""
+    groups = defaultdict(Counter)
+    for row in rows:
+        groups[row[column]][row["result"]] += row["requests"]
+    return [{"name": key, "requests": counts.total(), "results": dict(counts)}
+            for key, counts in sorted(groups.items(), key=lambda item: -item[1].total())[:TOP_GROUPS]]
+
+
 def monitoring(params: dict, path: Path | None = None, now: datetime | None = None) -> dict:
-    """Trang Monitoring: tổng quan (aggregate) + theo thời gian trên tập đã lọc, và bảng theo version (cùng bộ lọc trừ
-    version). Chỉ đọc."""
-    now = now or datetime.now(timezone.utc)
-    where, args, window = metric_filters(params, now)
-    all_where, all_args, _ = metric_filters(params, now, skip=("version",))
+    """Số liệu request theo thời gian và nguồn, chỉ đọc bảng metrics."""
+    where, args, window = metric_filters(params, now or datetime.now(timezone.utc))
     with closing(reader(path or TRACE_DB)) as con:
         rows = con.execute(f"SELECT * FROM metrics{clause(where)} ORDER BY hour", args).fetchall()
-        every = con.execute(f"SELECT * FROM metrics{clause(all_where)} ORDER BY hour", all_args).fetchall()
         found = metric_facets(con)
-    by_version = defaultdict(list)
-    for row in every:
-        by_version[row["policy_version"]].append(row)
     return {"overview": aggregate(rows), "timeline": metric_timeline(rows, window),
-            "versions": [compact(v, by_version[v]) for v in sorted(by_version, reverse=True)],
+            "groups": {key: result_groups(rows, column) for key, column in
+                       (("app", "client_app"), ("endpoint", "endpoint"), ("model", "model"))},
             "facets": found, "window": [w.isoformat(timespec="seconds") if w else None for w in window]}
-
-
-def compare(versions: list[int], params: dict, path: Path | None = None, now: datetime | None = None) -> dict:
-    """So sánh 2–MAX_COMPARE version (kiểu so sánh run của MLflow): số liệu đầy đủ và theo thời gian của từng version,
-    cùng bộ lọc (trừ version) và khoảng thời gian."""
-    if not 1 <= len(versions) <= MAX_COMPARE:
-        raise ValueError("chọn 1–4 version")
-    now = now or datetime.now(timezone.utc)
-    where, args, window = metric_filters(params, now, skip=("version",))
-    out = []
-    with closing(reader(path or TRACE_DB)) as con:
-        for version in versions:
-            rows = con.execute(f"SELECT * FROM metrics{clause(where + ['policy_version = ?'])} ORDER BY hour",
-                               (*args, version)).fetchall()
-            out.append({"version": version, **aggregate(rows), "timeline": metric_timeline(rows, window)})
-    return {"versions": out, "window": [w.isoformat(timespec="seconds") if w else None for w in window]}

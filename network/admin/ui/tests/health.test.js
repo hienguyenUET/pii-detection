@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cellState, position, rangeQuery, restartBlocked, span, uptimeText } from '../src/healthData.js';
+import { DAYS, cellState, dayLabel, dayWindow, position, restartBlocked, span, uptimeText } from '../src/healthData.js';
 
 test('màu ô của thanh uptime', () => {
   assert.equal(cellState({ up: 600, down: 0, disabled: 0, none: 0 }), 'up');
@@ -31,14 +31,13 @@ test('khoá nút restart', () => {
   assert.equal(restartBlocked(control, 'proxy'), null);
 });
 
-test('khoảng thời gian tuỳ chọn', () => {
-  assert.deepEqual(rangeQuery('24h'), { range: '24h' });
-  const q = rangeQuery('custom', '2026-12-01T00:00', '2026-12-02T00:00');
-  assert.equal(Date.parse(q.to) - Date.parse(q.from), 86400000);
-  assert.deepEqual(Object.keys(rangeQuery('custom', new Date(Date.now() - 3600000).toISOString().slice(0, 16), '')), ['from']);
-  assert.throws(() => rangeQuery('custom', '', ''), /bắt đầu/);
-  assert.throws(() => rangeQuery('custom', '2026-12-02T00:00', '2026-12-01T00:00'), /trước/);
-  assert.throws(() => rangeQuery('custom', '2026-01-01T00:00', '2026-12-01T00:00'), /90 ngày/);
+test('30 ngày mỗi lần, ô đầu bắt đầu lúc 0 giờ', () => {
+  const now = new Date(2026, 11, 13, 15, 30);
+  const first = dayWindow(0, now);
+  assert.equal(first.days, DAYS);
+  assert.deepEqual(new Date(first.from), new Date(2026, 10, 14));  // 30 ngày tính cả hôm nay
+  assert.deepEqual(new Date(dayWindow(1, now).from), new Date(2026, 9, 15));
+  assert.equal(dayLabel(new Date(2026, 11, 3, 23, 59)), '03/12/2026');
 });
 
 test('vị trí trên thanh', () => {

@@ -26,6 +26,7 @@ const PATHS = {
   trace: 'M5 4h14v16H5zM8 8h8M8 12h5M8 16h8',
   compare: 'M6 20V10M12 20V4M18 20v-7',
   more: 'M6 9l6 6 6-6',
+  first: 'M17 6l-6 6 6 6M7 6v12',
   prev: 'M15 6l-6 6 6 6',
   next: 'M9 6l6 6-6 6',
   up: 'M6 15l6-6 6 6',

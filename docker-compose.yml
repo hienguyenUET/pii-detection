@@ -62,11 +62,14 @@ services:
       PROXY_HOST: 0.0.0.0
       PROXY_PORT: "8080"
       PROXY_INSPECTOR_URL: http://inspector:8092
+      PROXY_REVERSE_HOST: 0.0.0.0  # trong container; cổng reverse chỉ map ra 127.0.0.1 bên dưới
     volumes:
       - ./network/logs:/app/logs
       - ./network/secrets/mitmproxy:/app/secrets/mitmproxy  # CA: tạo lần đầu, client phải tin cert này
     ports:
       - "127.0.0.1:8080:8080"  # client đặt HTTP(S) proxy = http://127.0.0.1:8080
+      - "127.0.0.1:8081:8081"  # base URL (reverse, không cần CA): ANTHROPIC_BASE_URL=http://127.0.0.1:8081
+      - "127.0.0.1:8082:8082"  # base URL: OPENAI_BASE_URL=http://127.0.0.1:8082/v1
     networks: [egress, inspect]
     depends_on:
       inspector:
