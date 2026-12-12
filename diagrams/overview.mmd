@@ -16,10 +16,13 @@ flowchart LR
         INSPECTOR["Inspector :8092 (network inspect)<br/>proxy/inspector.py: policy default, bảng endpoint,<br/>dictionary / regex, quét ảnh"]
         NER["NER :8090 (network ner)<br/>gliner2.5-multi-v1"]
         VISION["Vision :8091 (network vision)<br/>PP-OCRv6 + Qwen3.5-2B"]
+        REDIS[("Redis (network restore)<br/>bảng placeholder → chữ gốc của request,<br/>chỉ RAM, hết hạn 600 giây")]
         DB[("Postgres (network db)<br/>policy: bản sửa rule,<br/>bảng endpoint riêng (không thuộc version),<br/>endpoint_seen (dept_proxy)<br/>accounts.users (dept_admin)")]
     end
 
     PROXY <-->|"1 lần / request: body chưa che (base64)<br/>→ forward (body đã che) / block<br/>GET /v1/hosts: host được giải mã"| INSPECTOR
+    INSPECTOR -->|"dòng bật Trả lại gốc: SET bảng"| REDIS
+    REDIS -->|"GETDEL khi phản hồi về:<br/>đổi placeholder về chữ gốc"| PROXY
     INSPECTOR <-->|"chữ chưa che<br/>X-Request-Id"| NER
     INSPECTOR <-->|"ảnh chưa quét<br/>X-Request-Id"| VISION
     INSPECTOR <-->|"snapshot policy, ghi endpoint đã gặp"| DB

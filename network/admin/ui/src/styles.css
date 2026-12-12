@@ -107,7 +107,7 @@ table.grid { width: 100%; border-collapse: separate; border-spacing: 0; }
 .endpoint-grid { min-width: 1060px; }
 /* Cột cố định: đóng / mở dòng (ẩn chip parser, path dài) không làm các cột xê dịch. */
 .endpoint-grid { table-layout: fixed; }
-.endpoint-grid .ep-col-method { width: 110px; } .endpoint-grid .ep-col-action { width: 130px; } .endpoint-grid .ep-col-parser { width: 260px; }
+.endpoint-grid .ep-col-method { width: 110px; } .endpoint-grid .ep-col-action { width: 130px; } .endpoint-grid .ep-col-parser { width: 260px; } .endpoint-grid .ep-col-restore { width: 110px; }
 .endpoint-grid td { overflow-wrap: anywhere; }
 .parser-grid { min-width: 1060px; }
 .chip.parser { background: #fff; color: var(--text); border: 1px solid var(--line); padding: 0 7px; font-family: var(--mono, ui-monospace, monospace); }

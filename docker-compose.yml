@@ -2,6 +2,8 @@
 # + control (giám sát uptime, restart service theo yêu cầu của Admin UI; giữ Docker socket, không ra internet).
 # Proxy là service duy nhất ra internet và không tới được Postgres / NER / vision; inspector, NER, vision nhận dữ liệu
 # chưa che nên không ra được internet.
+# Redis (restore-redis) giữ tạm bảng placeholder -> giá trị gốc để trả lại trong phản hồi: chỉ RAM, mạng internal,
+# ACL tách quyền ghi (inspector) / đọc-xoá (proxy) (docs/design/2026-12-13-restore-placeholders.md).
 # docker compose run --rm init  (lần đầu), rồi docker compose up -d
 name: pii-network
 
@@ -16,6 +18,34 @@ services:
     network_mode: none
     volumes:
       - ./network/db/secrets:/app/db/secrets
+
+  restore-secrets:  # sinh users.acl + inspector.url + proxy.url cho Redis lần đầu (đã có thì giữ)
+    <<: *network
+    command: ["python", "proxy/restore_store.py", "secrets", "/app/secrets/restore"]
+    network_mode: none
+    volumes:
+      - ./network/secrets/restore:/app/secrets/restore
+
+  restore-redis:  # bảng trả lại giá trị gốc: chỉ RAM (không RDB / AOF), không publish cổng, không ra internet
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--aclfile", "/run/restore/users.acl",
+              "--maxmemory", "256mb", "--maxmemory-policy", "volatile-ttl"]
+    volumes:
+      - type: bind
+        source: ./network/secrets/restore/users.acl
+        target: /run/restore/users.acl
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [restore]
+    depends_on:
+      restore-secrets:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 6379"]  # user default tắt: chỉ kiểm tra cổng
+      interval: 2s
+      timeout: 3s
+      retries: 15
 
   postgres:
     image: postgres:16-alpine
@@ -63,16 +93,25 @@ services:
       PROXY_PORT: "8080"
       PROXY_INSPECTOR_URL: http://inspector:8092
       PROXY_REVERSE_HOST: 0.0.0.0  # trong container; cổng reverse chỉ map ra 127.0.0.1 bên dưới
+      PROXY_RESTORE_REDIS_URL_FILE: /run/secrets/restore.url  # quyền GETDEL / DEL trên restore:*
     volumes:
       - ./network/logs:/app/logs
       - ./network/secrets/mitmproxy:/app/secrets/mitmproxy  # CA: tạo lần đầu, client phải tin cert này
+      - type: bind
+        source: ./network/secrets/restore/proxy.url
+        target: /run/secrets/restore.url
+        read_only: true
+        bind:
+          create_host_path: false
     ports:
       - "127.0.0.1:8080:8080"  # client đặt HTTP(S) proxy = http://127.0.0.1:8080
       - "127.0.0.1:8081:8081"  # base URL (reverse, không cần CA): ANTHROPIC_BASE_URL=http://127.0.0.1:8081
       - "127.0.0.1:8082:8082"  # base URL: OPENAI_BASE_URL=http://127.0.0.1:8082/v1
-    networks: [egress, inspect]
+    networks: [egress, inspect, restore]
     depends_on:
       inspector:
+        condition: service_healthy
+      restore-redis:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2).close()"]
@@ -91,7 +130,14 @@ services:
       INSPECTOR_PORT: "8092"
       PROXY_NER_URL: http://ner:8090
       PROXY_VISION_URL: http://vision:8091
+      INSPECTOR_RESTORE_REDIS_URL_FILE: /run/secrets/restore.url  # quyền SET / DEL trên restore:*
     volumes:
+      - type: bind
+        source: ./network/secrets/restore/inspector.url
+        target: /run/secrets/restore.url
+        read_only: true
+        bind:
+          create_host_path: false
       - ./network/logs/inspector:/app/logs/inspector  # inspector.jsonl: chỉ số liệu, không body
       - ./network/data:/app/data:ro
       - ./network/proxy/policy.json:/app/proxy/policy.json:ro
@@ -103,9 +149,11 @@ services:
         read_only: true
         bind:
           create_host_path: false
-    networks: [inspect, ner, vision, db]
+    networks: [inspect, ner, vision, db, restore]
     depends_on:
       postgres:
+        condition: service_healthy
+      restore-redis:
         condition: service_healthy
       ner:
         condition: service_healthy
@@ -214,6 +262,8 @@ services:
 networks:
   egress: {}
   inspect:  # proxy <-> inspector: body chưa che
+    internal: true
+  restore:  # inspector / proxy <-> Redis: bảng placeholder -> giá trị gốc
     internal: true
   ner:
     internal: true

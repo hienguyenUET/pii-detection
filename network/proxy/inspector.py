@@ -14,8 +14,13 @@ vision, request_id được gửi kèm header X-Request-Id để log của các 
     GET  /v1/hosts     host được giải mã HTTPS theo version đang kích hoạt
     GET  /healthz      {"ready": ..., "policy": {...}, "ner": ..., "vision": ...}
 
-Biến môi trường: INSPECTOR_HOST (127.0.0.1), INSPECTOR_PORT (8092), INSPECTOR_MAX_BYTES (64 MiB), và các biến của lõi
-(PROXY_DATABASE_URL, PROXY_NER_URL, PROXY_VISION_URL, PROXY_DATA_DIR...).
+Trả lại giá trị gốc (docs/design/2026-12-13-restore-placeholders.md): dòng endpoint bật restore thì bảng placeholder
+-> chữ gốc được ghi vào kho tạm Redis (restore_store.py, INSPECTOR_RESTORE_REDIS_URL, quyền ghi), Decision chỉ mang
+khoá. Kho tắt / lỗi: request vẫn được che và gửi, chỉ không trả lại.
+
+Biến môi trường: INSPECTOR_HOST (127.0.0.1), INSPECTOR_PORT (8092), INSPECTOR_MAX_BYTES (64 MiB),
+INSPECTOR_RESTORE_REDIS_URL (hoặc _FILE; rỗng = tắt trả lại), và các biến của lõi (PROXY_DATABASE_URL, PROXY_NER_URL,
+PROXY_VISION_URL, PROXY_DATA_DIR...).
 """
 import base64
 import binascii
@@ -35,7 +40,7 @@ load_env_file(ENV_FILE)
 
 # Import sau khi nạp .env: lõi đọc biến môi trường lúc import.
 try:  # import từ test (package proxy)
-    from . import database, pipeline, request_id
+    from . import database, pipeline, request_id, restore_store
     from .images import scan as images
     from .inspection import to_wire
     from .seen import SeenRecorder
@@ -45,6 +50,7 @@ except ImportError:  # chạy trực tiếp: python proxy/inspector.py
     from images import scan as images  # noqa: E402
     import pipeline  # noqa: E402
     import request_id  # noqa: E402
+    import restore_store  # noqa: E402
     from inspection import to_wire  # noqa: E402
     from seen import SeenRecorder  # noqa: E402
     from servicelog import ServiceLog  # noqa: E402
@@ -102,8 +108,29 @@ def parse_request(data) -> dict:
 class Inspector:
     """Logic của service, tách khỏi HTTP để test."""
 
-    def __init__(self, recorder: SeenRecorder | None = None):
-        self.recorder = recorder
+    def __init__(self, recorder: SeenRecorder | None = None, store=None):
+        self.recorder, self.store = recorder, store
+
+    def save_restore(self, decision) -> None:
+        """Đưa bảng trả lại giá trị gốc vào kho tạm, Decision chỉ giữ khoá. Ghi trạng thái (không có giá trị) vào span
+        mask. Lỗi kho không chặn request: chỉ không trả lại."""
+        table, decision.restore = decision.restore, None
+        state = "on"
+        if not table:
+            state = "empty"
+        elif self.store is None:
+            state = "store_off"
+        else:
+            key = restore_store.new_key()
+            try:
+                self.store.put(key, table)
+                decision.restore_key = key
+            except restore_store.StoreError as error:
+                state = "store_error"
+                print(f"[inspector] không ghi được bảng trả lại vào kho tạm: {error}", flush=True)
+        for span in decision.trace.get("spans", ()):
+            if span["name"] == "mask":
+                span["attributes"]["restore"] = state
 
     def inspect(self, request: dict) -> dict:
         started = time.monotonic()
@@ -114,6 +141,8 @@ class Inspector:
                                         request["websocket"], request["request_id"])
         finally:
             request_id.CURRENT.reset(token)
+        if decision.restore is not None:
+            self.save_restore(decision)
         if decision.action != "ignore" and self.recorder is not None:
             ctx = decision.ctx
             self.recorder.add(ctx["host"], ctx["method"], ctx["path"], decision.endpoint, decision.rule_action,
@@ -237,7 +266,10 @@ def main() -> None:
     load_policy()
     recorder = SeenRecorder(pipeline.POLICY)
     recorder.start()
-    server = make_server(Inspector(recorder))
+    store = restore_store.from_env("INSPECTOR_RESTORE_REDIS_URL")
+    if store is not None:
+        print("[inspector] trả lại giá trị gốc: dùng kho tạm Redis", flush=True)
+    server = make_server(Inspector(recorder, store))
     LOG.write("ready", policy_version=pipeline.DETECTOR.snapshot().version)
     print(f"[inspector] sẵn sàng tại http://{HOST}:{PORT}", flush=True)
     try:

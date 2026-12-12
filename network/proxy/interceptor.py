@@ -16,6 +16,10 @@ credential của người dùng (OAuth của Claude Code, cookie của web) đi 
 - Mọi lỗi (inspector tắt / trả sai, policy, hook của addon) -> chặn. Không hỏi được danh sách host thì từ chối cả
   CONNECT, không giải mã gì.
 - Phản hồi luôn đi thẳng (stream), không bị đệm; trace chỉ giữ phần đầu / đuôi của phản hồi cho endpoint mask.
+- Trả lại giá trị gốc (docs/design/2026-12-13-restore-placeholders.md): dòng endpoint bật restore thì inspector trả
+  khoá bảng placeholder -> chữ gốc trong kho tạm Redis. Proxy lấy bảng một lần (GETDEL) khi phản hồi về, đổi
+  placeholder trên đường về (restore.py, sau Capture: trace giữ bản đã che), bỏ bảng khi phản hồi xong. Kho tắt /
+  lỗi / phản hồi nén: phản hồi đi nguyên văn (đã che).
 - Reverse proxy theo base URL (docs/design/2026-12-12-trace-filters-capture.md mục 4.1): mỗi upstream trong
   PROXY_REVERSE một cổng, client đặt vd. ANTHROPIC_BASE_URL=http://127.0.0.1:8081, không cần tin CA. Request đi qua
   đúng các hook bên dưới (gọi inspector, ghi trace với capture=reverse). Upstream không có trong bảng endpoint -> chặn
@@ -28,7 +32,9 @@ PROXY_PORT (8080), PROXY_CONFDIR (secrets/mitmproxy: CA),
 PROXY_MAX_BODY_BYTES (body request lớn nhất được quét, mặc định 32 MiB; lớn hơn -> chặn), PROXY_INSPECTOR_URL
 (http://127.0.0.1:8092), PROXY_INSPECT_TIMEOUT (300 giây), PROXY_AUDIT_LOG, PROXY_TRACE_DB, PROXY_HOSTS_SEEN_KEEP
 (5000 dòng traffic không giải mã trong traces.db), PROXY_HOSTS_SEEN_DETAIL (1 = HTTP thường tới host chưa khai báo ghi
-từng request), PROXY_REVERSE (api.anthropic.com:8081,api.openai.com:8082; rỗng = tắt), PROXY_REVERSE_HOST (127.0.0.1).
+từng request), PROXY_REVERSE (api.anthropic.com:8081,api.openai.com:8082; rỗng = tắt), PROXY_REVERSE_HOST (127.0.0.1),
+PROXY_RESTORE_REDIS_URL (hoặc _FILE: kho tạm, quyền đọc; rỗng = không trả lại), PROXY_RESTORE_MAX_BYTES (phản hồi JSON
+không stream lớn nhất được đổi, 8 MiB).
 """
 import asyncio
 import os
@@ -51,11 +57,13 @@ from mitmproxy.proxy.mode_specs import ReverseMode  # noqa: E402
 from mitmproxy.net import encoding  # noqa: E402
 
 try:  # import từ test (package proxy)
-    from . import inspection, traces
+    from . import inspection, restore, restore_store, traces
     from .inspector_client import InspectorClient, InspectorUnavailable
     from .seen import normalize_path
 except ImportError:  # chạy trực tiếp: python proxy/interceptor.py
     import inspection  # noqa: E402
+    import restore  # noqa: E402
+    import restore_store  # noqa: E402
     import traces  # noqa: E402
     from seen import normalize_path  # noqa: E402
     from inspector_client import InspectorClient, InspectorUnavailable  # noqa: E402
@@ -65,6 +73,7 @@ WATCH_EVERY = 3.0  # giây giữa hai lần xem địa chỉ nghe có xuất hi�
 PORT = int(os.environ.get("PROXY_PORT", "8080"))
 CONFDIR = Path(os.environ.get("PROXY_CONFDIR", ROOT / "secrets" / "mitmproxy"))
 MAX_BODY = int(os.environ.get("PROXY_MAX_BODY_BYTES", str(32 * 1024 * 1024)))
+RESTORE_MAX_BYTES = int(os.environ.get("PROXY_RESTORE_MAX_BYTES", str(8 * 1024 * 1024)))
 KEY = "dept"  # flow.metadata[KEY]: Decision của request
 MAX_CONNECT_APPS = 10000  # ứng dụng của CONNECT đang chờ ClientHello (theo id kết nối client)
 REVERSE_DEFAULT = "api.anthropic.com:8081,api.openai.com:8082"
@@ -119,6 +128,16 @@ class Capture:
         return data
 
 
+class Chain:
+    """Hàm stream: Capture (giữ bản đã che cho trace) rồi Restore (trả lại giá trị gốc cho client)."""
+
+    def __init__(self, capture: Capture, restorer: restore.Restore):
+        self.capture, self.restorer = capture, restorer
+
+    def __call__(self, data: bytes) -> list[bytes]:
+        return self.restorer(self.capture(data))
+
+
 def response_trace(flow: http.HTTPFlow, capture: Capture | None) -> tuple[dict, dict | None]:
     """(phản hồi cho trace, usage) từ phần đã giữ. Body nén mà bị cắt thì không giải được: bỏ body."""
     response = flow.response
@@ -164,8 +183,9 @@ def sender(flow: http.HTTPFlow) -> dict:
 
 class Interceptor:
     def __init__(self, client: InspectorClient | None = None, max_body: int = MAX_BODY,
-                 recorder: traces.HostRecorder | None = None):
+                 recorder: traces.HostRecorder | None = None, store=None):
         self.client, self.max_body, self.recorder = client or InspectorClient(), max_body, recorder
+        self.store = store  # kho tạm bảng trả lại giá trị gốc (restore_store), None = không trả lại
         self._connect_apps: dict[str, str] = {}  # id kết nối client -> ứng dụng theo User-Agent của CONNECT
 
     def note_host(self, kind: str, host: str | None, port, client, app: str = "", method: str = "",
@@ -274,6 +294,8 @@ class Interceptor:
             return
         if decision.body is not None:
             request.content = decision.body  # mã hoá lại theo content-encoding cũ, cập nhật content-length
+        if decision.restore_key:  # phản hồi không nén để đổi được placeholder
+            request.headers["accept-encoding"] = "identity"
 
     def reply_block(self, flow: http.HTTPFlow, status: int, reason: str, by: str) -> None:
         """Chặn ngay trong adapter; `by` là bước đã chặn (inspection.BLOCKED_BY)."""
@@ -290,7 +312,7 @@ class Interceptor:
         flow.response = json_response(status, decision.error_body())
 
     # --- response --------------------------------------------------------------------------------------------------
-    def responseheaders(self, flow: http.HTTPFlow) -> None:
+    async def responseheaders(self, flow: http.HTTPFlow) -> None:
         decision = flow.metadata.get(KEY)
         if decision is None or flow.metadata.get("dept_blocked"):
             flow.response.stream = True  # không đệm phản hồi
@@ -298,12 +320,81 @@ class Interceptor:
         capture = Capture(keep=decision.store_response)
         flow.metadata["dept_capture"] = capture
         flow.response.stream = capture
+        if decision.restore_key:
+            try:
+                restorer = await self.start_restore(flow, decision)
+            except Exception as error:  # không trả lại được: phản hồi đi nguyên văn (đã che)
+                print(f"[proxy] không bắt đầu trả lại giá trị gốc: {type(error).__name__}", flush=True)
+                restorer = None
+            if restorer is not None:
+                flow.response.stream = Chain(capture, restorer)
+
+    # --- trả lại giá trị gốc ---------------------------------------------------------------------------------------
+    async def start_restore(self, flow: http.HTTPFlow, decision) -> restore.Restore | None:
+        """Lấy bảng (một lần, xoá khỏi kho) và dựng hàm đổi placeholder. None = phản hồi đi nguyên văn; lý do ghi vào
+        span "restore" của trace (không có giá trị gốc)."""
+        key, decision.restore_key = decision.restore_key, None
+        span = {"name": "restore", "start": time.monotonic(), "end": None, "status": "ok", "error": None,
+                "attributes": {}, "children": []}
+        decision.trace.setdefault("spans", []).append(span)
+        flow.metadata["dept_restore_span"] = span
+        attributes = span["attributes"]
+        if self.store is None:
+            attributes["skipped"] = "store_off"
+            return None
+        try:
+            table = await asyncio.to_thread(self.store.take, key)
+        except restore_store.StoreError as error:
+            attributes["skipped"] = "store_error"
+            print(f"[proxy] không đọc được kho tạm: {error}", flush=True)
+            return None
+        if table is None:
+            attributes["skipped"] = "expired"
+            return None
+        table = restore.valid_table(table)
+        if table is None:
+            attributes["skipped"] = "invalid"
+            return None
+        response = flow.response
+        coding = response.headers.get("content-encoding", "").strip().lower()
+        if coding and coding != "identity":
+            attributes["skipped"] = "encoding"
+            return None
+        restorer = restore.Restore(table, response.headers.get("content-type", ""), RESTORE_MAX_BYTES)
+        if restorer.skipped:
+            attributes.update(restorer.summary())
+            return None
+        # Độ dài body đổi: bỏ content-length; client HTTP/1 nhận chunked (không thì phải đóng kết nối để báo hết).
+        response.headers.pop("content-length", None)
+        if flow.request.http_version.startswith("HTTP/1"):
+            response.headers["transfer-encoding"] = "chunked"
+        flow.metadata["dept_restore"] = restorer
+        return restorer
+
+    def end_restore(self, flow: http.HTTPFlow, decision) -> None:
+        """Ghi số liệu vào span "restore", bỏ bảng khỏi bộ nhớ; khoá chưa dùng (không có phản hồi) thì xoá khỏi kho."""
+        restorer = flow.metadata.pop("dept_restore", None)
+        span = flow.metadata.pop("dept_restore_span", None)
+        if span is not None:
+            span["end"] = time.monotonic()
+            if restorer is not None:
+                span["attributes"].update(restorer.summary(), ms=round(restorer.seconds * 1000, 3))
+                if restorer.error:
+                    span["status"], span["error"] = "error", restorer.error
+                restorer.mapping.table = {}
+        key, decision.restore_key = decision.restore_key, None
+        if key and self.store is not None:
+            try:
+                self.store.drop(key)
+            except restore_store.StoreError:
+                pass  # hết hạn theo PROXY_RESTORE_TTL
 
     async def response(self, flow: http.HTTPFlow) -> None:
         decision = flow.metadata.pop(KEY, None)
         if decision is None:
             return
         try:
+            await asyncio.to_thread(self.end_restore, flow, decision)
             if flow.metadata.get("dept_blocked"):
                 await asyncio.to_thread(self.record_result, decision, decision.status, None, None, None)
                 return
@@ -320,6 +411,7 @@ class Interceptor:
         decision.reason = decision.reason or (flow.error.msg if flow.error else "")
         action = "cancelled" if cancelled else ("rejected" if decision.action == "block" else "upstream_error")
         try:
+            await asyncio.to_thread(self.end_restore, flow, decision)
             await asyncio.to_thread(self.record_result, decision, 499 if cancelled else 502, None, None, action)
         except Exception as error:
             print(f"[proxy] lỗi khi ghi kết quả request: {type(error).__name__}: {error}", flush=True)
@@ -408,7 +500,10 @@ async def serve() -> None:
         except Exception as error:
             print(f"[proxy] cảnh báo: không mở được {traces.TRACE_DB}: {type(error).__name__}", flush=True)
     recorder = traces.HostRecorder().start() if traces.KEEP > 0 and traces.HOSTS_KEEP > 0 else None
-    master.addons.add(Interceptor(client, recorder=recorder))
+    store = restore_store.from_env("PROXY_RESTORE_REDIS_URL")
+    if store is not None:
+        print("[proxy] trả lại giá trị gốc: dùng kho tạm Redis", flush=True)
+    master.addons.add(Interceptor(client, recorder=recorder, store=store))
     master.options.update(termlog_verbosity="warn", http3=False,
                           mode=listen_modes(listening, PORT, reverse, reverse_host))
     urls = ", ".join(f"http://{h}:{PORT}" for h in listening)

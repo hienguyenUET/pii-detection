@@ -304,6 +304,14 @@ class MaskSession:
         self.name_rules = self.snapshot.names
         self.detection = detection or dict(DETECTION_DEFAULTS)
         self.placeholders: dict[tuple[str, str], str] = {}
+        # Trả lại giá trị gốc (docs/design/2026-12-13-restore-placeholders.md): placeholder -> chữ gốc. Chỉ trong bộ
+        # nhớ của request; inspector đưa vào kho tạm, không vào trace / log.
+        self.originals: dict[str, str] = {}
+        # exact: mỗi cách viết một placeholder ("Yamada Taro" và "山田太郎" khác nhau) để trả lại đúng chữ đã gõ.
+        self.exact = False
+        # Số đã có trong request (placeholder sẵn có, vd. trong block thinking của lượt trước): nhãn -> {số}, bỏ qua
+        # khi cấp số mới để phản hồi nhắc placeholder cũ không bị đổi nhầm.
+        self.reserved: dict[str, set[int]] = {}
         self.masked = Counter()   # nhãn -> số lần đã che
         self.allowed = Counter()  # nhãn -> số lần phát hiện nhưng policy cho phép gửi
         # Keyword có action block đã gặp (dictionary.json:<rule>): pipeline / images/scan.py chặn cả request.
@@ -372,10 +380,15 @@ class MaskSession:
             token = original
         else:
             self.masked[label] += 1
-            key = (label, canonical)
+            key = (label, original if self.exact else canonical)
             if key not in self.placeholders:
-                n = sum(1 for (lb, _) in self.placeholders if lb == label) + 1
+                used = self.reserved.get(label, set()) | {
+                    int(token[len(label) + 2:-1]) for (lb, _), token in self.placeholders.items() if lb == label}
+                n = 1
+                while n in used:
+                    n += 1
                 self.placeholders[key] = f"[{label}_{n}]"
+                self.originals[self.placeholders[key]] = original
             token = self.placeholders[key]
         finding = self._findings.setdefault((label, canonical, method, rule), {
             "label": label, "method": method, "rule": rule, "action": "allowed" if allowed else "masked",
@@ -402,6 +415,7 @@ class MaskSession:
         rồi cộng vào session chính bằng merge(); thời gian trên ảnh vào span "images" của trace, không vào span "mask"."""
         other = self.sibling()
         other.placeholders, other._full_names = self.placeholders, self._full_names
+        other.originals, other.exact, other.reserved = self.originals, self.exact, self.reserved
         other.use_ner = self.use_ner and ner
         return other
 
@@ -599,6 +613,22 @@ class MaskSession:
     @staticmethod
     def _norm(value: str) -> str:
         return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", value).lower())
+
+    RESERVED = re.compile(r"\[([A-Z][A-Z0-9_]*)_(\d{1,6})\]")
+
+    def reserve(self, obj) -> None:
+        """Ghi lại số của mọi chuỗi dạng placeholder đã có trong body (kể cả block có chữ ký không quét), để số mới
+        không trùng (docs/design/2026-12-13-restore-placeholders.md mục 3.2)."""
+        if isinstance(obj, str):
+            if "[" in obj:
+                for m in self.RESERVED.finditer(obj):
+                    self.reserved.setdefault(m.group(1), set()).add(int(m.group(2)))
+        elif isinstance(obj, list):
+            for item in obj:
+                self.reserve(item)
+        elif isinstance(obj, dict):
+            for value in obj.values():
+                self.reserve(value)
 
     def mask_fields(self, body: dict, fields, prompts=None) -> dict:
         """Che các trường top-level `fields` của body (parsers.text_fields: mọi khoá trừ cấu hình request).

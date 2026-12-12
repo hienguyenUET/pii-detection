@@ -22,6 +22,8 @@ Thiết kế: docs/design/2026-12-11-endpoint-exceptions-traces-traffic.md.
 - parsers (docs/design/2026-12-11-configurable-parsers.md): danh sách parser prompt admin khai báo; dòng host /
   sub-endpoint gán nhiều parser qua "parsers": [id...] (chỉ có tác dụng với action mask). Bảng cũ chưa có khoá
   "parsers" được upgrade() khi đọc: thêm parser có sẵn, gán cho sub-endpoint mask theo path như trước.
+- restore (docs/design/2026-12-13-restore-placeholders.md): true = trả lại giá trị gốc trong phản hồi; thiếu = tắt,
+  chỉ có tác dụng với action mask.
 """
 import copy
 import re
@@ -37,8 +39,8 @@ UNKNOWN = ("block", "pass")  # khoá cũ của host, chỉ còn kiểm tra giá 
 METHODS = ("*", "GET", "POST", "PUT", "PATCH", "DELETE")
 HOST = re.compile(r"(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 ENDPOINT_ID = re.compile(r"[A-Za-z0-9_.-]{1,60}")
-HOST_KEYS = {"host", "action", "parser", "parsers", "unknown", "note"}
-ENDPOINT_KEYS = {"id", "app", "host", "method", "path", "action", "parser", "parsers", "enabled", "note"}
+HOST_KEYS = {"host", "action", "parser", "parsers", "unknown", "note", "restore"}
+ENDPOINT_KEYS = {"id", "app", "host", "method", "path", "action", "parser", "parsers", "enabled", "note", "restore"}
 MAX_ROW_PARSERS = 10
 
 
@@ -47,6 +49,7 @@ class Host(NamedTuple):
     action: str = "pass"
     parser: str | None = None  # khoá cũ: chỉ chọn kiểu lỗi
     parsers: tuple = ()        # parsers.Parser gán cho host (dùng khi action mask)
+    restore: bool = False      # trả lại giá trị gốc trong phản hồi (chỉ có tác dụng khi action mask)
 
 
 class Endpoint(NamedTuple):
@@ -59,6 +62,7 @@ class Endpoint(NamedTuple):
     parser: str | None
     sub: bool = True  # False: hành động chung của host (endpoint cha), chỉ dùng khi không khớp sub-endpoint nào
     parsers: tuple = ()  # parsers.Parser: gộp phần prompt của mọi parser dùng được (pipeline)
+    restore: bool = False  # trả lại giá trị gốc trong phản hồi (docs/design/2026-12-13-restore-placeholders.md)
 
 
 ANY_PATH = re.compile(".*", re.S)
@@ -91,7 +95,7 @@ class Endpoints(NamedTuple):
         if parent is None or parent.action == "pass":
             return None
         return Endpoint(parent.host, "", parent.host, "*", ANY_PATH, parent.action, parent.parser, sub=False,
-                        parsers=parent.parsers)
+                        parsers=parent.parsers, restore=parent.restore)
 
 
 def _keys(where: str, data: dict, allowed: set) -> None:
@@ -119,6 +123,14 @@ def _action(where: str, action, parser) -> tuple[str, str | None]:
     if parser not in PARSERS:
         raise ValueError(f"{where}: parser chỉ nhận {', '.join(PARSERS)} (khoá cũ, có thể bỏ)")
     return action, parser
+
+
+def _restore(where: str, item: dict) -> bool:
+    """Khoá "restore": true / false, thiếu = tắt. Chỉ có tác dụng với action mask (dòng khác giữ giá trị, bỏ qua)."""
+    value = item.get("restore", False)
+    if not isinstance(value, bool):
+        raise ValueError(f"{where}.restore: phải là true / false")
+    return value and item.get("action", "pass") == "mask"
 
 
 def upgrade(data):
@@ -174,7 +186,8 @@ def parse_endpoints(data) -> Endpoints:
             raise ValueError(f"{where}.unknown: chỉ nhận {', '.join(UNKNOWN)}")
         action, parser = _action(where, item.get("action", "pass"), item.get("parser"))
         _text(f"{where}.note", item.get("note"))
-        hosts.append(Host(name, action, parser, _row_parsers(where, item.get("parsers"), known)))
+        hosts.append(Host(name, action, parser, _row_parsers(where, item.get("parsers"), known),
+                          _restore(where, item)))
     rules, ids = [], set()
     for i, item in enumerate(data["endpoints"]):
         if not isinstance(item, dict):
@@ -207,7 +220,8 @@ def parse_endpoints(data) -> Endpoints:
         _text(f"{where}.note", item.get("note"))
         if item.get("enabled", True):
             rules.append(Endpoint(endpoint_id, app, host, method, regex, action, parser,
-                                  parsers=_row_parsers(where, item.get("parsers"), known)))
+                                  parsers=_row_parsers(where, item.get("parsers"), known), restore=_restore(where, item)))
         else:
             _row_parsers(where, item.get("parsers"), known)
+            _restore(where, item)
     return Endpoints(tuple(hosts), tuple(rules), tuple(known.values()))

@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from proxy import inspection, inspector, pipeline, request_id
+from proxy import inspection, inspector, pipeline, request_id, restore_store
 from proxy.endpoints import parse_endpoints
 from proxy.images.client import VisionClient
 from proxy.inspector_client import InspectorClient, InspectorUnavailable
@@ -262,6 +262,44 @@ class WireTest(unittest.TestCase):
         back = inspection.from_wire(json.loads(json.dumps(inspection.to_wire(decision))), "r9", 50.0, True)
         self.assertEqual((back.action, back.status, back.style), ("block", 403, "openai"))
         self.assertAlmostEqual(back.trace["spans"][0]["start"], 50.001, places=4)
+
+
+class RestoreWireTest(unittest.TestCase):
+    """Bảng placeholder -> chữ gốc chỉ vào kho tạm; Decision qua HTTP chỉ mang khoá."""
+
+    def test_table_goes_to_store_not_wire(self):
+        store = restore_store.MemoryStore()
+        decision = inspection.Decision("forward", rule_action="mask", body=b"{}", record=True)
+        decision.ctx = {"request_id": "r1"}
+        decision.trace = {"spans": [{"name": "mask", "start": 1.0, "end": 2.0, "status": "ok", "attributes": {}}]}
+        decision.restore = {"[EMAIL_1]": "an@x.com"}
+        inspector.Inspector(store=store).save_restore(decision)
+        wire = json.dumps(inspection.to_wire(decision))
+        self.assertNotIn("an@x.com", wire)
+        self.assertIsNone(decision.restore)
+        self.assertEqual(store.take(decision.restore_key), {"[EMAIL_1]": "an@x.com"})
+        back = inspection.from_wire(json.loads(wire), "r1", 0.0, True)
+        self.assertEqual(back.restore_key, decision.restore_key)
+        self.assertEqual(decision.trace["spans"][0]["attributes"]["restore"], "on")
+
+    def test_store_states(self):
+        for store, state in ((None, "store_off"), (restore_store.MemoryStore(), "empty")):
+            decision = inspection.Decision("forward")
+            decision.trace = {"spans": [{"name": "mask", "attributes": {}}]}
+            decision.restore = {} if state == "empty" else {"[EMAIL_1]": "x"}
+            inspector.Inspector(store=store).save_restore(decision)
+            self.assertIsNone(decision.restore_key)
+            self.assertEqual(decision.trace["spans"][0]["attributes"]["restore"], state)
+
+    def test_bad_restore_key_blocks(self):
+        decision = inspection.Decision("forward", rule_action="pass")
+        decision.ctx = {"request_id": "r1"}
+        decision.trace = {"spans": []}
+        for key, action in (("abc", "forward"), (123, "forward"), ("0" * 32, "block")):
+            wire = inspection.to_wire(decision)
+            wire.update(restore_key=key, decision=action, status=403 if action == "block" else 200)
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                inspection.from_wire(wire, "r1", 0.0, False)
 
 
 class IsolationTest(unittest.TestCase):

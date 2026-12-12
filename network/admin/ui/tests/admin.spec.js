@@ -121,7 +121,7 @@ test('một bảng: thêm, huỷ, xoá, đóng / mở endpoint và sub-endpoint'
   await expect(rows.nth(1).locator('.method-chip')).toHaveText('ALL');
   await expect(table.getByText('Tắt', { exact: true })).toHaveCount(0);  // sub-endpoint không còn trạng thái
   await expect(rows.nth(0).locator('.method-chip.m-all')).toHaveText('ALL');
-  await expect(table.getByRole('columnheader')).toHaveText(['Endpoint', 'Method', 'Hành động', 'Parser', 'Ghi chú', 'Thao tác']);
+  await expect(table.getByRole('columnheader')).toHaveText(['Endpoint', 'Method', 'Hành động', 'Parser', 'Trả lại gốc', 'Ghi chú', 'Thao tác']);
   await action(page, 'Thao tác sub-endpoint 1', 'Sửa sub-endpoint 1');
   await expect(dialog.getByRole('combobox', { name: 'Method', exact: true })).toContainText('ALL');
   await dialog.getByRole('button', { name: 'Huỷ', exact: true }).click();
@@ -236,6 +236,56 @@ test('sub-endpoint đã tắt bị bỏ ở lần sửa tiếp theo và báo cho
   await expect(page.locator('#dirty')).toHaveCount(0);
 });
 
+test('trả lại giá trị gốc: chỉ dòng Che PII, bật / tắt ghi ngay, popup có ô chọn', async ({ page }) => {
+  await page.route('**/api/endpoints', async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const response = await route.fetch();
+    const data = await response.json();
+    data.endpoints.endpoints = [{ id: 'msg', host: 'api.example.test', method: 'POST', path: '/v1/messages', action: 'mask' },
+      { id: 'tel', host: 'api.example.test', method: 'POST', path: '/telemetry', action: 'pass', restore: true }];
+    await route.fulfill({ response, json: data });
+  });
+  const posts = await fakeWrites(page, '**/api/endpoints');
+  await login(page);
+  const rows = page.getByRole('treegrid', { name: 'Endpoint', exact: true }).locator('tbody tr');
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(1).locator('td').nth(4)).toHaveText('Không');
+  await expect(rows.nth(2).locator('td').nth(4)).toHaveText('');  // Cho qua: không có tuỳ chọn
+  await page.getByRole('button', { name: 'Thao tác sub-endpoint 1', exact: true }).click();
+  await expect(page.getByRole('menuitem', { name: 'Bật tắt trả lại giá trị gốc cho sub-endpoint /v1/messages', exact: true })).toHaveText(/Bật trả lại gốc/);
+  await page.getByRole('menuitem', { name: 'Bật tắt trả lại giá trị gốc cho sub-endpoint /v1/messages', exact: true }).click();
+  await expect(rows.nth(1).locator('td').nth(4)).toHaveText('Bật');
+  expect(posts).toHaveLength(1);
+  expect(posts[0].endpoints.endpoints[0].restore).toBe(true);
+  expect(posts[0].endpoints.endpoints[1].restore).toBeUndefined();  // dòng không phải Che PII không ghi khoá
+  await page.getByRole('button', { name: 'Thao tác sub-endpoint 2', exact: true }).click();
+  await expect(page.getByRole('menuitem', { name: /trả lại giá trị gốc/ })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await action(page, 'Thao tác sub-endpoint 1', 'Sửa sub-endpoint 1');
+  const dialog = page.getByRole('dialog');
+  const box = dialog.getByRole('checkbox', { name: 'Trả lại giá trị gốc trong phản hồi', exact: true });
+  await expect(box).toBeChecked();
+  await box.uncheck();
+  await dialog.getByRole('button', { name: 'Áp dụng', exact: true }).click();
+  await expect(rows.nth(1).locator('td').nth(4)).toHaveText('Không');
+  expect(posts[1].endpoints.endpoints[0].restore).toBeUndefined();
+  await action(page, 'Thao tác sub-endpoint 2', 'Sửa sub-endpoint 2');
+  await expect(dialog.getByRole('checkbox', { name: 'Trả lại giá trị gốc trong phản hồi', exact: true })).toHaveCount(0);
+});
+
+test('viewer thấy trạng thái trả lại gốc, không có thao tác', async ({ page }) => {
+  await page.route('**/api/endpoints', async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.endpoints.endpoints = [{ id: 'msg', host: 'api.example.test', method: 'POST', path: '/v1/messages', action: 'mask', restore: true }];
+    await route.fulfill({ response, json: data });
+  });
+  await login(page, 'viewer');
+  const table = page.getByRole('treegrid', { name: 'Endpoint', exact: true });
+  await expect(table.locator('tbody tr').nth(1).locator('td').nth(4)).toHaveText('Bật');
+  await expect(table.getByRole('button', { name: /Thao tác/ })).toHaveCount(0);
+});
+
 test('link #seen cũ mở Endpoint › Đã gặp, thêm API mở sẵn popup Chặn ở Cấu hình', async ({ page }) => {
   await page.route('**/api/seen', (route) => route.fulfill({ json: { rows: [{ host: 'api.example.test', method: 'POST', path: '/new/{id}', suggest_path: '/new/[^/]+', count: 1, blocked: 0, last_status: 200, now: { decision: 'default', endpoint: null, label: 'Cho qua (mặc định, không quét)' }, body_keys: ['messages'] }] } }));
   await page.goto('/#seen');
@@ -309,7 +359,7 @@ test('Endpoint › Đã gặp liệt kê traffic không giải mã và thêm hos
   expect(posts.map(post => post.endpoints.hosts.at(-1).host)).toEqual(['gemini.example.test']);
 });
 
-test('dropdown thao tác hỗ trợ bàn phím, đóng ngoài menu, chỉ có sửa / xoá', async ({ page }, testInfo) => {
+test('dropdown thao tác hỗ trợ bàn phím, đóng ngoài menu, chỉ có sửa / bật tắt trả lại gốc / xoá', async ({ page }, testInfo) => {
   await login(page);
   const row = page.locator('table.endpoint-grid tbody tr.ep-sub').first();
   await expect(row.getByRole('button')).toHaveCount(1);
@@ -321,7 +371,8 @@ test('dropdown thao tác hỗ trợ bàn phím, đóng ngoài menu, chỉ có s�
   await expect(menu).toBeVisible();
   await expect(trigger).toHaveAttribute('aria-expanded', 'true');
   await expect(menu.getByRole('menuitem', { name: 'Sửa sub-endpoint 1', exact: true })).toBeFocused();
-  await expect(menu.getByRole('menuitem')).toHaveCount(2);
+  await expect(menu.getByRole('menuitem')).toHaveCount(3);  // sub-endpoint Che PII có thêm Bật trả lại gốc
+  await page.keyboard.press('ArrowDown');
   await page.keyboard.press('ArrowDown');
   await expect(menu.getByRole('menuitem', { name: 'Xoá sub-endpoint 1', exact: true })).toBeFocused();
   await page.screenshot({ path: testInfo.outputPath('actions-desktop.png'), animations: 'disabled' });

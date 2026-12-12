@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, ListItemText, MenuItem, Paper, Tab, Tabs, TextField } from '@mui/material';
+import { Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, ListItemText, MenuItem, Paper, Tab, Tabs, TextField } from '@mui/material';
 import { ActionMenu, FixedButton, FilterSelect, clone, time, useAdmin } from './ui.jsx';
 import { Icon } from './icons.jsx';
 import { ACTION_LABELS, ACTION_OPTIONS, cleanDraft, groupEndpoints, linkedTo, makeId, parserUsers, toLines, withoutDisabled } from './endpointData.js';
@@ -95,6 +95,7 @@ export default function Endpoints({ active, section = 'config', onSection = () =
     value.host = value.host.trim().toLowerCase();
     delete value.parser;  // khoá cũ (một giá trị, chỉ chọn kiểu lỗi); parser prompt nằm ở `parsers`
     if (value.action !== 'mask' || !value.parsers?.length) delete value.parsers;
+    if (value.action !== 'mask' || value.restore !== true) delete value.restore;
     if (type === 'endpoints') {
       value.path = value.path.trim();
       // Dòng mới: tự sinh ID; dòng đang sửa giữ ID cũ để trace cũ vẫn khớp.
@@ -169,13 +170,25 @@ export default function Endpoints({ active, section = 'config', onSection = () =
   const parsers = table.parsers || [];
   const groups = groupEndpoints(table);
   const actionCell = action => <span className={`badge ${action}`}>{ACTION_LABELS[action] || action}</span>;
+  // Trả lại giá trị gốc (docs/design/2026-12-13-restore-placeholders.md): chỉ dòng Che PII, ghi ngay như Bật / Tắt rule.
+  const restoreCell = row => row?.action === 'mask' && (row.restore ? <span className="badge on">Bật</span> : <span className="muted small">Không</span>);
+  const restoreItem = (row, type, index, name) => row?.action === 'mask' ? [{
+    label: row.restore ? 'Tắt trả lại gốc' : 'Bật trả lại gốc', icon: 'power', 'aria-label': `Bật tắt trả lại giá trị gốc cho ${name}`,
+    onClick: () => commit(d => { if (row.restore) delete d[type][index].restore; else d[type][index].restore = true; },
+      `Đã ${row.restore ? 'tắt' : 'bật'} trả lại giá trị gốc cho ${name}.`)
+  }] : [];
+  const restoreField = () => editor.value.action === 'mask' && <div>
+    <FormControlLabel label="Trả lại giá trị gốc trong phản hồi" control={<Checkbox checked={editor.value.restore === true}
+      onChange={e => updateEditor('restore', e.target.checked)} />} />
+    <p className="muted small">Placeholder ([EMAIL_1]...) trong câu trả lời của provider được đổi lại thành chữ gốc trước khi tới người dùng. Mỗi cách viết một placeholder. Hội thoại lưu phía provider (previous_response_id) chưa được trả lại.</p>
+  </div>;
   const updated = meta.updated_by && <span className="muted small">Sửa lần cuối bởi {meta.updated_by} lúc {time(meta.updated_at)}</span>;
   return page(<>
     <Paper className="card endpoint-card" variant="outlined"><div className="card-head"><div><h3>Endpoint</h3></div>
       {isAdmin && <ActionMenu className="w-wide" disabled={saving} items={[
         { label: 'Thêm endpoint', icon: 'add', onClick: () => openEditor('hosts') }
       ]} />}</div>
-      <div className="table-scroll"><table className="grid endpoint-grid" role="treegrid" aria-label="Endpoint"><thead><tr><th>Endpoint</th><th className="ep-col-method">Method</th><th className="ep-col-action">Hành động</th><th className="ep-col-parser">Parser</th><th>Ghi chú</th>{isAdmin && <th className="endpoint-actions-col">Thao tác</th>}</tr></thead>
+      <div className="table-scroll"><table className="grid endpoint-grid" role="treegrid" aria-label="Endpoint"><thead><tr><th>Endpoint</th><th className="ep-col-method">Method</th><th className="ep-col-action">Hành động</th><th className="ep-col-parser">Parser</th><th className="ep-col-restore">Trả lại gốc</th><th>Ghi chú</th>{isAdmin && <th className="endpoint-actions-col">Thao tác</th>}</tr></thead>
         <tbody>{groups.map(({ host, index, subs }) => {
           const key = host ? host.host : '', open = !collapsed.has(key), name = host ? host.host || `endpoint ${index + 1}` : 'Host chưa khai báo';
           return [
@@ -189,10 +202,12 @@ export default function Endpoints({ active, section = 'config', onSection = () =
             <td>{host && <MethodChip method="*" />}</td>
             <td>{host && actionCell(host.action || 'pass')}</td>
             <td>{host?.action === 'mask' && parserChips(host.parsers)}</td>
+            <td>{restoreCell(host)}</td>
             <td>{host?.note || ''}</td>
             {isAdmin && <td>{host && <ActionMenu aria-label={`Thao tác endpoint ${index + 1}`} disabled={saving} items={[
               { label: 'Sửa', icon: 'edit', 'aria-label': `Sửa endpoint ${index + 1}`, onClick: () => openEditor('hosts', index) },
               { label: 'Thêm sub-endpoint', icon: 'add', 'aria-label': `Thêm sub-endpoint cho endpoint ${index + 1}`, disabled: !host.host, onClick: () => openEditor('endpoints', null, host.host) },
+              ...restoreItem(host, 'hosts', index, `endpoint ${host.host}`),
               { label: 'Xoá', icon: 'delete', className: 'danger', 'aria-label': `Xoá endpoint ${index + 1}`, onClick: () => {
                 if (!confirm(subs.length ? `Xoá endpoint ${host.host} và ${subs.length} sub-endpoint?` : `Xoá endpoint ${host.host}?`)) return;
                 const gone = new Set(subs.map(([, j]) => j));
@@ -208,16 +223,18 @@ export default function Endpoints({ active, section = 'config', onSection = () =
             <td><MethodChip method={rule.method} /></td>
             <td>{actionCell(rule.action)}</td>
             <td>{rule.action === 'mask' && parserChips(rule.parsers)}</td>
+            <td>{restoreCell(rule)}</td>
             <td>{rule.note || ''}</td>
             {isAdmin && <td><ActionMenu aria-label={`Thao tác sub-endpoint ${j + 1}`} disabled={saving} items={[
               { label: 'Sửa', icon: 'edit', 'aria-label': `Sửa sub-endpoint ${j + 1}`, onClick: () => openEditor('endpoints', j) },
+              ...restoreItem(rule, 'endpoints', j, `sub-endpoint ${rule.path || j + 1}`),
               { label: 'Xoá', icon: 'delete', className: 'danger', 'aria-label': `Xoá sub-endpoint ${j + 1}`, onClick: () => {
                 if (confirm(`Xoá sub-endpoint ${rule.path || j + 1}?`)) commit(d => { d.endpoints.splice(j, 1); }, `Đã xoá sub-endpoint ${rule.path || j + 1}.`);
               } }
             ]} /></td>}
           </tr>)
         ];
-        })}{!table.hosts.length && !table.endpoints.length && <tr><td colSpan={isAdmin ? 6 : 5} className="muted">Chưa có endpoint. Proxy không giải mã host nào, mọi traffic đi tunnel.</td></tr>}</tbody></table></div>
+        })}{!table.hosts.length && !table.endpoints.length && <tr><td colSpan={isAdmin ? 7 : 6} className="muted">Chưa có endpoint. Proxy không giải mã host nào, mọi traffic đi tunnel.</td></tr>}</tbody></table></div>
 </Paper>
     <Paper className="card endpoint-card" variant="outlined"><div className="card-head"><div><h3>Parser</h3>
       <p className="muted small">Chỉ ra phần người dùng gõ trong body JSON để NER / OCR chỉ chạy trên đó. Dòng Che PII gán nhiều parser thì gộp phần prompt của mọi parser dùng được; không parser nào dùng được thì NER / OCR trên mọi phần. Dictionary, keyword, regex, rule tên luôn quét mọi chuỗi.</p></div>
@@ -293,6 +310,7 @@ export default function Endpoints({ active, section = 'config', onSection = () =
                 <Checkbox size="small" checked={(editor.value.parsers || []).includes(p.id)} /><ListItemText primary={p.name || p.id} secondary={p.id} />
               </MenuItem>)}
             </TextField>}
+            {restoreField()}
             {field('note', 'Ghi chú')}
           </> : <>
             {field('path', 'Path', { required: true, autoFocus: true, placeholder: '/v1/messages' })}
@@ -308,6 +326,7 @@ export default function Endpoints({ active, section = 'config', onSection = () =
                 <Checkbox size="small" checked={(editor.value.parsers || []).includes(p.id)} /><ListItemText primary={p.name || p.id} secondary={p.id} />
               </MenuItem>)}
             </TextField>}
+            {restoreField()}
             {field('note', 'Ghi chú')}
           </>}
         </DialogContent>

@@ -40,6 +40,7 @@ export function cleanDraft(draft) {
   const row = (obj) => {
     const out = strip(obj);
     if (out.action !== 'mask' || !out.parsers?.length) delete out.parsers;
+    if (out.action !== 'mask' || out.restore !== true) delete out.restore;  // trả lại giá trị gốc: chỉ Che PII
     return out;
   };
   const parser = ({ requires, skip_prefixes, ...rest }) => strip({ ...rest,

@@ -16,6 +16,7 @@ khi quét thì trace lưu bản che hết mọi nhãn; endpoint "pass" không l�
 """
 import json
 import os
+import re
 import time
 import uuid
 from collections import Counter
@@ -283,6 +284,9 @@ class Inspection:
             return self.key_block(body, fields, blocked_keys)
         try:
             sess = DETECTOR.session(policy.get("allow_labels", []), self.detection, snapshot=self.snapshot)
+            if rule.restore:  # mỗi cách viết một placeholder, không trùng số placeholder đã có trong body
+                sess.exact = True
+                sess.reserve(body)
             prepared = time.monotonic()
             original, body = body, sess.mask_fields(body, fields, self.prompts)
         except NerUnavailable as error:
@@ -358,9 +362,26 @@ class Inspection:
                               "vision_error" if vision_failed else "file")
         d.ctx.update(unscanned_files=files, prompt_preview=last_user_text(body))
         mask_span["attributes"]["unscanned_files"] = files
+        if rule.restore:
+            # Request dùng hội thoại lưu phía server: số trong lịch sử bên đó không phải số của request này, không trả
+            # lại (tạm thời, backlog). Bảng chỉ có placeholder -> chữ gốc, inspector đưa vào kho tạm.
+            if stateful(original, self.path):
+                mask_span["attributes"]["restore"] = "stateful"
+            else:
+                d.restore = dict(sess.originals)
+                mask_span["attributes"].update(restore="on", restore_placeholders=len(d.restore))
         trace["body"] = body
         d.body = json.dumps(body, ensure_ascii=False).encode()
         return d
+
+
+STATEFUL_PATH = re.compile(r"/v1/(threads|assistants)(/|$)")
+
+
+def stateful(body: dict, path: str) -> bool:
+    """Request dựa vào hội thoại lưu phía provider (OpenAI Responses previous_response_id / conversation, Assistants)."""
+    return (body.get("previous_response_id") is not None or body.get("conversation") is not None
+            or bool(STATEFUL_PATH.search(path.split("?", 1)[0])))
 
 
 def inspect(host: str, method: str, path: str, headers, raw: bytes, websocket: bool = False,

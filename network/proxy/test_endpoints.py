@@ -75,6 +75,19 @@ class EndpointsTest(unittest.TestCase):
         self.assertEqual((parsed.match("web.example", "POST", "/").parser,
                           parsed.match("web.example", "POST", "/other").action), (None, "mask"))
 
+    def test_restore_only_for_mask(self):
+        parsed = parse_endpoints(config(
+            hosts=[{"host": "web.example", "action": "mask", "restore": True}, {"host": "p.example", "restore": True}],
+            endpoints=[{"id": "x", "host": "web.example", "path": "/x", "action": "mask", "restore": True},
+                       {"id": "y", "host": "web.example", "path": "/y", "action": "pass", "restore": True},
+                       {"id": "z", "host": "web.example", "path": "/z", "action": "mask"}]))
+        self.assertEqual([parsed.match("web.example", "POST", path).restore for path in ("/x", "/z", "/other")],
+                         [True, False, True])  # /other: theo host
+        self.assertFalse(parsed.match("web.example", "POST", "/y").restore)  # pass: giữ khoá, không có tác dụng
+        self.assertFalse(parsed.host("p.example").restore)
+        with self.assertRaises(ValueError):
+            parse_endpoints(config(hosts=[{"host": "a.com", "action": "mask", "restore": "yes"}]))
+
     def test_invalid_configs_are_rejected(self):
         bad = [
             config(hosts=[{"host": "bad host"}]),

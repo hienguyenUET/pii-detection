@@ -3,11 +3,13 @@ name = "pii-proxy"
 version = "0.1.0"
 description = "Proxy tầng mạng (mitmproxy) che dữ liệu nhạy cảm (Việt + Nhật) trước khi gửi lên dịch vụ AI"
 requires-python = ">=3.12"
-# mitmproxy: giải mã HTTPS của host AI được khai báo; psycopg: Postgres (kho policy, tài khoản Admin UI).
+# mitmproxy: giải mã HTTPS của host AI được khai báo; psycopg: Postgres (kho policy, tài khoản Admin UI);
+# redis: kho tạm bảng trả lại giá trị gốc (proxy/restore_store.py).
 dependencies = [
     "mitmproxy>=12.3",
     "psycopg-pool>=3.2",
     "psycopg[binary]>=3.2",
+    "redis>=5.2",
 ]
 
 [project.scripts]

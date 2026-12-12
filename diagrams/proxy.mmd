@@ -47,12 +47,17 @@ flowchart TB
     SCAN --> FILES
     IMG -->|"không"| FILES{"Còn tệp chưa quét (PDF, URL, file id,<br/>ảnh chưa kết luận, ảnh ngoài prompt)?"}
     FILES -->|"có và allow_unscanned_files ≠ true"| E403E["403"]
+    FILES -->|"không / được phép, dòng bật Trả lại gốc<br/>(không có previous_response_id / conversation)"| RSTORE["Bảng placeholder → chữ gốc<br/>(mỗi cách viết một placeholder, bỏ qua số đã có trong body)<br/>SET restore:khoá EX 600 vào Redis; Decision chỉ mang khoá"]
     end
-    FILES -->|"không / được phép"| FORWARD["Proxy gửi body đã che (mã hoá lại theo content-encoding)<br/>header + credential người dùng giữ nguyên"]
+    RSTORE --> REDIS[("Redis restore-redis (chỉ RAM, internal, ACL:<br/>inspector SET / DEL, proxy GETDEL / DEL)")]
+    RSTORE --> FORWARD
+    FILES -->|"không / được phép"| FORWARD["Proxy gửi body đã che (mã hoá lại theo content-encoding)<br/>header + credential người dùng giữ nguyên<br/>(có khoá trả lại: accept-encoding identity)"]
 
     PASS --> UP
     FORWARD --> UP["Provider"]
-    UP --> RESPONSE["Phản hồi stream thẳng về client (không đệm);<br/>endpoint mask: giữ phần đầu / đuôi cho trace + token"]
+    UP --> RESPONSE["Phản hồi stream thẳng về client (không đệm);<br/>endpoint mask: giữ phần đầu / đuôi cho trace + token<br/>(trace giữ bản đã che, trước bước trả lại)"]
+    REDIS -.->|"GETDEL khi phản hồi về"| RESTOREP["Có khoá: đổi placeholder trên đường về (restore.py):<br/>JSON đệm ≤ 8 MiB; SSE theo sự kiện, ghép placeholder<br/>bị cắt giữa hai delta, bỏ qua thinking / chữ ký.<br/>Kho tắt / lỗi / phản hồi nén: đi nguyên văn (đã che)"]
+    RESPONSE --> RESTOREP
     UP -->|"không kết nối được / client ngắt"| ERR["upstream_error 502 / cancelled 499"]
 
     E503I & E503 & E413 & E421 & E403R & E403W & E403U & E403B & E400 & E500B & E403C & E500C & E403D & E403E --> REJECT["rejected: không gửi đi"]

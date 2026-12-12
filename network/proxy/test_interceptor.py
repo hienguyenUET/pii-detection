@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from proxy import database, inspection, inspector, interceptor, pipeline, traces
+from proxy import database, inspection, inspector, interceptor, pipeline, restore_store, traces
 from proxy.images import scan as images
 from proxy.detector import Detector
 from proxy.servicelog import ServiceLog
@@ -56,6 +56,8 @@ ENDPOINTS = {
          "action": "mask"},  # không parser: quét mọi chuỗi
         {"id": "responses", "app": "test", "host": "localhost", "method": "POST", "path": "/v1/responses",
          "action": "mask"},  # bảng cũ chưa có "parsers": upgrade() gán openai_responses theo path
+        {"id": "restore", "app": "test", "host": "localhost", "method": "POST", "path": "/v1/restore(-gzip)?",
+         "action": "mask", "restore": True},  # upstream giả trả lại đúng chữ đã nhận (đã che)
     ],
 }
 SECRET = "Bearer user-oauth-token-123"
@@ -100,10 +102,34 @@ class Upstream(BaseHTTPRequestHandler):
             self.end_headers()
             self.close_connection = True
             return
+        if self.path.startswith("/v1/restore"):
+            return self.echo(raw)
         sse = b'"stream": true' in raw or b'"stream":true' in raw
         data = SSE if sse else json.dumps({"ok": True, "usage": {"input_tokens": 3, "output_tokens": 2}}).encode()
         self.send_response(200)
         self.send_header("content-type", "text/event-stream" if sse else "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def echo(self, raw: bytes):
+        """Trả lại nguyên chữ của messages[0].content (bản đã che proxy gửi lên): SSE cắt 3 ký tự một delta."""
+        body = json.loads(raw)
+        text = body["messages"][0]["content"]
+        if body.get("stream"):
+            events = [{"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text[i:i + 3]}}
+                      for i in range(0, len(text), 3)] + [{"type": "content_block_stop", "index": 0}]
+            data = b"".join(f"event: {e['type']}\ndata: {json.dumps(e, ensure_ascii=False)}\n\n".encode()
+                            for e in events)
+            content_type = "text/event-stream"
+        else:
+            data = json.dumps({"content": [{"type": "text", "text": text}]}, ensure_ascii=False).encode()
+            content_type = "application/json"
+        self.send_response(200)
+        self.send_header("content-type", content_type)
+        if self.path.endswith("-gzip"):  # provider không chịu bỏ nén
+            data = gzip.compress(data)
+            self.send_header("content-encoding", "gzip")
         self.send_header("content-length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -161,7 +187,8 @@ class InterceptorTest(unittest.TestCase):
 
         cls.recorder = SeenRecorder(cls.policy, every=3600)
         cls.hosts = traces.HostRecorder(root / "traces.db", every=3600)
-        service = inspector.make_server(inspector.Inspector(cls.recorder), "127.0.0.1", 0)
+        cls.store = restore_store.MemoryStore()
+        service = inspector.make_server(inspector.Inspector(cls.recorder, cls.store), "127.0.0.1", 0)
         threading.Thread(target=service.serve_forever, daemon=True).start()
         resources.callback(service.server_close)
         resources.callback(service.shutdown)
@@ -178,7 +205,7 @@ class InterceptorTest(unittest.TestCase):
             from mitmproxy.tools.dump import DumpMaster
             master = DumpMaster(options.Options(listen_host="127.0.0.1", listen_port=cls.port,
                                                 confdir=str(cls.confdir)), with_termlog=False, with_dumper=False)
-            cls.addon = interceptor.Interceptor(cls.client, max_body=64 * 1024, recorder=cls.hosts)
+            cls.addon = interceptor.Interceptor(cls.client, max_body=64 * 1024, recorder=cls.hosts, store=cls.store)
             master.addons.add(cls.addon)
             # upstream giả tự ký; thêm hai listener reverse (base URL): tới localhost (khai báo) và 127.0.0.1 (không)
             master.options.update(ssl_insecure=True, http3=False, mode=[
@@ -212,6 +239,7 @@ class InterceptorTest(unittest.TestCase):
 
     def setUp(self):
         Upstream.requests.clear()
+        self.store.fail = False
 
     # --- client ---------------------------------------------------------------------------------------------------
     def connect(self, host="localhost", port=None):
@@ -242,6 +270,88 @@ class InterceptorTest(unittest.TestCase):
         mine = {m for m in dir(interceptor.Interceptor) if not m.startswith("_")}
         self.assertEqual(mine & set(hooks.all_hooks), {"http_connect", "tls_clienthello", "requestheaders", "request",
                                                        "responseheaders", "response", "error"})
+
+
+    # --- trả lại giá trị gốc (docs/design/2026-12-13-restore-placeholders.md) --------------------------------------
+    TEXT = "Khách Nguyễn Văn An (Nguyen Van An), email rs.only@example.com, gửi rs.only@example.com"
+
+    def restore_call(self, path="/v1/restore", stream=False, extra=None, text=TEXT):
+        status, raw, _ = self.call("POST", path, {"model": "x", "stream": stream, **(extra or {}),
+                                                  "messages": [{"role": "user", "content": text}]})
+        self.assertEqual(status, 200, raw)
+        method, _, headers, sent = Upstream.requests[-1]
+        return raw, headers, json.loads(sent)["messages"][0]["content"]
+
+    def assert_no_original(self):
+        """Giá trị gốc không nằm trong trace, audit, log inspector, kho tạm. File dùng chung với test khác (có test
+        gửi tên nguyên văn hợp lệ), nên tên chỉ kiểm tra trên trace của request này, email riêng thì kiểm tra cả file."""
+        time.sleep(0.2)
+        files = [self.root / "traces.db", self.root / "audit.jsonl", *(self.root / "inspector").glob("*")]
+        for path in files:
+            if path.is_file():
+                self.assertNotIn(b"rs.only@example.com", path.read_bytes(), path)
+        row = json.dumps(dict(self.traces()[-1]), ensure_ascii=False)
+        for secret in ("Nguyễn Văn An", "Nguyen Van An"):
+            self.assertNotIn(secret, row)
+        self.assertEqual(self.store.data, {})  # proxy đã lấy (GETDEL) bảng
+
+    def restore_span(self):
+        row = self.traces()[-1]
+        detail = json.loads(row["detail"])
+        return detail, {s["name"]: s for s in detail["spans"]}
+
+    def test_restore_json_returns_exact_original(self):
+        raw, headers, sent = self.restore_call()
+        self.assertEqual(headers["accept-encoding"], "identity")
+        # mỗi cách viết một placeholder, cùng chữ thì cùng placeholder
+        self.assertEqual(sent, "Khách [CUSTOMER_NAME_1] ([CUSTOMER_NAME_2]), email [EMAIL_1], gửi [EMAIL_1]")
+        self.assertEqual(json.loads(raw)["content"][0]["text"], self.TEXT)
+        row, spans = self.restore_span()
+        self.assertEqual(spans["mask"]["attributes"]["restore"], "on")
+        attributes = spans["restore"]["attributes"]
+        self.assertEqual((attributes["format"], attributes["restored"]), ("json", {"CUSTOMER_NAME": 2, "EMAIL": 2}))
+        self.assertIn("[EMAIL_1]", row["response"]["body"])  # trace giữ bản đã che
+        self.assert_no_original()
+
+    def test_restore_sse_split_placeholders(self):
+        raw, _, sent = self.restore_call(stream=True)
+        self.assertIn("[CUSTOMER_NAME_2]", sent)
+        text = "".join(json.loads(line[6:])["delta"]["text"] for line in raw.decode().splitlines()
+                       if line.startswith("data: ") and '"text_delta"' in line)
+        self.assertEqual(text, self.TEXT)
+        _, spans = self.restore_span()
+        self.assertEqual(spans["restore"]["attributes"]["format"], "sse")
+        self.assert_no_original()
+
+    def test_restore_reserves_existing_placeholder_numbers(self):
+        text = "Lượt trước có [EMAIL_1], giờ là rs.only@example.com"
+        raw, _, sent = self.restore_call(text=text)
+        self.assertEqual(sent, "Lượt trước có [EMAIL_1], giờ là [EMAIL_2]")
+        self.assertEqual(json.loads(raw)["content"][0]["text"], text)  # [EMAIL_1] cũ không có trong bảng: giữ nguyên
+        self.assertEqual(self.restore_span()[1]["restore"]["attributes"]["unknown"], 1)
+
+    def test_restore_skipped_for_compressed_response(self):
+        raw, _, _ = self.restore_call("/v1/restore-gzip")
+        self.assertIn("[EMAIL_1]", json.loads(gzip.decompress(raw))["content"][0]["text"])
+        self.assertEqual(self.restore_span()[1]["restore"]["attributes"]["skipped"], "encoding")
+        self.assert_no_original()
+
+    def test_restore_store_error_still_forwards_masked(self):
+        self.store.fail = True
+        raw, _, sent = self.restore_call()
+        self.assertNotIn("rs.only@example.com", sent)
+        self.assertIn("[EMAIL_1]", json.loads(raw)["content"][0]["text"])
+        _, spans = self.restore_span()
+        self.assertEqual(spans["mask"]["attributes"]["restore"], "store_error")
+        self.assertNotIn("restore", spans)
+
+    def test_restore_skipped_for_server_side_conversation(self):
+        raw, headers, _ = self.restore_call(extra={"previous_response_id": "resp_1"})
+        self.assertIn("[EMAIL_1]", json.loads(raw)["content"][0]["text"])
+        _, spans = self.restore_span()
+        self.assertEqual(spans["mask"]["attributes"]["restore"], "stateful")
+        self.assertNotIn("restore", spans)
+        self.assertEqual(self.store.data, {})
 
     # --- test -----------------------------------------------------------------------------------------------------
     def test_mask_endpoint_masks_body_and_keeps_user_credentials(self):

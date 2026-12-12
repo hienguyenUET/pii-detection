@@ -29,6 +29,7 @@ AUDIT_KEEP = env_int("PROXY_AUDIT_KEEP", 5)
 _AUDIT_FILES: dict = {}
 DECISIONS = ("forward", "block", "ignore")
 STYLES = ("anthropic", "openai", "plain")
+RESTORE_KEY = re.compile(r"[0-9a-f]{32}")  # khoá bảng trả lại giá trị gốc trong kho tạm (restore_store.new_key)
 # Bước đã chặn request, ghi ngay lúc quyết định (trace / Monitoring không đoán lại từ câu chữ reason).
 BLOCKED_BY = ("endpoint", "label", "keyword", "key", "image", "file", "format", "policy_error", "detection_error",
               "ner_error", "vision_error", "inspector_error", "proxy_error")
@@ -72,6 +73,11 @@ class Decision:
     record: bool = False             # có ghi audit + trace không (request có body hoặc bị chặn)
     store_response: bool = False     # trace được lưu body phản hồi (chỉ endpoint mask)
     keys: list = field(default_factory=list)  # tên khoá cấp một của body JSON (cho endpoint đã gặp)
+    # Trả lại giá trị gốc (docs/design/2026-12-13-restore-placeholders.md). restore: bảng placeholder -> chữ gốc, chỉ
+    # có trong inspector (đưa vào kho tạm rồi bỏ), KHÔNG đi qua to_wire, trace, audit hay log. restore_key: khoá của
+    # bảng trong kho tạm, proxy dùng để lấy bảng khi phản hồi về.
+    restore: dict | None = field(default=None, repr=False)
+    restore_key: str | None = None
     ctx: dict = field(default_factory=dict)
     trace: dict = field(default_factory=dict)
     started: float = field(default_factory=time.monotonic)
@@ -106,7 +112,7 @@ def to_wire(decision: Decision) -> dict:
         "request_id": decision.ctx.get("request_id"), "decision": decision.action, "status": decision.status,
         "kind": decision.kind, "reason": decision.reason, "style": decision.style, "endpoint": decision.endpoint,
         "rule_action": decision.rule_action, "blocked_by": decision.blocked_by, "record": decision.record, "store_response": decision.store_response,
-        "keys": decision.keys, "ctx": decision.ctx, "trace": trace,
+        "keys": decision.keys, "ctx": decision.ctx, "trace": trace, "restore_key": decision.restore_key,
         "body": None if decision.body is None else base64.b64encode(decision.body).decode(),
     }
 
@@ -152,6 +158,10 @@ def from_wire(data, request_id: str, called_at: float, had_body: bool) -> Decisi
             raise ValueError("body không phải base64") from None
     elif action == "forward" and data["rule_action"] == "mask" and had_body:
         raise ValueError("endpoint mask có body mà inspector không trả body đã che")
+    restore_key = data.get("restore_key")
+    if restore_key is not None and (action != "forward" or not isinstance(restore_key, str)
+                                    or not RESTORE_KEY.fullmatch(restore_key)):
+        raise ValueError("restore_key sai")
     keys = data.get("keys") or []
     if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
         raise ValueError("keys sai")
@@ -185,6 +195,7 @@ def from_wire(data, request_id: str, called_at: float, had_body: bool) -> Decisi
         endpoint=data.get("endpoint"), rule_action=data["rule_action"], blocked_by=blocked_by,
         record=data.get("record") is True,
         store_response=data.get("store_response") is True, keys=keys, ctx={**data["ctx"], "request_id": request_id},
+        restore_key=restore_key,
         trace={"spans": local, "findings": trace.get("findings") or [], "body": trace.get("body"),
                "body_note": trace.get("body_note"), "policy": trace.get("policy"),
                "blocked_labels": trace.get("blocked_labels")})
